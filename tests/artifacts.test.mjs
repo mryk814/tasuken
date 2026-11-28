@@ -266,7 +266,7 @@ test("managed Artifact 保存先は Theme あり/なし/storage_root で分岐�
       artifactDirectory: "C:/tasken",
       themeId: null,
     }),
-    { kind: "ok", root: "C:/tasken", segments: ["Inbox"], source: "app_default" },
+    { kind: "ok", root: "C:/tasken", segments: ["Inbox", "Artifacts"], source: "app_default" },
   );
   assert.deepEqual(
     resolveManagedArtifactDirectoryParts({

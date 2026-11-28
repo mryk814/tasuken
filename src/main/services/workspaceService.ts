@@ -3518,7 +3518,16 @@ export class WorkspaceService {
     // MediaCaptureService がancestor確認→mkdir→再確認を一つの境界で行う。
     // ここでTheme markerを先に書くと、junction越しに外部directoryを作り得る。
     if (!themeId || themeId === PERSONAL_DEFAULT_THEME_ID) {
-      return this.resolveThemeContentDirectory(themeId, "artifacts", { writeThemeManifest: false });
+      const location = this.resolveThemeContentDirectory(themeId, "artifacts", {
+        writeThemeManifest: false,
+      });
+      // 前の版は Theme なしの Media を Inbox/ の直下に置いた。新しい保存は Inbox/Artifacts/（#845）。
+      // 前に置いた物を開くこと、更新の前に始めた session をそこで確定することは認める。
+      if (location.kind !== "ok") return location;
+      return {
+        ...location,
+        legacyDirectories: [path.dirname(location.directory)],
+      };
     }
     const theme = this.repository.get("theme", themeId) || this.repository.get("project", themeId);
     if (!theme) throw new Error("音声CaptureのThemeが見つかりません。Themeを選び直してください。");

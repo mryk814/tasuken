@@ -91,15 +91,13 @@ export function resolveStorageLocation({
   const id = canonicalThemeId(themeRef?.id ?? themeId);
   // 既定Theme「個人業務」（#282）は案件フォルダを増やさず、Inboxへまとめる。
   if (!id || isPersonalDefaultTheme || isPersonalDefaultThemeId(id)) {
+    // Inbox の Artifact は前の版まで Inbox/ の直下に置いていた。#845 から新しい保存は
+    // 決まりどおり Inbox/Artifacts/ に置く。前に置いた物は stored_path のまま動かさない
+    // （managed Media は Inbox/ を読む場所として残す。workspaceService.resolveManagedArtifactDirectory）。
     return {
       status: "ok",
       root: base,
-      // Inbox の Artifact だけは前から Inbox/ の直下に置いている。決まり（Inbox/Artifacts/、
-      // taskenRootLayout の inboxContentSegments）へ寄せるのは #845。
-      segments:
-        subfolder === STORAGE_SUBFOLDERS.artifacts
-          ? [TASKEN_ROOT_FOLDERS.inbox]
-          : [TASKEN_ROOT_FOLDERS.inbox, subfolder],
+      segments: [TASKEN_ROOT_FOLDERS.inbox, subfolder],
       source: "app_default",
     };
   }
