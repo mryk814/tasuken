@@ -291,35 +291,48 @@ test("Schedule だけを変えると、関わるファイルの updated と inde
   assert.match(index, /（2026-11-20 09:00 時点）/);
 });
 
-// #850 で、View の中の期待に無いファイルは作り直しで消す（prune）決まりになった。
-// 前の「台帳に無いファイルに触らない」は逆の決まりを確かめていたので、Settings に
-// 出したうえで次の作り直しで消すこと、View の外には触らないことに書き直した。
-test("台帳に無いファイルは Settings に出し、作り直しで消す。View の外には触らない", async (t) => {
+// #850 で View の片付けを足した。前の「台帳に無いファイルに触らない」は、本人が置いた
+// ファイルを守る決まりだった。レビューでの本人の決定（2026-11-29）で、見知らぬ
+// ファイルは消さずに {root}/Inbox/View から退避/ へ移すことになったので、Settings に
+// 出したうえで退避すること、書き手が作った物だけを消すこと、View の外には触らない
+// ことを確かめる形に書き直した。
+test("台帳に無いファイルは Settings に出し、作り直しで消さずに退避する。View の外には触らない", async (t) => {
   const { database, root, service, viewDirectory } = setup(t);
   await service.generateNow("test");
   fs.mkdirSync(path.join(viewDirectory, "themes", "EXP-A"), { recursive: true });
   const stray = path.join(viewDirectory, "themes", "EXP-A", "手書き.md");
   fs.writeFileSync(stray, "本人が置いた物", "utf8");
   const strayTop = path.join(viewDirectory, "メモ.txt");
-  fs.writeFileSync(strayTop, "競合の複製のつもり", "utf8");
+  fs.writeFileSync(strayTop, "置いたメモ", "utf8");
   const outside = path.join(root, "メモ.txt");
   fs.writeFileSync(outside, "ルートの物", "utf8");
   const status = service.status();
-  assert.ok(status.conflicts.includes("themes/EXP-A/手書き.md"));
-  assert.ok(status.conflicts.includes("メモ.txt"));
-  // 記録が消えたら、そのファイルも消える（#849 からは docs/ の文書で見る）。
+  assert.deepEqual(status.cleanup, [
+    { path: "themes/EXP-A/手書き.md", action: "move" },
+    { path: "メモ.txt", action: "move" },
+  ]);
+  // 記録が消えたら、書き手が作ったそのファイルは消える（#849 からは docs/ の文書で見る）。
   database.remove("document", "document-1");
   const result = await service.generateNow("test");
+  assert.deepEqual(result.deleted, [DOCUMENT_FILE]);
   assert.deepEqual(
-    [...result.deleted].sort(),
-    [DOCUMENT_FILE, "themes/EXP-A/手書き.md", "メモ.txt"].sort(),
+    result.moved.map((entry) => entry.to).sort(),
+    [
+      "Inbox/View から退避/2026-11-20/themes/EXP-A/手書き.md",
+      "Inbox/View から退避/2026-11-20/メモ.txt",
+    ].sort(),
   );
   for (const removed of [stray, strayTop, path.join(viewDirectory, DOCUMENT_FILE)]) {
     assert.ok(!fs.existsSync(removed), removed);
   }
+  const evacuated = path.join(root, "Inbox", "View から退避", "2026-11-20");
+  assert.equal(
+    fs.readFileSync(path.join(evacuated, "themes", "EXP-A", "手書き.md"), "utf8"),
+    "本人が置いた物",
+  );
   assert.ok(!fs.existsSync(path.join(viewDirectory, "themes", "EXP-A")), "空のフォルダも消す");
   assert.equal(fs.readFileSync(outside, "utf8"), "ルートの物");
-  assert.deepEqual(service.status().conflicts, []);
+  assert.deepEqual(service.status().cleanup, []);
 });
 
 test("書き手でない端末は書かない。引き継ぐと書ける", async (t) => {

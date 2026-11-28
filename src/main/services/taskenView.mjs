@@ -3,30 +3,38 @@
  *
  * main の側で、決定的な Markdown の射影を {root}/View/ に書く。射影の中身の決まりは
  * shared の taskenViewSnapshot.mjs（材料と内容モデル）と taskenViewMarkdown.mjs（形）が
- * 持ち、ここは台帳・書き手の判定・差分の書き出し・作るタイミングを担う。repository と
- * 読み取り口だけに依存するので、NAS の node でも同じコードが使える。
+ * 持ち、片付けの決まりは taskenViewCleanup.mjs が持つ。ここは台帳・書き手の判定・差分の
+ * 書き出し・作るタイミングを担う。repository と読み取り口だけに依存するので、NAS の
+ * node でも同じコードが使える。
  *
  * 差分の書き出し（#850）:
  * - 生成と比較はメモリの上で済ませ、変わったファイルだけをその場で上書きする。
- *   一時ファイル＋rename は使わない。OneDrive は一時ファイルを掴んでロックで落とし、
- *   作成と削除の往復が同期と再索引の負荷になるため（#802 の Gemini 相談の結果）。
- *   射影は作り直せる派生物なので、途中で落ちたときの原子性は要らない（次回に直る）。
+ *   射影のファイルには一時ファイル＋rename を使わない。OneDrive は一時ファイルを掴んで
+ *   ロックで落とし、作成と削除の往復が同期と再索引の負荷になるため（#802 の Gemini
+ *   相談の結果）。射影は作り直せる派生物なので、途中で落ちたときの原子性は要らない。
  * - 比べるときは中身を読まない。台帳 .tasken-view.json のハッシュと、stat（有無・
  *   大きさ・更新時刻）で比べる（クラウドにしかないファイルをダウンロードさせない）。
- * - 順序は、個々のファイルの作成・更新 → 要らないファイルの削除（prune）→ 最後に
- *   index.md → 台帳。読み手が index を見た時点で、リンク先がそろっているように。
- * - prune は View の中で期待の一覧に無いものをすべて消す（OneDrive の競合の複製
- *   「name (1).md」「name-DESKTOP-xxx.md」、前の形の now.md・README.md・archive/・docx、
- *   本人が置いたファイルも）。View の外には触らない。View の中の本物のリンクは辿らず
- *   消さない（外を指しうるため）。
+ *   ただし大きさが同じで更新時刻だけが違うときは、読んでハッシュを比べる。OneDrive や
+ *   exFAT は中身を変えずに更新時刻を動かすことがあり、書き直しが止まらなくなるため。
+ *   同じなら台帳の時刻だけ直し、違えば（途中で切れたファイルなど）書き直す。
+ * - 名前は大文字小文字を区別せずに比べ、大文字小文字だけが違えば付け替える。
+ * - 順序は、名前の付け替え → 個々のファイルの作成・更新 → 片付け → 最後に index.md →
+ *   台帳。読み手が index を見た時点で、リンク先がそろっているように。
+ * - 片付けは taskenViewCleanup.mjs の決まりで、書き手が作った物と競合の複製だけを消し、
+ *   ほかの見知らぬファイルは {root}/Inbox/View から退避/{日付}/ へ移す。View がリンク
+ *   （symlink・junction）なら片付けをしない。消す・移すに失敗しても（Word で開いている
+ *   など）作り直しは止めず、index と台帳まで書く（消し損ねた物は台帳の leftovers に
+ *   残し、次の回に消す）。
  * - 一時的なロック（EBUSY・EPERM・EACCES・EAGAIN）は 100ms → 300ms → 1000ms 待って
  *   4 回まで試す。
  * - 変わりが無ければ、index も台帳も含めて 1 つも書かない（generated_at は、前回
  *   何かが変わったときの時刻を保つ）。
  *
- * 台帳 .tasken-view.json は View の中に置き、期待の一覧に含める（prune しない）。
+ * 台帳 .tasken-view.json は View の中に置き、期待の一覧に含める（片付けない）。
  * 書き手の端末の主張（writerDeviceId）を端末をまたいで見せる役があるため（#851 で
- * 見直す）。書くのは何かが変わったとき・書き手が替わったときだけ。
+ * 見直す）。台帳だけは一時ファイル＋rename で書く。小さく、壊れると書き手が止まる
+ * ので、churn より形が保たれることを取る。読めない台帳は、本人が Settings の
+ * 「引き継ぐ」「作り直す」で書き直せる。
  *
  * 書き手は Workspace に 1 台。Settings の「この端末で View を書く」を本人が入れた端末
  * だけが書く。書く前に台帳の writerDeviceId を見て、別の端末なら書かない（引き継ぐ
@@ -43,6 +51,7 @@ import path from "node:path";
 import {
   TASKEN_VIEW_LEDGER_FILE,
   TASKEN_VIEW_LEDGER_SCHEMA,
+  taskenViewDateOf,
   taskenViewInstantOf,
   taskenViewIsoOf,
 } from "../../shared/taskenView.mjs";
@@ -62,6 +71,17 @@ import {
   findWorkspaceDesignation,
   workspaceDesignationDeviceId,
 } from "../../shared/workspaceDesignation.mjs";
+import {
+  TASKEN_VIEW_EVACUATION_SEGMENTS,
+  classifyTaskenViewFiles,
+  evacuationTarget,
+  foldViewPath,
+  oldLayoutMatcher,
+  scanTaskenView,
+  taskenViewIsLink,
+} from "./taskenViewCleanup.mjs";
+
+export { scanTaskenView } from "./taskenViewCleanup.mjs";
 
 /** 保存・受信のあと静かになるまで待つ時間（設計 3.4）。 */
 export const TASKEN_VIEW_QUIET_MS = 30 * 1000;
@@ -69,6 +89,8 @@ export const TASKEN_VIEW_QUIET_MS = 30 * 1000;
 export const TASKEN_VIEW_MIN_INTERVAL_MS = 2 * 60 * 1000;
 /** 一時的なロックで落ちたときの待ち（#850）。最初の 1 回と合わせて 4 回まで試す。 */
 export const TASKEN_VIEW_RETRY_DELAYS_MS = Object.freeze([100, 300, 1000]);
+/** 台帳に残す、最近退避したファイルの数（Settings に出す）。 */
+const RECENTLY_MOVED_LIMIT = 100;
 /** 日付の変わり目を見張る間隔。 */
 const DATE_CHECK_MS = 60 * 1000;
 /** OneDrive などがファイルを掴んでいる間に返る、待てば通りうる失敗。 */
@@ -96,6 +118,10 @@ function toBuffers(markdownFiles) {
     files.set(relative, Buffer.from(content, "utf8"));
   }
   return files;
+}
+
+function toSlash(value) {
+  return value.split(path.sep).join("/");
 }
 
 /** 台帳の中身を読む。形が違えば invalid。 */
@@ -132,59 +158,11 @@ export function readTaskenViewLedger(viewDirectory, fileSystem = nodeFs) {
   return parseLedger(raw);
 }
 
-/**
- * View の中のファイルとフォルダを、中身を読まずに列べる。
- * - OneDrive のクラウドにしか無いファイル・フォルダは reparse point なので、Node の
- *   dirent では symlink に見えることがある。readlink できない物はクラウドの置き場と
- *   みなし、stat で種類を見る（stat は中身を読まないのでダウンロードさせない）。
- * - 本物のリンク（readlink できる物。junction を含む）は View の外を指しうるので、
- *   辿らず、消さない。
- * @returns {{ files: string[], directories: string[], links: string[] }}
- */
-export function scanTaskenView(viewDirectory, fileSystem = nodeFs) {
-  const files = [];
-  const directories = [];
-  const links = [];
-  const walk = (directory, prefix) => {
-    let entries;
-    try {
-      entries = fileSystem.readdirSync(directory, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
-      const absolute = path.join(directory, entry.name);
-      let kind = entry.isDirectory() ? "dir" : entry.isFile() ? "file" : "";
-      if (!kind && entry.isSymbolicLink()) {
-        let realLink;
-        try {
-          fileSystem.readlinkSync(absolute);
-          realLink = true;
-        } catch {
-          realLink = false;
-        }
-        if (realLink) {
-          links.push(relative);
-          continue;
-        }
-        try {
-          const stat = fileSystem.statSync(absolute);
-          kind = stat.isDirectory() ? "dir" : stat.isFile() ? "file" : "";
-        } catch {
-          kind = "";
-        }
-      }
-      if (kind === "dir") {
-        directories.push(relative);
-        walk(absolute, relative);
-      } else if (kind === "file") {
-        files.push(relative);
-      }
-    }
-  };
-  walk(viewDirectory, "");
-  return { files: files.sort(), directories: directories.sort(), links: links.sort() };
+/** 台帳の名前（ファイルと、消し損ねて残した物）。 */
+function ledgerNamesOf(ledger) {
+  const files = ledger?.files && typeof ledger.files === "object" ? Object.keys(ledger.files) : [];
+  const leftovers = Array.isArray(ledger?.leftovers) ? ledger.leftovers.map(String) : [];
+  return [...files, ...leftovers];
 }
 
 export class TaskenViewService {
@@ -297,12 +275,47 @@ export class TaskenViewService {
     return this.writerByDesignation();
   }
 
+  /** 退避の置き場（{root}/Inbox/View から退避）。ルートが無ければ空文字。 */
+  evacuationDirectory() {
+    const root = this.root();
+    return root ? path.join(root, ...TASKEN_VIEW_EVACUATION_SEGMENTS) : "";
+  }
+
+  /**
+   * View の中を見て、片付けの中身を決める。書き出しと Settings の一覧が同じ計算を使う。
+   * View がリンクなら、何も片付けない（viewLinked）。
+   */
+  inspectView(viewDirectory, ledger, expectedNames, themes) {
+    if (taskenViewIsLink(viewDirectory, this.fs)) {
+      return {
+        viewLinked: true,
+        present: null,
+        renames: [],
+        remove: [],
+        move: [],
+        directories: [],
+        links: [],
+      };
+    }
+    const scan = scanTaskenView(viewDirectory, this.fs);
+    return {
+      viewLinked: false,
+      ...classifyTaskenViewFiles({
+        files: scan.files,
+        expected: expectedNames,
+        ledgerNames: ledgerNamesOf(ledger),
+        isOldLayout: oldLayoutMatcher(themes),
+      }),
+      directories: scan.directories,
+      links: scan.links,
+    };
+  }
+
   /**
    * Settings に出す状態。台帳の書き手と、この端末の関係を言う。
    * writerState: no-root / disabled（この端末で書く設定が無い）/ self / other /
-   * none（まだ書き手がいない）/ invalid（台帳が読めない）
-   * conflicts は、View の中にあって射影の物でないファイル（競合の複製・本人が置いた物・
-   * 前の形の残り）。書き手が次に作り直すときに消す（#850）。
+   * none（まだ書き手がいない）/ invalid（台帳が読めない。引き継ぐ・作り直すで直せる）
+   * cleanup は、書き手が次に作り直すときに消す・退避するファイル（書き出しと同じ計算）。
    */
   status() {
     const root = this.root();
@@ -319,24 +332,40 @@ export class TaskenViewService {
       writerState: "no-root",
       lastGeneratedAt: "",
       fileCount: 0,
-      conflicts: [],
+      cleanup: [],
+      viewLinked: false,
+      evacuationDirectory: this.evacuationDirectory(),
+      recentlyMoved: [],
       lastRun: this.lastRun,
     };
     if (!root) return base;
     const viewDirectory = this.viewDirectory();
     const read = readTaskenViewLedger(viewDirectory, this.fs);
-    if (read.state === "invalid") return { ...base, writerState: "invalid" };
-    if (read.state === "missing") {
-      return { ...base, writerState: this.writerEnabled() ? "none" : "disabled" };
+    const ledger = read.state === "present" ? read.ledger : null;
+    let cleanup = [];
+    let viewLinked = false;
+    try {
+      const snapshot = this.snapshot();
+      const expected = [...buildTaskenViewModel(snapshot, { now: this.now() }).keys()];
+      const view = this.inspectView(viewDirectory, ledger, expected, snapshot.themes);
+      viewLinked = view.viewLinked;
+      cleanup = [
+        ...view.remove.map((relative) => ({ path: relative, action: "remove" })),
+        ...view.move.map((relative) => ({ path: relative, action: "move" })),
+      ].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    } catch (error) {
+      // 一覧を出せなくても、状態の残りは出す（書き出しは別に判定する）。
+      this.log("warn", `View の片付けの一覧を作れませんでした: ${errorMessage(error)}`);
     }
-    const ledger = read.ledger;
+    const recentlyMoved = Array.isArray(ledger?.moved) ? ledger.moved : [];
+    const shared = { ...base, cleanup, viewLinked, recentlyMoved };
+    if (read.state === "invalid") return { ...shared, writerState: "invalid" };
+    if (read.state === "missing") {
+      return { ...shared, writerState: this.writerEnabled() ? "none" : "disabled" };
+    }
     const writerDeviceId = text(ledger.writerDeviceId);
-    const managed = new Set(Object.keys(ledger.files || {}));
-    const conflicts = scanTaskenView(viewDirectory, this.fs).files.filter(
-      (relative) => relative !== TASKEN_VIEW_LEDGER_FILE && !managed.has(relative),
-    );
     return {
-      ...base,
+      ...shared,
       writerDeviceId,
       writerState: !writerDeviceId
         ? this.writerEnabled()
@@ -346,8 +375,7 @@ export class TaskenViewService {
           ? "self"
           : "other",
       lastGeneratedAt: text(ledger.generatedAt),
-      fileCount: managed.size,
-      conflicts,
+      fileCount: Object.keys(ledger.files || {}).length,
     };
   }
 
@@ -378,8 +406,9 @@ export class TaskenViewService {
 
   /**
    * 射影を作り直す。作るタイミングの制御はせず、その場で判定して書く。
-   * 途中で失敗したら台帳は更新しない（次回に、台帳と違うファイルを書き直す）。
-   * @returns {Promise<{ status: string, written: string[], deleted: string[], error?: string }>}
+   * 個々のファイルの書き込みに失敗したら台帳は更新しない（次回に、台帳と違うファイルを
+   * 書き直す）。片付けの失敗では止めない。
+   * @returns {Promise<{ status: string, written: string[], deleted: string[], moved: Array<{ from: string, to: string }>, failures: Array<{ path: string, action: string, error: string }>, error?: string }>}
    */
   generateNow(reason = "manual") {
     return this.enqueue(() => this.generateOnce(reason));
@@ -397,23 +426,37 @@ export class TaskenViewService {
     }
   }
 
+  /** 台帳だけは一時ファイル＋rename で書く（小さく、壊れると書き手が止まるため）。 */
   async writeLedger(viewDirectory, ledger) {
     const content = `${JSON.stringify(ledger, null, 2)}\n`;
+    const target = path.join(viewDirectory, TASKEN_VIEW_LEDGER_FILE);
+    const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
     await this.withRetry(() => this.fs.mkdirSync(viewDirectory, { recursive: true }));
-    await this.withRetry(() =>
-      this.fs.writeFileSync(path.join(viewDirectory, TASKEN_VIEW_LEDGER_FILE), content, "utf8"),
-    );
+    try {
+      await this.withRetry(() => this.fs.writeFileSync(temporary, content, "utf8"));
+      await this.withRetry(() => this.fs.renameSync(temporary, target));
+    } catch (error) {
+      try {
+        this.fs.rmSync(temporary, { force: true });
+      } catch {
+        // 一時ファイルが残っても、次の作り直しで書き手の一時ファイルとして消す。
+      }
+      throw error;
+    }
   }
 
   async generateOnce(reason) {
     const result = (status, extra = {}) => {
-      const outcome = { status, written: [], deleted: [], ...extra };
+      const outcome = { status, written: [], deleted: [], moved: [], failures: [], ...extra };
       this.lastRun = {
         at: this.now().toISOString(),
         reason,
         status,
         written: outcome.written.length,
         deleted: outcome.deleted.length,
+        moved: outcome.moved.length,
+        failures: outcome.failures.length,
+        ...(outcome.viewLinked ? { viewLinked: true } : {}),
         ...(outcome.error ? { error: outcome.error } : {}),
       };
       return outcome;
@@ -423,6 +466,8 @@ export class TaskenViewService {
     if (!this.writerEnabled()) return result("not-enabled");
     const viewDirectory = this.viewDirectory();
     const read = await this.readLedger(viewDirectory);
+    // 読めない台帳では自動では書かない（誰が書き手か分からない）。本人の「引き継ぐ」
+    // 「作り直す」が台帳を書き直してから作る。
     if (read.state === "invalid") return result("ledger-invalid", { error: read.error || "" });
     const ledger = read.state === "present" ? read.ledger : null;
     const writerDeviceId = text(ledger?.writerDeviceId);
@@ -437,11 +482,22 @@ export class TaskenViewService {
     } catch (error) {
       return result("failed", { error: errorMessage(error) });
     }
-    const { files, toWrite, toPrune, emptyDirectories, generatedAt } = plan;
+    const { files, toWrite, view, emptyDirectories, generatedAt, refreshed } = plan;
 
     const written = [];
     const deleted = [];
-    const stamps = new Map();
+    const moved = [];
+    const renamed = [];
+    const failures = [];
+    const leftovers = [];
+    const stamps = new Map(refreshed);
+    const fail = (relative, action, error) => {
+      failures.push({ path: relative, action, error: errorMessage(error) });
+      this.log(
+        "warn",
+        `View の片付けで ${relative} を${action === "move" ? "退避" : action === "rename" ? "付け替え" : "削除"}できませんでした: ${errorMessage(error)}`,
+      );
+    };
     const writeOne = async (relative) => {
       const target = path.join(viewDirectory, relative);
       const content = files.get(relative);
@@ -457,107 +513,207 @@ export class TaskenViewService {
       written.push(relative);
     };
     try {
+      // 0. 大文字小文字だけが違う名前を、期待の名前へ付け替える（消して作り直さない）。
+      for (const { from, to } of view.renames) {
+        try {
+          await this.withRetry(() =>
+            this.fs.renameSync(path.join(viewDirectory, from), path.join(viewDirectory, to)),
+          );
+          renamed.push(to);
+        } catch (error) {
+          fail(from, "rename", error);
+        }
+      }
       // 1. 個々のファイル（docs/ などのリンク先を先に、Theme を後に）。index は最後。
       for (const relative of toWrite) {
         if (relative !== TASKEN_VIEW_INDEX_FILE) await writeOne(relative);
       }
-      // 2. 要らないファイルを消す。中身が空になったフォルダも消す（深い方から）。
-      for (const relative of toPrune) {
-        try {
-          await this.withRetry(() => this.fs.unlinkSync(path.join(viewDirectory, relative)));
-        } catch (error) {
-          if (errorCode(error) !== "ENOENT") throw error;
+      // 2. 片付け。失敗しても止めない（記録して次へ）。View がリンクなら何もしない。
+      if (!view.viewLinked) {
+        for (const relative of view.remove) {
+          try {
+            await this.withRetry(() => this.fs.unlinkSync(path.join(viewDirectory, relative)));
+            deleted.push(relative);
+          } catch (error) {
+            if (errorCode(error) === "ENOENT") {
+              deleted.push(relative);
+              continue;
+            }
+            leftovers.push(relative);
+            fail(relative, "remove", error);
+          }
         }
-        deleted.push(relative);
-      }
-      for (const relative of emptyDirectories) {
-        try {
-          await this.withRetry(() => this.fs.rmdirSync(path.join(viewDirectory, relative)));
-        } catch (error) {
-          // 中身が残っている（本物のリンクなど）・もう無いフォルダはそのまま。
-          if (!["ENOTEMPTY", "ENOENT", "EEXIST"].includes(errorCode(error))) throw error;
+        const evacuationRoot = path.join(
+          this.evacuationDirectory(),
+          taskenViewDateOf(this.now().getTime()),
+        );
+        for (const relative of view.move) {
+          try {
+            const target = evacuationTarget(evacuationRoot, relative, (absolute) =>
+              this.fs.existsSync(absolute),
+            );
+            await this.withRetry(() =>
+              this.fs.mkdirSync(path.dirname(target), { recursive: true }),
+            );
+            await this.withRetry(() =>
+              this.fs.renameSync(path.join(viewDirectory, relative), target),
+            );
+            const entry = { from: relative, to: toSlash(path.relative(root, target)) };
+            moved.push(entry);
+            this.log(
+              "info",
+              `View の中の見知らぬファイルを退避しました: ${entry.from} → ${entry.to}`,
+            );
+          } catch (error) {
+            fail(relative, "move", error);
+          }
+        }
+        for (const relative of emptyDirectories) {
+          try {
+            await this.withRetry(() => this.fs.rmdirSync(path.join(viewDirectory, relative)));
+          } catch {
+            // 中身が残っている（OS のファイル・移せなかった物など）・もう無いフォルダはそのまま。
+          }
         }
       }
       // 3. 最後に index.md。読み手が見た時点で、リンク先がそろっている。
       if (toWrite.includes(TASKEN_VIEW_INDEX_FILE)) await writeOne(TASKEN_VIEW_INDEX_FILE);
-      // 4. 台帳。何かが変わったとき・書き手が替わったとき・まだ無いときだけ書く。
-      if (written.length || deleted.length || writerDeviceId !== this.repository.deviceId) {
+      // 4. 台帳。何かが変わったとき・時刻だけ直したとき・書き手が替わったときだけ書く。
+      const previousLeftovers = Array.isArray(ledger?.leftovers) ? ledger.leftovers : [];
+      const changed =
+        written.length || deleted.length || moved.length || renamed.length || failures.length;
+      if (
+        changed ||
+        refreshed.size ||
+        !ledger ||
+        writerDeviceId !== this.repository.deviceId ||
+        previousLeftovers.length !== leftovers.length
+      ) {
+        const ledgerByFold = new Map(
+          Object.entries(previousFiles).map(([relative, entry]) => [foldViewPath(relative), entry]),
+        );
         const nextFiles = {};
         for (const relative of [...files.keys()].sort()) {
-          nextFiles[relative] = stamps.get(relative) || previousFiles[relative];
+          const entry = stamps.get(relative) || ledgerByFold.get(foldViewPath(relative));
+          if (entry) nextFiles[relative] = entry;
         }
+        const now = this.now().toISOString();
+        const recentlyMoved = [
+          ...moved.map((entry) => ({ ...entry, at: now })),
+          ...(Array.isArray(ledger?.moved) ? ledger.moved : []),
+        ].slice(0, RECENTLY_MOVED_LIMIT);
         await this.writeLedger(viewDirectory, {
           schema: TASKEN_VIEW_LEDGER_SCHEMA,
           writerDeviceId: this.repository.deviceId,
           generatedAt,
           cursors: this.repository.syncCursors ? this.repository.syncCursors() : {},
           files: nextFiles,
+          ...(leftovers.length ? { leftovers: leftovers.sort() } : {}),
+          ...(recentlyMoved.length ? { moved: recentlyMoved } : {}),
         });
       }
     } catch (error) {
-      return result("failed", { error: errorMessage(error), written, deleted });
+      return result("failed", {
+        error: errorMessage(error),
+        written,
+        deleted,
+        moved,
+        failures,
+        viewLinked: view.viewLinked,
+      });
     }
-    if (written.length || deleted.length) {
+    const changed = written.length || deleted.length || moved.length || renamed.length;
+    if (changed) {
       this.log(
         "info",
-        `View を作り直しました（${reason}）: 書き換え ${written.length} 件、削除 ${deleted.length} 件`,
+        `View を作り直しました（${reason}）: 書き換え ${written.length} 件、削除 ${deleted.length} 件、退避 ${moved.length} 件`,
       );
     }
-    return result(written.length || deleted.length ? "written" : "unchanged", { written, deleted });
+    return result(changed ? "written" : "unchanged", {
+      written,
+      deleted,
+      moved,
+      failures,
+      viewLinked: view.viewLinked,
+    });
   }
 
   /**
-   * メモリの上で作って比べ、書くもの・消すものを決める。ファイルの中身は読まない。
+   * メモリの上で作って比べ、付け替える・書く・片付けるものを決める。中身は読まない
+   * （大きさが同じで更新時刻だけが違うファイルだけ、読んでハッシュを比べる）。
    * generated_at は、前の回の時刻で作って何も変わらなければそのまま、変われば今の時刻。
    */
   plan(viewDirectory, ledger, previousFiles) {
-    const models = buildTaskenViewModel(this.snapshot(), { now: this.now() });
+    const snapshot = this.snapshot();
+    const models = buildTaskenViewModel(snapshot, { now: this.now() });
     const nowIso = taskenViewIsoOf(this.now().getTime());
     const previousMs = taskenViewInstantOf(text(ledger?.generatedAt));
     let generatedAt = previousMs === null ? nowIso : taskenViewIsoOf(previousMs);
     let files = toBuffers(renderTaskenViewMarkdown(models, { generatedAt }));
-
-    const scan = scanTaskenView(viewDirectory, this.fs);
-    const present = new Set(scan.files);
-    // 台帳のハッシュと、stat（有無・大きさ・更新時刻）で比べる。更新時刻を持たない古い
-    // 台帳では大きさだけで見る。
+    const view = this.inspectView(viewDirectory, ledger, files.keys(), snapshot.themes);
+    const ledgerByFold = new Map(
+      Object.entries(previousFiles).map(([relative, entry]) => [foldViewPath(relative), entry]),
+    );
+    const refreshed = new Map();
     const needsWrite = (relative, content) => {
-      const previous = previousFiles[relative];
-      if (!previous || previous.sha256 !== sha256(content) || !present.has(relative)) return true;
+      const entry = ledgerByFold.get(foldViewPath(relative));
+      if (!entry || entry.sha256 !== sha256(content)) return true;
+      const actual = view.present ? view.present.get(foldViewPath(relative)) : relative;
+      if (!actual) return true;
+      const absolute = path.join(viewDirectory, actual);
+      let stat;
       try {
-        const stat = this.fs.statSync(path.join(viewDirectory, relative));
-        if (!stat.isFile() || stat.size !== Number(previous.size)) return true;
-        return typeof previous.mtimeMs === "number" && stat.mtimeMs !== previous.mtimeMs;
+        stat = this.fs.statSync(absolute);
       } catch {
         return true;
       }
+      if (!stat.isFile() || stat.size !== Number(entry.size)) return true;
+      if (typeof entry.mtimeMs === "number" && stat.mtimeMs !== entry.mtimeMs) {
+        // 更新時刻だけが動いた。読んで同じなら台帳の時刻だけ直す（書き直しの輪を作らない）。
+        let hash;
+        try {
+          hash = sha256(this.fs.readFileSync(absolute));
+        } catch {
+          return true;
+        }
+        if (hash !== entry.sha256) return true;
+        refreshed.set(relative, { sha256: entry.sha256, size: entry.size, mtimeMs: stat.mtimeMs });
+      }
+      return false;
     };
-    const toPrune = scan.files.filter(
-      (relative) => relative !== TASKEN_VIEW_LEDGER_FILE && !files.has(relative),
-    );
-    let toWrite = [...files.keys()].filter((relative) => needsWrite(relative, files.get(relative)));
-    if ((toWrite.length || toPrune.length) && generatedAt !== nowIso) {
+    const writesOf = () =>
+      [...files.keys()].filter((relative) => needsWrite(relative, files.get(relative)));
+    let toWrite = writesOf();
+    const cleans = view.viewLinked ? 0 : view.remove.length + view.move.length;
+    if ((toWrite.length || view.renames.length || cleans) && generatedAt !== nowIso) {
       generatedAt = nowIso;
       files = toBuffers(renderTaskenViewMarkdown(models, { generatedAt }));
-      toWrite = [...files.keys()].filter((relative) => needsWrite(relative, files.get(relative)));
+      refreshed.clear();
+      toWrite = writesOf();
     }
     // Theme のファイルは docs/ を指すので後に書く。並びは決まった順。
     const rank = (relative) =>
       relative === TASKEN_VIEW_INDEX_FILE ? 2 : relative.startsWith("themes/") ? 1 : 0;
     toWrite.sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
-    // 中身が空になるフォルダ（期待のファイルを持たず、残るファイルも無い物）。深い方から。
-    const keep = [...files.keys(), TASKEN_VIEW_LEDGER_FILE, ...scan.links];
-    const emptyDirectories = scan.directories
-      .filter((directory) => !keep.some((relative) => relative.startsWith(`${directory}/`)))
+    // 空になりうるフォルダ（期待のファイル・台帳・リンクを持たない物）。深い方から。
+    const keep = [...files.keys(), TASKEN_VIEW_LEDGER_FILE, ...view.links].map(foldViewPath);
+    const emptyDirectories = view.directories
+      .filter(
+        (directory) => !keep.some((relative) => relative.startsWith(`${foldViewPath(directory)}/`)),
+      )
       .sort((a, b) => b.split("/").length - a.split("/").length || (a < b ? 1 : -1));
-    return { files, toWrite, toPrune, emptyDirectories, generatedAt };
+    return { files, toWrite, view, emptyDirectories, generatedAt, refreshed };
   }
 
-  /** 別の端末が書き手のとき、本人が引き継ぐ。台帳の書き手を自分にして作り直す。 */
+  /**
+   * 別の端末が書き手のとき・台帳が読めないとき、本人が引き継ぐ。台帳の書き手を自分に
+   * して作り直す。読めない台帳は新しく書き直す（前の台帳の名前は分からなくなるので、
+   * 見知らぬファイルは消さずに退避する）。
+   */
   takeOver() {
     return this.enqueue(async () => {
       const root = this.root();
-      if (!root) return { status: "no-root", written: [], deleted: [] };
+      if (!root) return { status: "no-root", written: [], deleted: [], moved: [], failures: [] };
       const viewDirectory = this.viewDirectory();
       const read = await this.readLedger(viewDirectory);
       try {
@@ -574,14 +730,23 @@ export class TaskenViewService {
               },
         );
       } catch (error) {
-        return { status: "failed", written: [], deleted: [], error: errorMessage(error) };
+        return {
+          status: "failed",
+          written: [],
+          deleted: [],
+          moved: [],
+          failures: [],
+          error: errorMessage(error),
+        };
       }
       return this.generateOnce("takeover");
     });
   }
 
-  /** Settings の「作り直す」。タイミング制御を通さず、その場で作る。 */
-  rebuild() {
+  /** Settings の「作り直す」。台帳が読めなければ引き継いで書き直す。 */
+  async rebuild() {
+    const read = await this.readLedger(this.viewDirectory());
+    if (this.root() && read.state === "invalid") return this.takeOver();
     return this.generateNow("manual");
   }
 
