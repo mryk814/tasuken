@@ -712,3 +712,38 @@ test("段4: 本人が書き手の設定を触ったら、本体の指定より�
   assert.equal(on.service.writerEnabled(), true);
   assert.equal(on.service.generateNow("test").status, "written");
 });
+
+// レビューで見つかった不具合の再現（#849）：NTFS・OneDrive は大文字小文字を区別しない。
+// 題名の大文字小文字だけを変えると、新しい名前で書いた後に古い名前を消して、同じ
+// ファイルを消していた（index が指す先が次の作り直しまで無くなる）。
+test("#849 題名の大文字小文字だけを変えると、ファイルを消さずに期待の名前へ付け替える", async (t) => {
+  const { database, service, viewDirectory } = setup(t);
+  database.save("theme", { id: "theme-case", name: "xrd装置" });
+  database.save("task", {
+    id: "task-case",
+    title: "校正",
+    state: "todo",
+    project_id: "theme-case",
+  });
+  await service.generateNow("test");
+  const themesDirectory = path.join(viewDirectory, "themes");
+  assert.ok(fs.readdirSync(themesDirectory).includes("xrd装置_themecas.md"));
+
+  database.save("theme", { ...database.get("theme", "theme-case"), name: "XRD装置" });
+  const result = await service.generateNow("test");
+  assert.deepEqual(result.deleted, [], "大文字小文字だけの違いは消さない");
+  const names = fs.readdirSync(themesDirectory);
+  assert.ok(names.includes("XRD装置_themecas.md"), `期待の名前になる: ${names.join(", ")}`);
+  assert.ok(!names.includes("xrd装置_themecas.md"));
+  assert.match(
+    fs.readFileSync(path.join(themesDirectory, "XRD装置_themecas.md"), "utf8"),
+    /^# XRD装置$/m,
+  );
+  const index = fs.readFileSync(path.join(viewDirectory, "index.md"), "utf8");
+  assert.match(index, /\(themes\/XRD装置_themecas\.md\)/);
+  const ledger = readTaskenViewLedger(viewDirectory);
+  assert.ok("themes/XRD装置_themecas.md" in ledger.ledger.files);
+  assert.ok(!("themes/xrd装置_themecas.md" in ledger.ledger.files));
+  // 次の作り直しでは何も変わらない。
+  assert.equal((await service.generateNow("test")).status, "unchanged");
+});
