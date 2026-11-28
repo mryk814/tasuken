@@ -1,4 +1,3 @@
-import type { Entity } from "../../../shared/types/workspace.ts";
 import type { WorkspaceTaskPersistence } from "./ports/taskRepository.ts";
 import { SqliteTaskRepository } from "./infrastructure/sqliteTaskRepository.ts";
 import { TaskCommandHandler, type TaskCommandRuntime } from "./application/taskCommandHandler.ts";

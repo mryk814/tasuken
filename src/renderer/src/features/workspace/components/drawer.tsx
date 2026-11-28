@@ -62,7 +62,6 @@ import {
   resolveChatService,
 } from "../lib/chatServices";
 import { isConversationMarkdown } from "../lib/conversationParser";
-import type { CommandEnvelope } from "../../../../../shared/applicationCommand";
 import { AiCreationMark } from "./AiCreationMark";
 import { AiContextFields, AiContextSummary } from "./aiContext";
 import { ArtifactSection } from "./artifacts";
@@ -430,13 +429,6 @@ function DerivedSourceReference({
       {reference.source_excerpt && <blockquote>{reference.source_excerpt}</blockquote>}
     </section>
   );
-}
-
-function splitWorkLines(value: string): string[] {
-  return value
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
 }
 
 function receiptExternalReferences(receipt: WorkReceipt) {

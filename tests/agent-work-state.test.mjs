@@ -3,7 +3,6 @@ import test from "node:test";
 
 import { deriveAgentWorkState } from "../src/shared/contracts/task/public.ts";
 import {
-  REQUEST_MEASUREMENT,
   REVISION_NOTE,
   WORK_ATTEMPT_A,
   WORK_ATTEMPT_B,
