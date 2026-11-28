@@ -238,63 +238,12 @@ export const reopenTaskCommandSchema = z
   })
   .strict();
 
-export const startTaskWorkCommandSchema = z
-  .object({
-    ...commandBase,
-    name: z.literal("StartTaskWork"),
-    payload: z
-      .object({
-        task_id: taskIdSchema,
-        expected_version: entityVersionSchema,
-        executor_identity: z.string().trim().min(1).max(200),
-        started_at: isoTimestampSchema,
-        source_session: z.string().trim().min(1).max(200).optional(),
-        // 作業単位ID（#595）。再委任しても同じTaskの中で報告を区別する。
-        work_attempt_id: z.string().uuid().optional(),
-      })
-      .strict(),
-  })
-  .strict();
-
-export const acceptTaskWorkCommandSchema = z
-  .object({
-    ...commandBase,
-    name: z.literal("AcceptTaskWork"),
-    payload: z
-      .object({
-        task_id: taskIdSchema,
-        expected_version: entityVersionSchema,
-        receipt_id: entityIdSchema,
-        complete_task: z.boolean().default(false),
-      })
-      .strict(),
-  })
-  .strict();
-
-export const returnTaskWorkCommandSchema = z
-  .object({
-    ...commandBase,
-    name: z.literal("ReturnTaskWork"),
-    payload: z
-      .object({
-        task_id: taskIdSchema,
-        expected_version: entityVersionSchema,
-        receipt_id: entityIdSchema,
-        review_note: z.string().trim().min(1).max(2000),
-      })
-      .strict(),
-  })
-  .strict();
-
 export const taskCommandSchema = z.discriminatedUnion("name", [
   createTaskCommandSchema,
   updateTaskCommandSchema,
   deleteTaskCommandSchema,
   completeTaskCommandSchema,
   reopenTaskCommandSchema,
-  startTaskWorkCommandSchema,
-  acceptTaskWorkCommandSchema,
-  returnTaskWorkCommandSchema,
 ]);
 
 export type TaskCommandActor = z.output<typeof taskCommandActorSchema>;
@@ -309,9 +258,6 @@ export type TaskScheduleChange = z.output<typeof taskScheduleChangeSchema>;
 export type DeleteTaskCommand = z.output<typeof deleteTaskCommandSchema>;
 export type CompleteTaskCommand = z.output<typeof completeTaskCommandSchema>;
 export type ReopenTaskCommand = z.output<typeof reopenTaskCommandSchema>;
-export type StartTaskWorkCommand = z.output<typeof startTaskWorkCommandSchema>;
-export type AcceptTaskWorkCommand = z.output<typeof acceptTaskWorkCommandSchema>;
-export type ReturnTaskWorkCommand = z.output<typeof returnTaskWorkCommandSchema>;
 export type TaskCommand = z.output<typeof taskCommandSchema>;
 
 export function parseTaskCommand(value: unknown): Result<TaskCommand, TaskError> {

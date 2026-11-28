@@ -35,11 +35,6 @@ export interface HeldProposalDecision extends HeldItem {
   failure: string;
   /** 押した順に送る command。同じ commandId の再送は Core が前の答えを返す。 */
   commands: CommandEnvelope[];
-  /**
-   * 作業報告を採った後に Task も完了する command。完了の版は採った答えから決めるので、
-   * `expectedVersions` は送る時に埋める。
-   */
-  completeTask?: { taskId: string; command: CommandEnvelope };
 }
 
 export interface DecisionNotice {
@@ -75,8 +70,6 @@ export function hiddenProposalIds(state: Pick<DecisionState, "held" | "leaving">
 export type HoldResult =
   | { ok: true; id: string; signal: { cancelled: boolean } }
   | { ok: false; reason: "already_held" | "unsaved" };
-
-class PartialDecisionError extends Error {}
 
 /** Electron の IPC が付ける頭（「Error invoking remote method '…': Error: 」）を外し、Core の理由だけを見せる。 */
 export function readableReason(message: string): string {
@@ -184,9 +177,8 @@ export function createProposalDecisions(deps: ProposalDecisionDependencies) {
   }
 
   async function send(item: HeldProposalDecision): Promise<void> {
-    let receipt: CommandReceipt | null = null;
     for (const command of item.commands) {
-      receipt = await execute(command);
+      const receipt = await execute(command);
       const deltas = new Map<string, { from: number; to: number }>();
       for (const expected of command.expectedVersions ?? []) {
         if (expected.type !== "task") continue;
@@ -196,16 +188,6 @@ export function createProposalDecisions(deps: ProposalDecisionDependencies) {
       }
       if (deltas.size)
         queue.revise((later) => (later.id === item.id ? later : rebaseVersions(later, deltas)));
-    }
-    if (!item.completeTask || !receipt) return;
-    const { taskId, command } = item.completeTask;
-    const version = savedVersion(receipt, "task", taskId);
-    try {
-      if (version === null) throw new Error("Taskの版を読めませんでした。");
-      await execute({ ...command, expectedVersions: [{ type: "task", id: taskId, version }] });
-    } catch (error) {
-      // 報告は採れている。カードは戻さず、完了だけできなかったと伝える。
-      throw new PartialDecisionError(error instanceof Error ? error.message : String(error));
     }
   }
 
@@ -217,13 +199,9 @@ export function createProposalDecisions(deps: ProposalDecisionDependencies) {
       store.setState({ held: items.map(({ id, proposalId, kind }) => ({ id, proposalId, kind })) });
     },
     onSent: (item) => signals.delete(item.id),
-    onRefused(item, raw, error) {
+    onRefused(item, raw) {
       signals.delete(item.id);
       const message = readableReason(raw);
-      if (error instanceof PartialDecisionError) {
-        notice(`作業報告は採りましたが、Taskを完了できませんでした。${message}`, "warning");
-        return;
-      }
       comeBack(item.proposalId, item.kind);
       notice(`${item.failure}${message}`, "danger");
     },

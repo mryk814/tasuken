@@ -13,7 +13,6 @@ import {
   SCHEDULE_RANGE_SEMANTICS_HINTS,
   SCHEDULE_RANGE_SEMANTICS_LABELS,
   TASK_STATE_LABELS,
-  TASK_INTENDED_EXECUTOR_LABELS,
 } from "../domain-model/labels";
 import { buildSaveTaskOperations } from "../domain-model/persistence";
 import { DEFAULT_RANGE_SEMANTICS } from "../domain-model/scheduleSemantics";
@@ -102,18 +101,6 @@ export function TaskFields({
   );
   const canAutoSaveChecklist = Boolean(entity.id && saveEntities);
   const entityId = str(entity.id);
-  const intendedExecutorValue = str(entity.intended_executor);
-  const initialIntendedExecutor = Object.prototype.hasOwnProperty.call(
-    TASK_INTENDED_EXECUTOR_LABELS,
-    intendedExecutorValue,
-  )
-    ? intendedExecutorValue
-    : "self";
-  // 委任の欄は画面から変えない（切り替えは#755 束10aで外した）。保存済みの値をそのまま残す。
-  const intendedExecutor = initialIntendedExecutor;
-  const preservedWorkState =
-    str(entity.work_state) ||
-    (intendedExecutor === "ai_agent" ? "ready_for_agent" : "not_delegated");
   useEffect(() => {
     if (!activeChecklistItemId) return;
     const input = checklistInputRefs.current[activeChecklistItemId];
@@ -148,12 +135,13 @@ export function TaskFields({
         parent_task_id: (entity.parent_task_id as string | null) ?? null,
         state: (str(entity.state) || "todo") as Task["state"],
         requester: (str(entity.requester) || "self") as Task["requester"],
-        intended_executor: intendedExecutor as Task["intended_executor"],
-        executor_identity: (entity.executor_identity as string | null) ?? null,
-        work_state: preservedWorkState as Task["work_state"],
-        work_started_at: (entity.work_started_at as string | null) ?? null,
-        work_reported_at: (entity.work_reported_at as string | null) ?? null,
-        work_review_note: (entity.work_review_note as string | null) ?? null,
+        // 委任の欄は書かない（#755 束10b）。保存済みの値だけをそのまま運ぶ（無ければ欄を持たない）。
+        intended_executor: entity.intended_executor as Task["intended_executor"],
+        executor_identity: entity.executor_identity as Task["executor_identity"],
+        work_state: entity.work_state as Task["work_state"],
+        work_started_at: entity.work_started_at as Task["work_started_at"],
+        work_reported_at: entity.work_reported_at as Task["work_reported_at"],
+        work_review_note: entity.work_review_note as Task["work_review_note"],
         priority: str(entity.priority) === "high" ? "high" : "normal",
         planning_shelf: normalizeTaskShelf(entity.planning_shelf),
         reminder_at: normalizeReminderDateTime(entity.reminder_at),
@@ -230,8 +218,6 @@ export function TaskFields({
           ))}
         </select>
       </Field>
-      <input type="hidden" name="intended_executor" value={intendedExecutor} readOnly />
-      <input type="hidden" name="work_state" value={preservedWorkState} readOnly />
       <input type="hidden" name="planning_shelf" defaultValue={preservedShelf} />
       <Field label="リマインダー">
         <input

@@ -22,14 +22,6 @@ import { CorePublicError, directWriteDisabled } from "./corePublicError.ts";
 /** 一つの会話（source_session）が、本人に確かめずに変えてよいTaskの数（本人の判断、2026-11-08）。 */
 export const AI_DIRECT_CHANGE_BULK_LIMIT = 30;
 
-/** 委任した作業の最中。AIが自分の作業を直接いじると、本人が報告を採用する流れを迂回するので断る。 */
-const IN_FLIGHT_WORK_STATES = new Set([
-  "in_progress",
-  "reported_done",
-  "needs_human_review",
-  "blocked",
-]);
-
 /** 取り消しで前の値に戻す欄。AIが直接変えてよい欄（aiTaskEditSchema）の、保存上の名前。 */
 const REVERTIBLE_TASK_FIELDS = [
   "title",
@@ -43,16 +35,12 @@ const REVERTIBLE_TASK_FIELDS = [
   "reminder_at",
   "place_reminder",
   "checklist_items",
-  "intended_executor",
-  "handoff_expected_result",
-  "handoff_instruction",
 ] as const;
 
 /** 元のTaskに無かった欄を戻すときの値（nullを受けない欄だけ）。 */
 const EMPTY_TASK_FIELD: Record<string, unknown> = {
   checklist_items: [],
   priority: "normal",
-  intended_executor: "self",
 };
 
 interface Persistence {
@@ -334,35 +322,26 @@ export class AiTaskChangeService {
   }
 
   /**
-   * AIへの新しい委任を断る（#755 束10a）。AIは本人の言葉を根拠にTaskを直接動かせるので、委任は要らない。
-   * 既に委任されているTaskの値は書き換えず残す（委任の欄を書かなくするのは束10b）。前の版で委任した
-   * Taskを自分に戻す（intended_executor=self）と、委任の依頼文を消す（null）は受ける。
+   * 委任の欄（intended_executor・依頼文）は書かない（#755 束10a で新しい委任を、束10b で書くことを外した）。
+   * AIは本人の言葉を根拠にTaskを直接動かせるので、委任は要らない。前の版の値はそのまま残る。
+   * 欄そのものを schema から消すと SDK の汎用の入力エラーになり理由が伝わらないので、残して断る。
    */
-  private refuseNewDelegation(task: Entity, request: AiTaskChangeRequest): void {
+  private refuseNewDelegation(_task: Entity, request: AiTaskChangeRequest): void {
     if (request.action !== "update" || !request.changes) return;
-    const delegates =
-      request.changes.intended_executor === "ai_agent" && task.intended_executor !== "ai_agent";
-    const writesHandoff = (["handoff_expected_result", "handoff_instruction"] as const).some(
-      (field) => request.changes![field] != null,
-    );
-    if (delegates || writesHandoff)
+    const field = (
+      ["intended_executor", "handoff_expected_result", "handoff_instruction"] as const
+    ).find((key) => request.changes![key] !== undefined);
+    if (field)
       throw new CorePublicError(
         "DELEGATION_RETIRED",
-        "AIへの委任は外しました。AIは本人の言葉を根拠に、このTaskをchange_taskで直接動かせます（編集・完了・再開）。委任や依頼文は要りません。",
+        "AIへの委任は外しました。AIは本人の言葉を根拠に、このTaskをchange_taskで直接動かせます（編集・完了・再開）。委任や依頼文の欄は書けません。",
         422,
-        { field: delegates ? "intended_executor" : "handoff" },
+        { field: field === "intended_executor" ? "intended_executor" : "handoff" },
       );
   }
 
-  /** 断る変更: 委任した作業の最中、繰り返しの完了（次の回をCoreが作れない）、同期の競合中。 */
+  /** 断る変更: 繰り返しの完了（次の回をCoreが作れない）、同期の競合中。 */
   private refuse(task: Entity, action: string): void {
-    if (IN_FLIGHT_WORK_STATES.has(String(task.work_state || "")))
-      throw new CorePublicError(
-        "DELEGATED_IN_PROGRESS",
-        "委任した作業の最中のTaskは直接変えられません。",
-        409,
-        { work_state: task.work_state },
-      );
     if (action === "complete" && task.repeat_rule)
       throw new CorePublicError(
         "COMPLETE_IN_DESKTOP",
@@ -472,9 +451,6 @@ export class AiTaskChangeService {
       "planned_duration_minutes",
       "reminder_at",
       "place_reminder",
-      "intended_executor",
-      "handoff_expected_result",
-      "handoff_instruction",
     ] as const) {
       if (edit[key] !== undefined) changes[key] = edit[key];
     }
@@ -693,15 +669,18 @@ export class AiTaskChangeService {
     else if (plan.commandName === "CreateTask" || plan.commandName === "RestoreTask")
       command = { ...base, name: "DeleteTask", payload: target } as TaskCommand;
     else if (plan.commandName === "UpdateTask") {
-      // 委任の付け替えで消えた差し戻しのメモは、委任を戻しても戻らない。正確に戻せないので断る。
+      // 前の版で委任の欄を変えた変更は、戻すと委任の値を書くことになる（#755 束10b から書かない）。
+      // 一部の欄だけを戻すと正確でないので、取り消しを断る。
       if (
-        plan.before?.work_review_note &&
-        !plan.after?.work_review_note &&
-        plan.before.intended_executor !== plan.after?.intended_executor
+        (["intended_executor", "handoff_expected_result", "handoff_instruction"] as const).some(
+          (key) =>
+            JSON.stringify(plan.before?.[key] ?? null) !==
+            JSON.stringify(plan.after?.[key] ?? null),
+        )
       )
         return {
           code: "CANNOT_UNDO_EXACTLY",
-          message: "委任の付け替えで消えた差し戻しのメモは戻せないので、取り消せません。",
+          message: "委任の欄を変えた前の版の変更は、委任の値を書かないので取り消せません。",
           current_task: this.port.readTask(plan.taskId),
         };
       const changes: Record<string, unknown> = {};

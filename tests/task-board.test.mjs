@@ -50,7 +50,8 @@ test("ボードのTask状態とAIへの返答待ち・報告採用を分ける",
   });
   const waiting = taskWorkModel(task, [question], []);
   assert.equal(task.state, "todo");
-  assert.match(taskNextTurn(task, waiting), /自分.*回答/);
+  // 質問から「回答待ち」を導く要対応は #755 束10b で外した。保存済みの blocked から「判断」と読む。
+  assert.match(taskNextTurn(task, waiting), /自分.*判断/);
   const reply = makeReceipt("reply", {
     executor_kind: "human",
     receipt_kind: "human_reply",

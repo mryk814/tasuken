@@ -158,8 +158,9 @@ test("canonical public text removes credentials, local paths, URL secrets, and h
   assert.equal(JSON.stringify(projected).includes("producer-password"), false);
   assert.equal(JSON.stringify(projected).includes("/home/me"), false);
 });
-
-test("TaskUpdated reports persisted derived work_state changes", () => {
+// #755 束10b: 担当（委任）は書かない。Task capability の UpdateTask で担当を変えると、
+// 理由の分かる INVALID_TRANSITION で断り、何も保存しない（作業の状態の付け直しもしない）。
+test("UpdateTask refuses a change of the Task's delegation without saving", () => {
   const repository = new MemoryRepository();
   const application = new ApplicationCommandService(repository);
   application.execute({
@@ -176,10 +177,10 @@ test("TaskUpdated reports persisted derived work_state changes", () => {
         state: "todo",
         priority: "normal",
         requester: "self",
-        intended_executor: "self",
       },
     },
   });
+  const before = repository.get("task", "task-derived-work-state");
   const capability = new TaskCapabilityService(repository, (command) =>
     application.execute(command),
   );
@@ -197,7 +198,7 @@ test("TaskUpdated reports persisted derived work_state changes", () => {
       base: { intended_executor: "self" },
     },
   });
-  assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.value.event.name, "TaskUpdated");
-  assert.deepEqual(result.value.event.changed_fields, ["intended_executor", "work_state"]);
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, "INVALID_TRANSITION");
+  assert.deepEqual(repository.get("task", "task-derived-work-state"), before);
 });

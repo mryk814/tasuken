@@ -26,6 +26,7 @@ const { ApplicationCommandService } = await importBundled(
 const { normalizeEntity, normalizeTaskAssignment } =
   await import("../src/main/repositories/domain.mjs");
 const { WorkspaceDatabase } = await import("../src/main/repositories/workspaceRepository.mjs");
+const { deriveAgentWorkState } = await import("../src/shared/contracts/task/public.ts");
 
 function repository() {
   const records = new Map([
@@ -139,466 +140,7 @@ function adoptWorkProposal(service, repo, proposal) {
   );
 }
 
-test("follow-up reports append after adoption or human completion without changing the Task", () => {
-  for (const state of ["todo", "done", "cancelled"]) {
-    for (const action of ["append_receipt", "report_done", "report_blocked"]) {
-      const repo = repository();
-      const service = new ApplicationCommandService(repo);
-      createAiTask(service);
-      const oldTask = repo.get("task", "task-ai");
-      const proposal = saveWorkProposal(repo, oldTask, { action });
-      const humanTask = repo.save("task", {
-        ...oldTask,
-        state,
-        work_state: "accepted",
-        description: "人が保存した本文",
-        completed_at: state === "done" ? "2026-09-07T02:00:00.000Z" : null,
-        work_review_note: "前の報告を確認済み",
-      });
-      adoptWorkProposal(service, repo, proposal);
-      assert.deepEqual(repo.get("task", oldTask.id), humanTask, `${state}/${action}`);
-      assert.equal(repo.get("work_receipt", proposal.id).summary, "追加の検証を記録");
-      assert.equal(repo.get("ai_proposal", proposal.id).status, "accepted");
-    }
-  }
-});
-
-test("adoption checks only verified checklist IDs and leaves Task completion to a separate human action", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  createAiTask(service);
-  const task = repo.save("task", {
-    ...repo.get("task", "task-ai"),
-    description: "本文を保持",
-    checklist_items: [
-      {
-        id: "checked",
-        title: "既に完了",
-        done: true,
-        completed_at: "2026-09-01T00:00:00.000Z",
-        sort_order: 0,
-      },
-      { id: "verified", title: "検証済み", done: false, sort_order: 1 },
-      { id: "remaining", title: "人が確認", done: false, sort_order: 2 },
-    ],
-  });
-  const proposal = saveWorkProposal(repo, task, {
-    completed_checklist_item_ids: ["checked", "verified"],
-  });
-  assert.equal(repo.get("task", task.id).checklist_items[1].done, false);
-  adoptWorkProposal(service, repo, proposal);
-  const adopted = repo.get("task", task.id);
-  assert.equal(adopted.state, "todo");
-  assert.equal(adopted.work_state, "accepted");
-  assert.equal(adopted.description, task.description);
-  assert.deepEqual(
-    adopted.checklist_items.map((item) => item.done),
-    [true, true, false],
-  );
-  assert.deepEqual(adopted.checklist_items[0], task.checklist_items[0]);
-  assert.deepEqual(adopted.checklist_items[2], task.checklist_items[2]);
-  assert.equal(adopted.checklist_items[1].completed_at, "2026-09-08T03:00:00.000Z");
-  assert.deepEqual(repo.get("work_receipt", proposal.id).completed_checklist_item_ids, [
-    "checked",
-    "verified",
-  ]);
-  service.execute(
-    envelope("AcceptTaskWork", { taskId: task.id, completeTask: true }, "human-finish", [
-      { type: "task", id: task.id, version: adopted.version },
-    ]),
-  );
-  assert.equal(repo.get("task", task.id).state, "done");
-});
-
-test("stale, missing and malformed checklist reports are rejected atomically", () => {
-  for (const scenario of ["stale", "missing", "duplicate", "malformed"]) {
-    const repo = repository();
-    const service = new ApplicationCommandService(repo);
-    createAiTask(service);
-    const task = repo.save("task", {
-      ...repo.get("task", "task-ai"),
-      checklist_items: [{ id: "verified", title: "検証済み", done: false, sort_order: 0 }],
-    });
-    const proposal = saveWorkProposal(repo, task, {
-      completed_checklist_item_ids:
-        scenario === "missing"
-          ? ["missing"]
-          : scenario === "duplicate"
-            ? ["verified", "verified"]
-            : scenario === "malformed"
-              ? "verified"
-              : ["verified"],
-    });
-    if (scenario === "stale") repo.save("task", { ...task, description: "報告後に人が更新" });
-    const before = structuredClone(repo.get("task", task.id));
-    const eventCount = repo.list("change_event").length;
-    assert.throws(
-      () => adoptWorkProposal(service, repo, proposal),
-      /更新されています|チェック項目/,
-    );
-    assert.deepEqual(repo.get("task", task.id), before);
-    assert.equal(repo.get("work_receipt", proposal.id), null);
-    assert.equal(repo.get("ai_proposal", proposal.id).status, "pending");
-    assert.equal(repo.list("change_event").length, eventCount);
-  }
-});
-
-test("accepting a done Work Receipt Proposal starts and records work without completing the Task", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  createAiTask(service);
-  const task = repo.get("task", "task-ai");
-  const proposal = repo.save("ai_proposal", {
-    id: "proposal-unstarted-done",
-    source: "mcp",
-    payload_type: "task_work",
-    payload: {
-      task_work: [
-        {
-          action: "report_done",
-          task_id: task.id,
-          expected_version: task.version,
-          summary: "Requested work is complete.",
-        },
-      ],
-    },
-    status: "pending",
-  });
-
-  let receipt;
-  try {
-    receipt = service.execute(
-      envelope(
-        "ApplyTaskWorkProposal",
-        { proposalId: proposal.id, decision: "accept" },
-        `${proposal.id}:accept`,
-        [
-          { type: "task", id: task.id, version: task.version },
-          { type: "ai_proposal", id: proposal.id, version: proposal.version },
-        ],
-      ),
-    );
-  } catch (error) {
-    assert.fail(`Work Receipt Proposal acceptance failed: ${error.code}: ${error.message}`);
-  }
-
-  assert.equal(receipt.status, "applied");
-  assert.equal(repo.get("ai_proposal", proposal.id).status, "accepted");
-  assert.equal(repo.get("work_receipt", proposal.id).task_id, task.id);
-  const reviewedTask = repo.get("task", task.id);
-  assert.equal(reviewedTask.state, "todo");
-  assert.equal(reviewedTask.work_state, "accepted");
-  assert.ok(reviewedTask.work_started_at);
-  const workActions = repo
-    .list("change_event")
-    .filter((event) => event.command_id?.startsWith(`${proposal.id}:accept:`))
-    .map((event) => event.metadata?.work_action);
-  assert.deepEqual(workActions.sort(), ["accepted", "reported", "started"]);
-  const lifecycleEvents = repo
-    .list("change_event")
-    .filter((event) => event.command_id?.startsWith(`${proposal.id}:accept:`));
-  const startedEvent = lifecycleEvents.find((event) => event.metadata?.work_action === "started");
-  const reportedEvent = lifecycleEvents.find((event) => event.metadata?.work_action === "reported");
-  const acceptedEvent = lifecycleEvents.find((event) => event.metadata?.work_action === "accepted");
-  assert.equal(JSON.parse(startedEvent.after_json).work_state, "in_progress");
-  assert.equal(JSON.parse(reportedEvent.after_json).work_state, "needs_human_review");
-  assert.deepEqual(
-    {
-      state: JSON.parse(acceptedEvent.after_json).state,
-      work_state: JSON.parse(acceptedEvent.after_json).work_state,
-    },
-    { state: "todo", work_state: "accepted" },
-  );
-});
-
-test("done adoption records once, folds earlier reports and preserves AI timestamps", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  createAiTask(service);
-  const task = repo.get("task", "task-ai");
-  const startedAt = "2026-08-08T00:00:00.000Z";
-  const reportedAt = "2026-08-08T01:00:00.000Z";
-  const proposal = (id, action, time) =>
-    repo.save("ai_proposal", {
-      id,
-      source: "mcp",
-      source_app: "codex",
-      payload_type: "task_work",
-      status: "pending",
-      received_at: time,
-      request: { work_started_at: startedAt },
-      payload: {
-        task_work: [
-          {
-            task_id: task.id,
-            expected_version: task.version,
-            action,
-            reported_at: time,
-            summary: id,
-            caller: "Codex",
-            source_session: "session-a",
-          },
-        ],
-      },
-    });
-  const progress = proposal("earlier-report", "append_receipt", "2026-08-08T00:30:00.000Z");
-  const done = proposal("final-report", "report_done", reportedAt);
-  const command = {
-    ...envelope(
-      "ApplyTaskWorkProposal",
-      { proposalId: done.id, decision: "accept", coveredProposalIds: [progress.id] },
-      "accept-final",
-      [
-        { type: "task", id: task.id, version: task.version },
-        { type: "ai_proposal", id: done.id, version: done.version },
-        { type: "ai_proposal", id: progress.id, version: progress.version },
-      ],
-    ),
-    issuedAt: "2026-08-09T05:00:00.000Z",
-  };
-  const receipt = service.execute(command);
-  assert.equal(repo.get("task", task.id).state, "todo");
-  assert.equal(repo.get("ai_proposal", progress.id).status, "rejected");
-  assert.equal(repo.get("ai_proposal", progress.id).quarantine_reason, `完了報告に集約:${done.id}`);
-  assert.equal(repo.get("ai_proposal", progress.id).payload.task_work[0].summary, progress.id);
-  assert.equal(repo.list("work_receipt").length, 1);
-  assert.equal(repo.get("work_receipt", done.id).started_at, startedAt);
-  assert.equal(
-    repo.list("change_event").find((event) => event.metadata?.work_action === "reported")
-      .occurred_at,
-    reportedAt,
-  );
-  assert.equal(repo.get("task", task.id).completed_at || null, null);
-  assert.ok(
-    receipt.changes.some(
-      (change) => change.type === "ai_proposal" && change.entity.id === progress.id,
-    ),
-  );
-  service.execute(command);
-  assert.equal(repo.list("work_receipt").length, 1);
-});
-
-test("採用して完了の後半だけが失敗しても、完了だけを再試行でき、Receiptは二重にならない（#602）", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  createAiTask(service);
-  const task = repo.get("task", "task-ai");
-  const proposal = saveWorkProposal(repo, task);
-
-  // 前半: 採用。Receiptは1件で、Taskは完了しない。
-  const adoptCommand = envelope(
-    "ApplyTaskWorkProposal",
-    { proposalId: proposal.id, decision: "accept" },
-    `${proposal.id}:accept`,
-    [
-      { type: "task", id: task.id, version: task.version },
-      { type: "ai_proposal", id: proposal.id, version: proposal.version },
-    ],
-  );
-  service.execute(adoptCommand);
-  const acceptedTask = repo.get("task", task.id);
-  assert.equal(repo.list("work_receipt").length, 1);
-  assert.equal(acceptedTask.state, "todo");
-  assert.equal(acceptedTask.work_state, "accepted");
-  assert.equal(acceptedTask.completed_at || null, null);
-
-  // 後半: 古い版で完了しようとすると競合し、Taskは未完了のまま。
-  assert.throws(
-    () =>
-      service.execute(
-        envelope(
-          "AcceptTaskWork",
-          { taskId: task.id, receiptId: proposal.id, completeTask: true },
-          `${proposal.id}:accept:complete`,
-          [{ type: "task", id: task.id, version: task.version }],
-        ),
-      ),
-    /保存対象が更新済み/,
-  );
-  assert.equal(repo.get("task", task.id).state, "todo");
-  assert.equal(repo.list("work_receipt").length, 1);
-
-  // 採用Commandの再実行は同じ結果を返し、Receiptを増やさない。
-  assert.equal(service.execute(adoptCommand).replayed, true);
-  assert.equal(repo.list("work_receipt").length, 1);
-
-  // 完了だけを再試行する。Receiptは1件のまま。
-  const completed = service.execute(
-    envelope(
-      "AcceptTaskWork",
-      { taskId: task.id, receiptId: proposal.id, completeTask: true },
-      `${proposal.id}:accept:complete`,
-      [{ type: "task", id: task.id, version: Number(acceptedTask.version) }],
-    ),
-  );
-  assert.equal(completed.status, "applied");
-  assert.equal(repo.get("task", task.id).state, "done");
-  assert.ok(repo.get("task", task.id).completed_at);
-  assert.equal(repo.list("work_receipt").length, 1);
-});
-
-test("採用前の成果報告も差戻せて、理由が残り要対応から外れる（#602 差戻し）", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  createAiTask(service);
-  const task = repo.get("task", "task-ai");
-  const proposal = saveWorkProposal(repo, task, {
-    executor_kind: "ai_agent",
-    executor_label: "Codex",
-  });
-  // 報告が届いた状態（確認待ち）。採用前なのでWork Receiptはまだ無い。
-  const reviewTask = repo.save("task", {
-    ...repo.get("task", task.id),
-    work_state: "needs_human_review",
-    work_reported_at: "2026-09-08T03:00:00.000Z",
-  });
-  assert.equal(repo.list("work_receipt").length, 0);
-  assert.equal(repo.get("ai_proposal", proposal.id).status, "pending");
-
-  const returned = service.execute(
-    envelope(
-      "ReturnTaskWork",
-      { taskId: task.id, receiptId: proposal.id, reviewNote: "検証の条件を明記してください。" },
-      "return-pending-report",
-      [{ type: "task", id: task.id, version: reviewTask.version }],
-    ),
-  );
-  assert.equal(returned.status, "applied");
-  const next = repo.get("task", task.id);
-  assert.equal(next.state, "todo");
-  assert.equal(next.work_state, "ready_for_agent");
-  assert.equal(next.work_review_note, "検証の条件を明記してください。");
-  assert.equal(next.work_reported_at ?? null, null);
-  // 採用していないのでReceiptは作らない。報告は判断として決着する。
-  assert.equal(repo.list("work_receipt").length, 0);
-  const decided = repo.get("ai_proposal", proposal.id);
-  assert.equal(decided.status, "rejected");
-  assert.equal(decided.quarantine_reason, "差戻し:検証の条件を明記してください。");
-  const event = repo
-    .list("change_event")
-    .find((entry) => entry.metadata?.work_action === "returned");
-  assert.ok(event);
-  assert.equal(event.metadata.review_note, "検証の条件を明記してください。");
-  assert.equal(event.metadata.executor_label, "Codex");
-});
-
-test("報告が無いTaskは差戻せない", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  createAiTask(service);
-  const task = repo.save("task", {
-    ...repo.get("task", "task-ai"),
-    work_state: "needs_human_review",
-    work_attempt_id: "11111111-1111-4111-8111-111111111111",
-    work_reported_at: "2026-09-08T03:00:00.000Z",
-  });
-  assert.throws(
-    () =>
-      service.execute(
-        envelope(
-          "ReturnTaskWork",
-          { taskId: task.id, reviewNote: "やり直してください。" },
-          "return-without-report",
-          [{ type: "task", id: task.id, version: task.version }],
-        ),
-      ),
-    /差戻し対象の報告がありません/,
-  );
-  assert.equal(repo.get("task", task.id).work_review_note ?? null, null);
-});
-
-test("public ReportTaskDone cannot use the proposal-only implicit start context", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  createAiTask(service);
-
-  assert.throws(
-    () =>
-      service.execute(
-        envelope(
-          "ReportTaskDone",
-          {
-            taskId: "task-ai",
-            startIfReady: true,
-            receipt: {
-              id: "crafted-direct-report",
-              task_id: "task-ai",
-              executor_kind: "ai_agent",
-              executor_label: "Crafted agent",
-              reported_at: "2026-08-08T00:01:00.000Z",
-              summary: "This must remain a Proposal.",
-              completed_items: [],
-              changed_or_created_items: [],
-            },
-          },
-          "crafted-direct-report",
-          [{ type: "task", id: "task-ai", version: 1 }],
-          { kind: "ai_agent", id: "crafted-agent" },
-          "mcp",
-        ),
-      ),
-    /内部用フィールド|INVALID_PAYLOAD/,
-  );
-  assert.equal(repo.get("task", "task-ai").work_state, "ready_for_agent");
-  assert.equal(repo.get("work_receipt", "crafted-direct-report"), null);
-});
-
-test("public AcceptTaskWork cannot select an older receipt through an internal exact-match flag", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  createAiTask(service);
-  service.execute(
-    envelope("StartTaskWork", { taskId: "task-ai" }, "start-for-stale-review", [
-      { type: "task", id: "task-ai", version: 1 },
-    ]),
-  );
-  service.execute(
-    envelope(
-      "ReportTaskDone",
-      {
-        taskId: "task-ai",
-        receipt: {
-          id: "receipt-older",
-          task_id: "task-ai",
-          executor_kind: "ai_agent",
-          executor_label: "Codex",
-          reported_at: "2026-08-08T00:01:00.000Z",
-          summary: "Older report.",
-          completed_items: [],
-          changed_or_created_items: [],
-        },
-      },
-      "report-for-stale-review",
-      [{ type: "task", id: "task-ai", version: 2 }],
-    ),
-  );
-  repo.save("work_receipt", {
-    ...repo.get("work_receipt", "receipt-older"),
-    id: "receipt-newer",
-    reported_at: "2026-08-08T00:02:00.000Z",
-    summary: "Newer report.",
-  });
-
-  assert.throws(
-    () =>
-      service.execute(
-        envelope(
-          "AcceptTaskWork",
-          {
-            taskId: "task-ai",
-            receiptId: "receipt-older",
-            acceptExactReceipt: true,
-          },
-          "crafted-stale-accept",
-          [{ type: "task", id: "task-ai", version: 3 }],
-        ),
-      ),
-    /内部用フィールド|INVALID_PAYLOAD/,
-  );
-  assert.equal(repo.get("task", "task-ai").work_state, "needs_human_review");
-});
-
-test("repository/domain write invariant blocks every direct AI completion and normalizes reassignment", () => {
+test("repository/domain write invariant blocks every direct AI completion and refuses reassignment", () => {
   const base = {
     id: "task-invariant",
     title: "Invariant",
@@ -626,57 +168,60 @@ test("repository/domain write invariant blocks every direct AI completion and no
     "accepted",
   );
 
-  const assignedToAi = normalizeTaskAssignment(
-    { ...base, intended_executor: "ai_agent", work_state: "accepted" },
-    { ...base, intended_executor: "human", work_state: "not_delegated" },
+  // 担当（委任）は #755 束10b から書かない。変える保存は断り、同じ値と欄の無いTaskは通す。
+  // 作業の状態を書き換えて「委任しなおし」にすることもない。
+  for (const [previous, next] of [
+    ["human", "ai_agent"],
+    ["ai_agent", "self"],
+    [undefined, "ai_agent"],
+  ])
+    assert.throws(
+      () =>
+        normalizeTaskAssignment(
+          { ...base, intended_executor: next, work_state: "accepted" },
+          { ...base, intended_executor: previous, work_state: "in_progress" },
+        ),
+      /担当（委任）は変えられません/,
+    );
+  const kept = normalizeTaskAssignment(
+    { ...base, intended_executor: "self", work_state: "in_progress" },
+    { ...base, work_state: "in_progress" },
   );
-  assert.equal(assignedToAi.work_state, "ready_for_agent");
-  assert.equal(assignedToAi.work_started_at, null);
-  const assignedAway = normalizeTaskAssignment(
-    { ...base, intended_executor: "self", work_state: "accepted" },
-    { ...base, intended_executor: "ai_agent", work_state: "accepted" },
-  );
-  assert.equal(assignedAway.work_state, "not_delegated");
-  assert.throws(
-    () =>
-      normalizeTaskAssignment(
-        { ...base, intended_executor: "self", work_state: "in_progress" },
-        { ...base, intended_executor: "ai_agent", work_state: "in_progress" },
-      ),
-    /作業中または確認中/,
-  );
+  assert.equal(kept.work_state, "in_progress");
+  assert.equal("work_started_at" in kept, false);
+  assert.deepEqual(normalizeTaskAssignment({ ...base, intended_executor: "ai_agent" }, null), {
+    ...base,
+    intended_executor: "ai_agent",
+  });
 
   const repo = repository();
   const service = new ApplicationCommandService(repo);
   service.execute(
-    envelope(
-      "CreateTask",
-      {
-        task: {
-          ...base,
-          id: "task-reassign",
-          intended_executor: "self",
-          work_state: "not_delegated",
-        },
-      },
-      "create-reassign",
+    envelope("CreateTask", { task: { ...base, id: "task-reassign" } }, "create-reassign"),
+  );
+  const created = repo.get("task", "task-reassign");
+  assert.equal("intended_executor" in created, false);
+  assert.equal("work_state" in created, false);
+  assert.throws(() =>
+    service.execute(
+      envelope("UpdateTask", { task: { ...created, intended_executor: "ai_agent" } }, "assign-ai", [
+        { type: "task", id: "task-reassign", version: 1 },
+      ]),
     ),
   );
-  service.execute(
-    envelope(
-      "UpdateTask",
-      {
-        task: {
-          ...repo.get("task", "task-reassign"),
-          intended_executor: "ai_agent",
-          work_state: "accepted",
-        },
-      },
-      "assign-ai",
-      [{ type: "task", id: "task-reassign", version: 1 }],
-    ),
+  assert.throws(
+    () =>
+      service.execute(
+        envelope(
+          "UpdateTask",
+          { task: { ...created, work_state: "ready_for_agent" } },
+          "ready-ai",
+          [{ type: "task", id: "task-reassign", version: 1 }],
+        ),
+      ),
+    /作業の状態（work_state）は変えられません/,
   );
-  assert.equal(repo.get("task", "task-reassign").work_state, "ready_for_agent");
+  assert.deepEqual(repo.get("task", "task-reassign"), created);
 });
 
 test("direct Save, Today, MCP proposal, and Focus completion all share the AI completion boundary", () => {
@@ -706,17 +251,11 @@ test("direct Save, Today, MCP proposal, and Focus completion all share the AI co
   assert.doesNotMatch(drawer, /AIへ渡る内容を確認/);
   assert.doesNotMatch(drawer, /AIを起動して渡す/);
   assert.doesNotMatch(drawer, /StartTaskWork/);
+  // 作業報告の追加・承認・差し戻し・質問への返答は #755 束10b で外した。作業履歴は読むだけ。
+  assert.doesNotMatch(drawer, /ReportTaskDone|AcceptTaskWork|ReturnTaskWork|ReplyToAgentRequest/);
   assert.doesNotMatch(
     drawer,
     /useEffect\(\(\) => \{\s*if \(isAiDelegationReady\) setWorkOpen\(true\);/,
-  );
-  assert.match(
-    drawer,
-    /key=\{`\$\{task\.id\}:\$\{task\.work_state \|\| task\.intended_executor \|\| "not_delegated"\}`\}/,
-  );
-  assert.match(
-    drawer,
-    /key=\{`\$\{taskForWorkSection\.id\}:\$\{taskForWorkSection\.work_state \|\| taskForWorkSection\.intended_executor \|\| "not_delegated"\}`\}/,
   );
 
   const repo = repository();
@@ -799,7 +338,7 @@ test("direct Save, Today, MCP proposal, and Focus completion all share the AI co
         ),
         source: "mcp",
       }),
-    /AcceptTaskWork/,
+    /受け入れ（work_state=accepted）を書けません/,
   );
 });
 
@@ -820,112 +359,11 @@ test("ToDo一覧とボード詳細から編集Drawerへ進み、AI Readyの切�
   assert.match(todo, /<TaskBoard[\s\S]*?onOpen=\{[\s\S]*?mode: "view"/);
   assert.match(drawer, /close\(\{ type: "task", mode: "edit", entity:/);
   assert.doesNotMatch(drawer, /onPrepareAiDelegation/);
-  // AI Readyの切り替え（一覧の行と編集の欄）は外した。保存済みの委任の値は隠し欄でそのまま残す。
+  // AI Readyの切り替え（一覧の行と編集の欄）は外した。委任の欄は書かない（#755 束10b）ので、隠し欄も
+  // 持たず、保存済みの値だけをそのまま運ぶ。
   assert.doesNotMatch(todo, /toggleAiReady|AI Readyにする/);
   assert.doesNotMatch(taskFields, /AI Ready|setIntendedExecutor|canToggleAiReady/);
-  assert.match(taskFields, /name="intended_executor" value=\{intendedExecutor\}/);
-  assert.match(taskFields, /name="work_state" value=\{preservedWorkState\}/);
-});
-
-test("AI report stays needs_human_review and cannot complete before human accept", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  createAiTask(service);
-  service.execute(
-    envelope(
-      "StartTaskWork",
-      { taskId: "task-ai", executorKind: "ai_agent", executorIdentity: "Codex" },
-      "start-ai",
-      [{ type: "task", id: "task-ai", version: 1 }],
-    ),
-  );
-  const report = service.execute(
-    envelope(
-      "ReportTaskDone",
-      {
-        taskId: "task-ai",
-        receipt: {
-          id: "receipt-ai-1",
-          task_id: "task-ai",
-          executor_kind: "ai_agent",
-          executor_label: "Codex",
-          reported_at: "2026-08-08T00:01:00.000Z",
-          summary: "Implemented the requested change.",
-          completed_items: ["domain"],
-          changed_or_created_items: ["src/domain.ts"],
-          external_references: [
-            {
-              kind: "merge_request",
-              provider: "gitlab",
-              display_label: "!42",
-              url: "https://gitlab.example/group/project/-/merge_requests/42?utm_source=agent#overview",
-              external_id: "42",
-            },
-          ],
-        },
-      },
-      "report-ai",
-      [{ type: "task", id: "task-ai", version: 2 }],
-      { kind: "ai_agent", id: "codex" },
-      "mcp",
-    ),
-  );
-  assert.equal(repo.get("task", "task-ai").work_state, "needs_human_review");
-  assert.ok(report.changes.some(({ type }) => type === "work_receipt"));
-  assert.equal(repo.get("work_receipt", "receipt-ai-1").runtime_metadata.report_kind, "done");
-  assert.deepEqual(repo.get("work_receipt", "receipt-ai-1").external_references, [
-    {
-      kind: "merge_request",
-      provider: "gitlab",
-      display_label: "!42",
-      url: "https://gitlab.example/group/project/-/merge_requests/42",
-      external_id: "42",
-    },
-  ]);
-  // MCPを通った完了は、本人を名乗っても受け入れ前には通さない。本人の画面からの完了は通す（#755 束10a。
-  // 下の「本人はAIに委任したTaskを…」の試験）。
-  assert.throws(
-    () =>
-      service.execute(
-        envelope(
-          "CompleteTask",
-          { taskId: "task-ai" },
-          "complete-too-early",
-          [{ type: "task", id: "task-ai", version: 3 }],
-          { kind: "user" },
-          "mcp",
-        ),
-      ),
-    /AIの報告だけではTaskを完了できません/,
-  );
-  assert.throws(
-    () =>
-      service.execute(
-        envelope(
-          "AcceptTaskWork",
-          { taskId: "task-ai" },
-          "ai-accept",
-          [{ type: "task", id: "task-ai", version: 3 }],
-          { kind: "ai_agent", id: "codex" },
-          "mcp",
-        ),
-      ),
-    /人間UIからのみ/,
-  );
-  assert.throws(
-    () =>
-      service.execute(
-        envelope(
-          "ReturnTaskWork",
-          { taskId: "task-ai", reviewNote: "再確認してください。" },
-          "mcp-return",
-          [{ type: "task", id: "task-ai", version: 3 }],
-          { kind: "user" },
-          "mcp",
-        ),
-      ),
-    /人間UIからのみ/,
-  );
+  assert.doesNotMatch(taskFields, /name="intended_executor"|name="work_state"/);
 });
 
 test("SQLite repository enforces AI completion, append-only receipts, and task receipt cascade restore", async () => {
@@ -1085,401 +523,6 @@ test("作業単位IDと質問IDはSQLiteへ保存され、開き直しても残�
   }
 });
 
-test("human UI accept unlocks ordinary Task completion and receipt metadata is canonical", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  createAiTask(service);
-  repo.save("ai_proposal", {
-    id: "proposal-mcp",
-    source: "mcp",
-    payload_type: "task_work",
-    payload: { task_work: [{ action: "report_done", task_id: "task-ai" }] },
-    status: "pending",
-  });
-  service.execute(
-    envelope("StartTaskWork", { taskId: "task-ai" }, "start-ai-2", [
-      { type: "task", id: "task-ai", version: 1 },
-    ]),
-  );
-  const report = service.execute(
-    envelope(
-      "ReportTaskDone",
-      {
-        taskId: "task-ai",
-        receipt: {
-          id: "receipt-ai-2",
-          task_id: "task-ai",
-          executor_kind: "ai_agent",
-          executor_label: "Codex",
-          reported_at: "2026-08-08T00:01:00.000Z",
-          summary: "Report",
-          completed_items: [],
-          changed_or_created_items: [],
-          source_session: "proposal-mcp",
-          version: 99,
-          deleted_at: "spoofed",
-          source: "spoofed",
-        },
-      },
-      "report-ai-2",
-      [{ type: "task", id: "task-ai", version: 2 }],
-    ),
-  );
-  const accepted = service.execute(
-    envelope("AcceptTaskWork", { taskId: "task-ai" }, "human-accept", [
-      { type: "task", id: "task-ai", version: 3 },
-    ]),
-  );
-  assert.equal(accepted.status, "applied");
-  const receipt = repo.get("work_receipt", "receipt-ai-2");
-  assert.equal(receipt.deleted_at, undefined);
-  assert.equal(receipt.source, "ai");
-  assert.deepEqual(receipt.provenance, {
-    reported_via: "mcp",
-    proposal_id: "proposal-mcp",
-    imported_by: "human",
-  });
-  assert.equal(receipt.version, 1);
-  const reportEvent = repo.get("change_event", report.events[0]);
-  assert.equal(reportEvent.source, "ai");
-  assert.equal(reportEvent.event_kind, "task_ai_reported");
-  const completed = service.execute(
-    envelope("CompleteTask", { taskId: "task-ai" }, "human-complete", [
-      { type: "task", id: "task-ai", version: 4 },
-    ]),
-  );
-  assert.equal(repo.get("task", "task-ai").state, "done");
-  assert.equal(completed.status, "applied");
-});
-
-test("MCP Receipt provenance requires a matching task_work proposal", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  service.execute(
-    envelope(
-      "CreateTask",
-      {
-        task: {
-          id: "task-ai-unrelated",
-          title: "Unrelated AI work",
-          state: "todo",
-          project_id: "theme-personal-default",
-          intended_executor: "ai_agent",
-          requester: "self",
-          work_state: "ready_for_agent",
-        },
-      },
-      "create-unrelated",
-    ),
-  );
-  repo.save("ai_proposal", {
-    id: "proposal-wrong-task",
-    source: "mcp",
-    payload_type: "task_work",
-    payload: { task_work: [{ action: "report_done", task_id: "another-task" }] },
-    status: "pending",
-  });
-  service.execute(
-    envelope("StartTaskWork", { taskId: "task-ai-unrelated" }, "start-unrelated", [
-      { type: "task", id: "task-ai-unrelated", version: 1 },
-    ]),
-  );
-  const report = service.execute(
-    envelope(
-      "ReportTaskDone",
-      {
-        taskId: "task-ai-unrelated",
-        receipt: {
-          id: "receipt-wrong-provenance",
-          task_id: "task-ai-unrelated",
-          executor_kind: "ai_agent",
-          executor_label: "Codex",
-          reported_at: "2026-08-08T00:03:00.000Z",
-          summary: "Report with an unrelated proposal id",
-          completed_items: [],
-          changed_or_created_items: [],
-          source_session: "proposal-wrong-task",
-        },
-      },
-      "report-unrelated",
-      [{ type: "task", id: "task-ai-unrelated", version: 2 }],
-    ),
-  );
-  const receipt = repo.get("work_receipt", "receipt-wrong-provenance");
-  assert.equal(receipt.source_session, undefined);
-  assert.deepEqual(receipt.provenance, { reported_via: "main_ui", imported_by: "human" });
-  assert.equal(repo.get("change_event", report.events[0]).source, "ai");
-});
-
-test("MCP interim receipt keeps work in progress and only the done report enters human review", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  createAiTask(service);
-  service.execute(
-    envelope("StartTaskWork", { taskId: "task-ai" }, "start-sequence", [
-      { type: "task", id: "task-ai", version: 1 },
-    ]),
-  );
-
-  repo.save("ai_proposal", {
-    id: "proposal-progress",
-    source: "mcp",
-    payload_type: "task_work",
-    payload: { task_work: [{ action: "append_receipt", task_id: "task-ai" }] },
-    request: { tool: "tasken.append_work_receipt", caller: "Codex", idempotency_key: "progress-1" },
-    status: "pending",
-  });
-  const progress = service.execute(
-    envelope(
-      "AppendWorkReceipt",
-      {
-        taskId: "task-ai",
-        receipt: {
-          id: "receipt-progress",
-          task_id: "task-ai",
-          executor_kind: "ai_agent",
-          executor_label: "Codex",
-          reported_at: "2026-08-09T00:02:00.000Z",
-          summary: "Implemented the read projection",
-          completed_items: ["read projection"],
-          changed_or_created_items: ["taskContext.mjs"],
-          source_session: "proposal-progress",
-        },
-      },
-      "proposal-progress",
-      [{ type: "task", id: "task-ai", version: 2 }],
-    ),
-  );
-  assert.equal(repo.get("task", "task-ai").work_state, "in_progress");
-  assert.equal(repo.get("task", "task-ai").work_reported_at, null);
-  assert.equal(repo.get("change_event", progress.events[0]).event_kind, "task_work_recorded");
-  assert.equal(repo.get("change_event", progress.events[0]).metadata.work_action, "appended");
-
-  repo.save("ai_proposal", {
-    id: "proposal-done",
-    source: "mcp",
-    payload_type: "task_work",
-    payload: { task_work: [{ action: "report_done", task_id: "task-ai" }] },
-    request: { tool: "tasken.report_task_done", caller: "Codex", idempotency_key: "done-1" },
-    status: "pending",
-  });
-  const done = service.execute(
-    envelope(
-      "ReportTaskDone",
-      {
-        taskId: "task-ai",
-        receipt: {
-          id: "receipt-done",
-          task_id: "task-ai",
-          executor_kind: "ai_agent",
-          executor_label: "Codex",
-          reported_at: "2026-08-09T00:03:00.000Z",
-          summary: "Task implementation is ready for review",
-          completed_items: ["all acceptance criteria"],
-          changed_or_created_items: ["taskContext.mjs", "server.mjs"],
-          source_session: "proposal-done",
-        },
-      },
-      "proposal-done",
-      [{ type: "task", id: "task-ai", version: 3 }],
-    ),
-  );
-  assert.equal(repo.get("task", "task-ai").work_state, "needs_human_review");
-  assert.equal(repo.get("task", "task-ai").work_reported_at, "2026-08-09T00:03:00.000Z");
-  assert.equal(repo.get("change_event", done.events[0]).event_kind, "task_ai_reported");
-  assert.equal(repo.get("change_event", done.events[0]).metadata.work_action, "reported");
-  assert.equal(repo.list("work_receipt").length, 2);
-});
-
-test("explicit completion accepts an append receipt from in-progress while plain acceptance stays review-only", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  createAiTask(service);
-  service.execute(
-    envelope("StartTaskWork", { taskId: "task-ai" }, "start-append-complete", [
-      { type: "task", id: "task-ai", version: 1 },
-    ]),
-  );
-  repo.save("ai_proposal", {
-    id: "proposal-progress-complete",
-    source: "mcp",
-    payload_type: "task_work",
-    payload: { task_work: [{ action: "append_receipt", task_id: "task-ai" }] },
-    request: {
-      tool: "tasken.append_work_receipt",
-      caller: "Codex",
-      idempotency_key: "progress-complete",
-    },
-    status: "pending",
-  });
-  service.execute(
-    envelope(
-      "AppendWorkReceipt",
-      {
-        taskId: "task-ai",
-        receipt: {
-          id: "receipt-progress-complete",
-          task_id: "task-ai",
-          executor_kind: "ai_agent",
-          executor_label: "Codex",
-          reported_at: "2026-08-09T00:05:00.000Z",
-          summary: "追報告",
-          completed_items: [],
-          changed_or_created_items: [],
-          source_session: "proposal-progress-complete",
-        },
-      },
-      "proposal-progress-complete",
-      [{ type: "task", id: "task-ai", version: 2 }],
-    ),
-  );
-  const inProgress = repo.get("task", "task-ai");
-  assert.equal(inProgress.work_state, "in_progress");
-  assert.equal(inProgress.state, "todo");
-
-  // 採用だけでは作業中のまま（既存契約を維持する）
-  assert.throws(
-    () =>
-      service.execute(
-        envelope("AcceptTaskWork", { taskId: "task-ai" }, "accept-progress-only", [
-          { type: "task", id: "task-ai", version: inProgress.version },
-        ]),
-      ),
-    /確認待ちのTaskだけをAcceptできます/,
-  );
-
-  // 人が明示的に完了を選んだときだけ、作業中の追加報告から完了できる
-  service.execute(
-    envelope(
-      "AcceptTaskWork",
-      { taskId: "task-ai", receiptId: "receipt-progress-complete", completeTask: true },
-      "complete-from-progress",
-      [{ type: "task", id: "task-ai", version: inProgress.version }],
-    ),
-  );
-  const completed = repo.get("task", "task-ai");
-  assert.equal(completed.state, "done");
-  assert.equal(completed.work_state, "accepted");
-  assert.ok(completed.completed_at);
-});
-
-test("MCP blocker report appends a receipt, retains audit metadata, and moves work to blocked without completing Task", () => {
-  const repo = repository();
-  const service = new ApplicationCommandService(repo);
-  createAiTask(service);
-  repo.save("ai_proposal", {
-    id: "proposal-start",
-    source: "mcp",
-    payload_type: "task_work",
-    payload: {
-      task_work: [
-        {
-          action: "start",
-          task_id: "task-ai",
-          repository_context: {
-            repository_context_id: "repo-1",
-            provider: "github",
-            repository_slug: "mryk814/tasuken",
-            branch: "codex/issue-279-task-context",
-            cwd: "C:/private/must-not-persist",
-            remotes: ["https://user:secret@github.com/mryk814/tasuken.git"],
-          },
-        },
-      ],
-    },
-    request: { tool: "tasken.start_task_work", caller: "Codex", idempotency_key: "start-1" },
-    status: "pending",
-  });
-  const started = service.execute(
-    envelope(
-      "StartTaskWork",
-      { taskId: "task-ai", sourceSession: "proposal-start" },
-      "proposal-start",
-      [{ type: "task", id: "task-ai", version: 1 }],
-    ),
-  );
-  assert.deepEqual(repo.get("change_event", started.events[0]).metadata.repository_context, {
-    repository_context_id: "repo-1",
-    provider: "github",
-    repository_slug: "mryk814/tasuken",
-    branch: "codex/issue-279-task-context",
-  });
-  repo.save("ai_proposal", {
-    id: "proposal-blocked",
-    source: "mcp",
-    payload_type: "task_work",
-    payload: {
-      task_work: [
-        { action: "report_blocked", task_id: "task-ai", expected_version: 2, caller: "Codex" },
-      ],
-    },
-    request: {
-      tool: "tasken.report_task_blocked",
-      caller: "Codex",
-      source_session: "codex-session-42",
-      idempotency_key: "blocker-1",
-    },
-    created_at: "2026-08-09T00:02:00.000Z",
-    status: "pending",
-  });
-  service.execute(
-    envelope(
-      "ReportTaskBlocked",
-      {
-        taskId: "task-ai",
-        receipt: {
-          id: "receipt-blocked",
-          task_id: "task-ai",
-          executor_kind: "ai_agent",
-          executor_label: "Codex",
-          reported_at: "2026-08-09T00:03:00.000Z",
-          summary: "Credential is missing",
-          completed_items: ["Inspected configuration"],
-          changed_or_created_items: [],
-          verification: [],
-          remaining_work: ["Provide credential"],
-          source_session: "proposal-blocked",
-          repository_context: {
-            repository_context_id: "repo-1",
-            provider: "github",
-            repository_slug: "mryk814/tasuken",
-            branch: "codex/issue-279-task-context",
-            cwd: "C:/private/must-not-persist",
-            workspace_folder: "C:/private/tasuken",
-            remotes: ["https://user:secret@github.com/mryk814/tasuken.git"],
-          },
-        },
-      },
-      "proposal-blocked",
-      [{ type: "task", id: "task-ai", version: 2 }],
-    ),
-  );
-
-  const task = repo.get("task", "task-ai");
-  const receipt = repo.get("work_receipt", "receipt-blocked");
-  assert.equal(task.state, "todo");
-  assert.equal(task.work_state, "blocked");
-  assert.equal(receipt.provenance.reported_via, "mcp");
-  assert.equal(receipt.provenance.caller, "Codex");
-  assert.equal(receipt.provenance.source_session, "codex-session-42");
-  assert.equal(receipt.provenance.idempotency_key, "blocker-1");
-  assert.deepEqual(receipt.repository_context, {
-    repository_context_id: "repo-1",
-    provider: "github",
-    repository_slug: "mryk814/tasuken",
-    branch: "codex/issue-279-task-context",
-  });
-  assert.equal(JSON.stringify(receipt).includes("C:/private"), false);
-  assert.equal(JSON.stringify(receipt).includes("secret"), false);
-
-  service.execute(
-    envelope("StartTaskWork", { taskId: "task-ai" }, "resume-after-block", [
-      { type: "task", id: "task-ai", version: 3 },
-    ]),
-  );
-  assert.equal(repo.get("task", "task-ai").work_state, "in_progress");
-});
-
 // 本人の操作による完了は、AIの担当かどうかに関わらず常に通す（#755 束10a）。AI Readyの切り替えと
 // 「委任を解除」を外したので、前の版で委任したTaskを本人が完了できないと、どこからも閉じられない。
 // 受け入れ（work_state=accepted）が要るのは、AIが自分で完了にしようとする時だけ。
@@ -1513,7 +556,7 @@ test("本人はAIに委任したTaskをどの作業状態からでも完了・�
             "mcp",
           ),
         ),
-      /AIの報告だけではTaskを完了できません|直接変更・完了できません/,
+      /AIの報告だけではTaskを完了できません|変更・完了できません/,
       workState,
     );
 
@@ -1545,4 +588,127 @@ test("本人はAIに委任したTaskをどの作業状態からでも完了・�
     assert.equal(task.state, "done", workState);
     assert.doesNotThrow(() => normalizeEntity("task", task), workState);
   }
+});
+
+// #755 束10b: 前の版で届いた作業報告の案は、採っても見送っても Task・Work Receipt・work_state を
+// 変えない。案の状態だけが決まり、報告の中身は案に残って作業の履歴として読める。
+test("前の版の作業報告の案を採っても見送っても、Taskと作業報告（Receipt）は変わらない（#755 束10b）", () => {
+  for (const [workState, action] of [
+    ["in_progress", "report_done"],
+    ["blocked", "report_blocked"],
+    ["needs_human_review", "append_receipt"],
+  ]) {
+    const repo = repository();
+    const service = new ApplicationCommandService(repo);
+    repo.save("task", {
+      id: "task-legacy",
+      title: "前の版で委任したTask",
+      state: "todo",
+      priority: "normal",
+      project_id: "theme-personal-default",
+      requester: "self",
+      intended_executor: "ai_agent",
+      work_state: workState,
+    });
+    const before = repo.get("task", "task-legacy");
+    const accepted = saveWorkProposal(repo, before, {
+      action,
+      completed_checklist_item_ids: ["checked-1"],
+    });
+    const rejected = saveWorkProposal(repo, before, { action });
+
+    const receipt = adoptWorkProposal(service, repo, accepted);
+    assert.equal(receipt.status, "applied", workState);
+    assert.equal(repo.get("ai_proposal", accepted.id).status, "accepted", workState);
+    // 同じ決定の再送（スマホの送信待ち・預かった決定）は、保存済みの答えを返して何も増やさない。
+    const events = repo.list("change_event").length;
+    const replay = service.execute(
+      envelope(
+        "ApplyTaskWorkProposal",
+        { proposalId: accepted.id, decision: "accept" },
+        `${accepted.id}:accept`,
+        [
+          { type: "task", id: before.id, version: before.version },
+          { type: "ai_proposal", id: accepted.id, version: accepted.version },
+        ],
+      ),
+    );
+    assert.equal(replay.commandId, receipt.commandId, workState);
+    assert.equal(replay.name, "ApplyTaskWorkProposal", workState);
+    assert.equal(repo.list("change_event").length, events, workState);
+    // Taskの版がずれていても（前の版の画面やスマホが古い版を送っても）採れる。
+    service.execute(
+      envelope(
+        "ApplyTaskWorkProposal",
+        { proposalId: rejected.id, decision: "reject" },
+        `${rejected.id}:reject`,
+        [
+          { type: "task", id: before.id, version: 0 },
+          { type: "ai_proposal", id: rejected.id, version: rejected.version },
+        ],
+      ),
+    );
+    assert.equal(repo.get("ai_proposal", rejected.id).status, "rejected", workState);
+
+    assert.deepEqual(repo.get("task", "task-legacy"), before, workState);
+    assert.equal(repo.list("work_receipt").length, 0, workState);
+    // 採った報告は、案のまま作業の履歴として読める（Receiptは無い）。
+    const model = deriveAgentWorkState({
+      task: repo.get("task", "task-legacy"),
+      proposals: repo.list("ai_proposal"),
+      receipts: repo.list("work_receipt"),
+    });
+    const report = model.reports.find((entry) => entry.proposalId === accepted.id);
+    assert.equal(report.proposalStatus, "accepted", workState);
+    assert.equal(report.receiptId, null, workState);
+    assert.equal("attention" in model, false);
+
+    // 決めた案はもう一度決められない。作業報告ではない案はこの口で決めない。
+    assert.throws(() => adoptWorkProposal(service, repo, repo.get("ai_proposal", accepted.id)));
+    repo.save("ai_proposal", { id: "proposal-note", source: "mcp", payload_type: "notes" });
+    assert.throws(
+      () =>
+        service.execute(
+          envelope(
+            "ApplyTaskWorkProposal",
+            { proposalId: "proposal-note", decision: "accept" },
+            "note-via-task-work",
+            [{ type: "ai_proposal", id: "proposal-note", version: 1 }],
+          ),
+        ),
+      /作業報告の案ではありません/,
+    );
+  }
+});
+
+// 委任の流れの受け口は外した。前の版の端末の送信待ちに残っても、知らない Command として断る。
+test("外した委任の流れのCommandは、知らないCommandとして何も保存せずに断る（#755 束10b）", () => {
+  const repo = repository();
+  const service = new ApplicationCommandService(repo);
+  createAiTask(service);
+  const task = repo.get("task", "task-ai");
+  for (const name of [
+    "StartTaskWork",
+    "AppendWorkReceipt",
+    "ReportTaskDone",
+    "ReportTaskBlocked",
+    "AcceptTaskWork",
+    "ReturnTaskWork",
+    "ReassignTaskWork",
+    "ReplyToAgentRequest",
+    "DelegateTaskToAgent",
+  ]) {
+    assert.throws(
+      () =>
+        service.execute(
+          envelope(name, { taskId: task.id }, `retired-${name}`, [
+            { type: "task", id: task.id, version: task.version },
+          ]),
+        ),
+      /Command名が不正です/,
+      name,
+    );
+  }
+  assert.deepEqual(repo.get("task", "task-ai"), task);
+  assert.equal(repo.list("work_receipt").length, 0);
 });

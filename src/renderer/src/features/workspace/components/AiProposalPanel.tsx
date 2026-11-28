@@ -41,7 +41,6 @@ import {
   taskWorkEntry,
   taskWorkInboxGroups,
   taskWorkReportTime,
-  taskWorkReportsCoveredBy,
 } from "../../../../../shared/contracts/task/public";
 
 type ProposalPayloadType =
@@ -67,15 +66,6 @@ type CandidateType =
   | "repository_context"
   | "agent_session"
   | "reference";
-const taskEntityType = "task" as const;
-
-export function taskWorkStaleGuidance(
-  proposalExpectedVersion: number,
-  currentVersion: number,
-): string {
-  return `Taskが更新されています（proposal: ${proposalExpectedVersion} / current: ${currentVersion}）。tasken.get_task_contextで対象を再取得し、最新versionと新しいidempotency_keyでProposalを作り直してください。`;
-}
-
 interface ProposalCandidate {
   type: CandidateType;
   entry: Record<string, unknown>;
@@ -715,15 +705,10 @@ export function ProposalDetail(props: ProposalDetailProps) {
       ),
     [proposals, active.id],
   );
-  const coveredReports = taskWorkReportsCoveredBy(active, proposals);
-  const activeWorkTaskId = str(taskWorkEntry(active)?.task_id);
+  const activeWorkTaskId = str(activeWork?.task_id);
   const activeWorkTask = activeWorkTaskId
     ? domain.tasks.find((entry) => entry.id === activeWorkTaskId)
     : null;
-  const canCompleteActiveWork = Boolean(
-    activeWorkTask &&
-    !["done", "cancelled"].includes(str((activeWorkTask as unknown as BaseRecord).state)),
-  );
 
   /**
    * 対象が変わったら解析し直す。解析できない提案で面全体を失敗させない。
@@ -750,7 +735,6 @@ export function ProposalDetail(props: ProposalDetailProps) {
       message: string;
       failure: string;
       commands: CommandEnvelope[];
-      completeTask?: HeldProposalDecision["completeTask"];
     },
   ) {
     const root = rootRef.current;
@@ -767,7 +751,6 @@ export function ProposalDetail(props: ProposalDetailProps) {
       kind,
       failure: decision.failure,
       commands: decision.commands,
-      ...(decision.completeTask ? { completeTask: decision.completeTask } : {}),
     });
     if (!held.ok) {
       // 端末に書けない時は持たない。カードはそのまま残し、押し直せるようにする。
@@ -874,7 +857,7 @@ export function ProposalDetail(props: ProposalDetailProps) {
   }
 
   /** 採る。中身の確かめ（版・確認事項）は押した時に済ませ、通らなければ持たずに理由を出す。 */
-  function acceptProposal(options: { completeTask?: boolean } = {}) {
+  function acceptProposal() {
     if (!preview) return;
     if (active.payload_type === "agent_sessions") {
       try {
@@ -894,6 +877,7 @@ export function ProposalDetail(props: ProposalDetailProps) {
       return;
     }
     if (str(active.payload_type) === "task_work") {
+      // 前の版で届いた作業報告の案。採っても Task は変えない（#755 束10b）ので、Task の版は見ない。
       try {
         const candidate = preview.candidates.find((entry) => entry.action !== "ignore");
         if (!candidate) {
@@ -902,75 +886,22 @@ export function ProposalDetail(props: ProposalDetailProps) {
         }
         if (preview.candidates.filter((entry) => entry.action !== "ignore").length !== 1)
           throw new Error("Work proposalは1件ずつ採ってください。");
-        const taskId = str(candidate.entry.task_id);
-        const task = domain.tasks.find((entry) => entry.id === taskId);
-        if (!task) throw new Error("対象Taskが見つかりません。Taskを再読み込みしてください。");
-        const currentVersion = Number((task as unknown as BaseRecord).version || 0);
-        const proposalExpectedVersion = Number(candidate.entry.expected_version);
-        if (!Number.isInteger(proposalExpectedVersion) || proposalExpectedVersion < 0)
-          throw new Error(
-            "Work proposalにexpected_versionがありません。再取得してから報告してください。",
-          );
-        const requiresExactTaskVersion =
-          candidate.entry.action === "start" ||
-          (Array.isArray(candidate.entry.completed_checklist_item_ids) &&
-            candidate.entry.completed_checklist_item_ids.length > 0);
-        if (
-          proposalExpectedVersion > currentVersion ||
-          (requiresExactTaskVersion && proposalExpectedVersion !== currentVersion)
-        )
-          throw new Error(taskWorkStaleGuidance(proposalExpectedVersion, currentVersion));
-        if (
-          options.completeTask &&
-          ["done", "cancelled"].includes(str((task as unknown as BaseRecord).state))
-        )
-          throw new Error("対象Taskは既に完了またはキャンセルされています。");
-        const issuedAt = new Date().toISOString();
         holdDecision("adopt", {
-          message: options.completeTask
-            ? "作業報告を採り、Taskを完了しました。"
-            : "作業報告を採りました。",
+          message: "作業報告を採りました。",
           failure: "Work proposalを採れませんでした。",
           commands: [
             {
               commandId: `${active.id}:accept`,
               name: "ApplyTaskWorkProposal",
-              payload: {
-                proposalId: active.id,
-                decision: "accept",
-                coveredProposalIds: coveredReports.map((report) => report.id),
-              },
+              payload: { proposalId: active.id, decision: "accept" },
               actor: { kind: "user" },
               source: "main_ui",
               expectedVersions: [
-                { type: taskEntityType, id: task.id, version: currentVersion },
-                ...coveredReports.map((report) => ({
-                  type: "ai_proposal" as const,
-                  id: report.id,
-                  version: Number(report.version || 0),
-                })),
                 { type: "ai_proposal", id: active.id, version: Number(active.version || 0) },
               ],
-              issuedAt,
+              issuedAt: new Date().toISOString(),
             } as CommandEnvelope,
           ],
-          // 完了の版は採った答えから決める（送る時に埋める）。
-          ...(options.completeTask
-            ? {
-                completeTask: {
-                  taskId: task.id,
-                  command: {
-                    commandId: `${active.id}:accept:complete`,
-                    name: "AcceptTaskWork",
-                    payload: { taskId: task.id, receiptId: active.id, completeTask: true },
-                    actor: { kind: "user" },
-                    source: "main_ui",
-                    expectedVersions: [],
-                    issuedAt,
-                  } as CommandEnvelope,
-                },
-              }
-            : {}),
         });
       } catch (error) {
         noticeDecision(
@@ -1157,12 +1088,6 @@ export function ProposalDetail(props: ProposalDetailProps) {
               );
             })}
           </ol>
-          {coveredReports.length > 0 && (
-            <p>
-              採ると、同じ作業の過去報告{coveredReports.length}
-              件をこの完了報告に集約して履歴に残します。
-            </p>
-          )}
         </details>
       )}
       {preview.payloadIssues.length > 0 && (
@@ -1349,23 +1274,15 @@ export function ProposalDetail(props: ProposalDetailProps) {
           <ActionButton action="actionReject" onClick={() => void rejectProposal()}>
             見送る
           </ActionButton>
-          {/* 採る は本人の操作なので主操作色（えんじ）。「採って完了」が並ぶ時はそちらが主操作。 */}
+          {/* 採る は本人の操作なので主操作色（えんじ）。作業報告を採っても Task は変わらない（#755 束10b）。 */}
           {/* 採れる物が 1 つも無い案（Knowledge の節と線だけの案）には、採る を出さない。 */}
           {!preview.candidates.every(isRetiredKnowledgeCandidate) && (
             <ActionButton
               action="aiProposalAccept"
-              emphasis={activeWork && canCompleteActiveWork ? undefined : "primary"}
+              emphasis="primary"
               onClick={() => void acceptProposal()}
             >
               採る
-            </ActionButton>
-          )}
-          {activeWork && canCompleteActiveWork && (
-            <ActionButton
-              action="aiProposalAcceptAndComplete"
-              onClick={() => void acceptProposal({ completeTask: true })}
-            >
-              採って完了
             </ActionButton>
           )}
         </div>

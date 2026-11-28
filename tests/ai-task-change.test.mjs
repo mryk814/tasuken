@@ -269,7 +269,7 @@ test("AIが作って本人がまだ触っていないTaskは、本人の言葉�
   assert(db.get("task", other.entity.id, true).deleted_at);
 });
 
-test("前の版で委任して開始したTaskは、作業中は直接いじれない。完了・再開・繰り返し・削除", async (t) => {
+test("委任は断り、前の版で委任して作業中のTaskも直接直せる（完了は本人だけ）。完了・再開・繰り返し・削除", async (t) => {
   const { db, core } = await desktop(t);
   let task = humanTask(db, "task-delegate");
   // AIへの新しい委任と、委任の依頼文は断る（#755 束10a）。何も保存しない。
@@ -291,24 +291,26 @@ test("前の版で委任して開始したTaskは、作業中は直接いじれ�
   );
   assert.deepEqual(db.get("task", task.id), before);
   // MCPの開始（start_task_work）と委任の入口は外した。前の版で委任して開始済みのTaskとして置く。
-  db.save("task", {
-    ...db.get("task", task.id),
+  // 作業中のまま止まったTaskも、本人の言葉で直接直せる（#755 束10b。報告の流れが無いので、作業中を
+  // 理由に断ると永久に直せなくなる）。完了は本人だけ（受け入れの流れは外した）。
+  task = humanTask(db, "task-delegated-in-progress", {
     intended_executor: "ai_agent",
     handoff_instruction: "資料の誤字を探す",
-  });
-  db.save("task", {
-    ...db.get("task", task.id),
     work_state: "in_progress",
     work_started_at: new Date().toISOString(),
     work_attempt_id: "2b0f6a63-4f8e-4f5a-9c8b-3f6f4e1d2a10",
   });
-  task = db.get("task", task.id);
-  assert.equal(task.work_state, "in_progress");
-  await refused(
-    core.changeTask(change(task, { action: "complete", changes: undefined, said: "終わり" })),
-    "DELEGATED_IN_PROGRESS",
+  const edited = await core.changeTask(
+    change(task, { changes: { title: "四半期の資料（直した）" }, said: "題を直して" }),
   );
-
+  assert.equal(edited.task.title, "四半期の資料（直した）");
+  assert.equal(db.get("task", task.id).work_state, "in_progress");
+  assert.equal(db.get("task", task.id).intended_executor, "ai_agent");
+  const stuck = db.get("task", task.id);
+  await assert.rejects(
+    core.changeTask(change(stuck, { action: "complete", changes: undefined, said: "終わり" })),
+  );
+  assert.equal(db.get("task", task.id).state, "todo");
   const plain = humanTask(db, "task-complete");
   const completed = await core.changeTask(
     change(plain, { action: "complete", completion_note: "済み", said: "これ終わった" }),
@@ -781,30 +783,30 @@ test("場所のリマインダー（#727）: 本人の言葉で付け、取り�
 
 // 新しい委任は断るが、前の版で委任したまま始まっていないTaskを自分に戻すのは受ける（#755 束10a）。
 // 委任の値は書き換えずに残しているので、AIが本人の言葉で戻せる道を閉じない。
-test("前の版で委任したTaskは、本人の言葉で自分に戻せる。委任し直しは断る", async (t) => {
+// #755 束10b: 委任の欄は書かない。前の版で委任したTaskを自分に戻す（self）のも、同じ値を送るのも断り、
+// 何も保存しない。ほかの欄は本人の言葉で直せて、委任の値はそのまま残る。
+test("前の版で委任したTaskの委任の欄は、どの値でも書かずに断る。ほかの欄は直せる", async (t) => {
   const { db, core } = await desktop(t);
-  humanTask(db, "task-delegated-before");
-  db.save("task", { ...db.get("task", "task-delegated-before"), intended_executor: "ai_agent" });
-  let task = db.get("task", "task-delegated-before");
-  assert.equal(task.work_state, "ready_for_agent");
-  // 既に委任されているTaskへ同じ値を送るのは、新しい委任ではない。
-  const same = await core.changeTask(
-    change(task, { changes: { intended_executor: "ai_agent" }, said: "そのままでいい" }),
-  );
-  assert.equal(same.task.intended_executor, "ai_agent");
-  task = db.get("task", task.id);
-  const back = await core.changeTask(
-    change(task, { changes: { intended_executor: "self" }, said: "これは自分でやる" }),
-  );
-  assert.equal(back.task.intended_executor, "self");
-  assert.equal(back.task.work_state, "not_delegated");
-  task = db.get("task", task.id);
+  const task = humanTask(db, "task-delegated-before", {
+    intended_executor: "ai_agent",
+    work_state: "ready_for_agent",
+  });
+  for (const intended of ["self", "ai_agent"]) {
+    await refused(
+      core.changeTask(change(task, { changes: { intended_executor: intended }, said: "そうして" })),
+      "DELEGATION_RETIRED",
+    );
+  }
   await refused(
-    core.changeTask(
-      change(task, { changes: { intended_executor: "ai_agent" }, said: "やっぱり任せる" }),
-    ),
+    core.changeTask(change(task, { changes: { handoff_instruction: null }, said: "消して" })),
     "DELEGATION_RETIRED",
   );
+  assert.deepEqual(db.get("task", task.id), task);
+  const edited = await core.changeTask(
+    change(task, { changes: { title: "四半期の資料（自分で）" }, said: "題を変えて" }),
+  );
+  assert.equal(edited.task.intended_executor, "ai_agent");
+  assert.equal(db.get("task", task.id).work_state, "ready_for_agent");
 });
 
 test("期限の時刻（#785）: 新しい時刻は30分前を既定にし、日付だけの変更は時刻を残し、時刻の変更の取り消しで前の時刻に戻る", async (t) => {

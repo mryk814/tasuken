@@ -1,6 +1,4 @@
 import { entityTypes, type Entity, type EntityType } from "./types/workspace.ts";
-import { normalizeExternalReferences } from "./externalReference.mjs";
-import type { ExternalReference } from "./externalReference.mjs";
 import { isWellFormedUnicode, isoTimestampSchema } from "./kernel/public.ts";
 
 export const applicationCommandNames = [
@@ -10,7 +8,6 @@ export const applicationCommandNames = [
   "DeleteCapture",
   "CreateTaskFromCapture",
   "UpdateTask",
-  "DelegateTaskToAgent",
   "CompleteTask",
   "ReopenTask",
   // AIの直接変更の取り消しで、削除したTaskを戻す（#703）。人の画面の復元は従来のentity:restore。
@@ -19,14 +16,6 @@ export const applicationCommandNames = [
   "EndFocusSession",
   "ApplyAiProposal",
   "ApplyTaskWorkProposal",
-  "StartTaskWork",
-  "AppendWorkReceipt",
-  "ReportTaskDone",
-  "ReportTaskBlocked",
-  "AcceptTaskWork",
-  "ReturnTaskWork",
-  "ReassignTaskWork",
-  "ReplyToAgentRequest",
   "CommitAudioCapture",
   "CommitVideoArtifact",
 ] as const;
@@ -113,14 +102,6 @@ export interface UpdateTaskCommandPayload {
   references?: Entity[];
 }
 
-export interface DelegateTaskToAgentCommandPayload {
-  taskId: string;
-  agent: "hermes";
-  expectedResult?: string;
-  instruction?: string;
-  contextFingerprint: string;
-}
-
 export interface TaskIdCommandPayload {
   taskId: string;
   task?: Entity;
@@ -181,54 +162,10 @@ export interface ApplyAiProposalCommandPayload {
 const MAX_AI_PROPOSAL_DECISIONS = 100;
 const MAX_AI_PROPOSAL_ACCEPTED_HUNKS = 32_768;
 const MAX_AI_PROPOSAL_HUNK_INDEX = 32_767;
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface ApplyTaskWorkProposalCommandPayload {
   proposalId: string;
   decision: "accept" | "reject";
-  coveredProposalIds?: string[];
-}
-
-export interface StartTaskWorkCommandPayload {
-  taskId: string;
-  executorKind?: string;
-  executorIdentity?: string | null;
-  startedAt?: string | null;
-  sourceSession?: string | null;
-  /**
-   * 今回の委任を識別する作業単位ID（UUID）。指定するとTaskの現在参照を更新し、
-   * 以降の報告はこのIDを持つものだけが current とみなされる。省略時は従来の挙動を保つ。
-   */
-  workAttemptId?: string | null;
-}
-
-export interface AppendWorkReceiptCommandPayload {
-  taskId: string;
-  receipt: Entity & { external_references?: ExternalReference[] };
-}
-
-export interface TaskWorkReviewCommandPayload {
-  taskId: string;
-  receiptId?: string | null;
-  reviewNote?: string | null;
-  completeTask?: boolean;
-}
-
-/**
- * 人間がagentの質問へ答える（#597）。
- * 回答は質問IDと作業単位IDへ紐づき、同じ質問へ二度目は書けない。
- */
-export interface ReplyToAgentRequestCommandPayload {
-  taskId: string;
-  /** 回答対象の質問ID。`report_blocked` の `request_id`。 */
-  requestId: string;
-  /** 回答本文。選択肢を選んでも自由記述を許す。 */
-  body: string;
-  /** 選択肢を選んだ場合のID。 */
-  choiceId?: string | null;
-  /** `body` に添える補足。 */
-  note?: string | null;
-  repliedAt?: string | null;
 }
 
 export interface CommitAudioCaptureCommandPayload {
@@ -246,16 +183,11 @@ export type ApplicationCommandPayload =
   | DeleteCaptureCommandPayload
   | CreateTaskFromCaptureCommandPayload
   | UpdateTaskCommandPayload
-  | DelegateTaskToAgentCommandPayload
   | TaskIdCommandPayload
   | CompleteTaskWithLearningCommandPayload
   | EndFocusSessionCommandPayload
   | ApplyAiProposalCommandPayload
   | ApplyTaskWorkProposalCommandPayload
-  | StartTaskWorkCommandPayload
-  | AppendWorkReceiptCommandPayload
-  | TaskWorkReviewCommandPayload
-  | ReplyToAgentRequestCommandPayload
   | CommitAudioCaptureCommandPayload
   | CommitVideoArtifactCommandPayload;
 
@@ -451,141 +383,6 @@ export function parseCommandEnvelope(value: unknown): CommandEnvelope {
     (typeof value.payload.taskId !== "string" || !value.payload.taskId.trim())
   ) {
     throw new ApplicationCommandError("INVALID_PAYLOAD", `${name}のtaskIdが不正です。`);
-  }
-  if (name === "DelegateTaskToAgent") {
-    const allowedKeys = new Set([
-      "taskId",
-      "agent",
-      "expectedResult",
-      "instruction",
-      "contextFingerprint",
-    ]);
-    if (
-      Object.keys(value.payload).some((key) => !allowedKeys.has(key)) ||
-      typeof value.payload.taskId !== "string" ||
-      value.payload.taskId.length < 1 ||
-      value.payload.taskId.length > 200 ||
-      value.payload.taskId !== value.payload.taskId.trim() ||
-      !isWellFormedUnicode(value.payload.taskId) ||
-      value.payload.agent !== "hermes" ||
-      typeof value.payload.contextFingerprint !== "string" ||
-      !/^sha256:[0-9a-f]{64}$/u.test(value.payload.contextFingerprint) ||
-      [value.payload.expectedResult, value.payload.instruction].some(
-        (entry) =>
-          entry !== undefined &&
-          (typeof entry !== "string" || !entry.trim() || entry.length > 2000),
-      )
-    ) {
-      throw new ApplicationCommandError(
-        "INVALID_PAYLOAD",
-        "DelegateTaskToAgentのpayloadが不正です。",
-      );
-    }
-  }
-  if (
-    [
-      "StartTaskWork",
-      "AppendWorkReceipt",
-      "ReportTaskDone",
-      "ReportTaskBlocked",
-      "AcceptTaskWork",
-      "ReturnTaskWork",
-    ].includes(name) &&
-    (typeof value.payload.taskId !== "string" || !value.payload.taskId.trim())
-  ) {
-    throw new ApplicationCommandError("INVALID_PAYLOAD", `${name}のtaskIdが不正です。`);
-  }
-  if (
-    ["AcceptTaskWork", "ReturnTaskWork"].includes(name) &&
-    value.payload.receiptId !== undefined &&
-    value.payload.receiptId !== null &&
-    (typeof value.payload.receiptId !== "string" || !value.payload.receiptId.trim())
-  ) {
-    throw new ApplicationCommandError("INVALID_PAYLOAD", `${name}のreceiptIdが不正です。`);
-  }
-  if (
-    name === "AcceptTaskWork" &&
-    value.payload.completeTask !== undefined &&
-    typeof value.payload.completeTask !== "boolean"
-  ) {
-    throw new ApplicationCommandError(
-      "INVALID_PAYLOAD",
-      "AcceptTaskWorkのcompleteTaskが不正です。",
-    );
-  }
-  if (
-    name === "StartTaskWork" &&
-    value.payload.workAttemptId !== undefined &&
-    value.payload.workAttemptId !== null &&
-    (typeof value.payload.workAttemptId !== "string" ||
-      !UUID_PATTERN.test(value.payload.workAttemptId))
-  ) {
-    throw new ApplicationCommandError(
-      "INVALID_PAYLOAD",
-      "StartTaskWorkのworkAttemptIdはUUIDで指定してください。",
-    );
-  }
-  if (
-    name === "ReplyToAgentRequest" &&
-    (typeof value.payload.requestId !== "string" ||
-      !UUID_PATTERN.test(value.payload.requestId) ||
-      typeof value.payload.body !== "string" ||
-      !value.payload.body.trim() ||
-      value.payload.body.length > 10_000 ||
-      (value.payload.choiceId !== undefined &&
-        value.payload.choiceId !== null &&
-        (typeof value.payload.choiceId !== "string" || value.payload.choiceId.length > 200)) ||
-      (value.payload.note !== undefined &&
-        value.payload.note !== null &&
-        (typeof value.payload.note !== "string" || value.payload.note.length > 2_000)))
-  ) {
-    throw new ApplicationCommandError(
-      "INVALID_PAYLOAD",
-      "ReplyToAgentRequestのrequestIdまたはbodyが不正です。",
-    );
-  }
-  if (["AppendWorkReceipt", "ReportTaskDone", "ReportTaskBlocked"].includes(name)) {
-    if (
-      !isRecord(value.payload.receipt) ||
-      typeof value.payload.receipt.id !== "string" ||
-      !value.payload.receipt.id.trim()
-    ) {
-      throw new ApplicationCommandError("INVALID_PAYLOAD", `${name}のreceiptが不正です。`);
-    }
-    if (value.payload.receipt.external_references !== undefined) {
-      try {
-        normalizeExternalReferences(value.payload.receipt.external_references);
-      } catch (error) {
-        throw new ApplicationCommandError(
-          "INVALID_PAYLOAD",
-          `Work Receiptのexternal_referencesが不正です: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
-  }
-  if (
-    name === "ReturnTaskWork" &&
-    value.payload.reviewNote !== undefined &&
-    value.payload.reviewNote !== null &&
-    typeof value.payload.reviewNote !== "string"
-  ) {
-    throw new ApplicationCommandError("INVALID_PAYLOAD", "ReturnTaskWorkのreviewNoteが不正です。");
-  }
-  if (
-    name === "ReassignTaskWork" &&
-    (typeof value.payload.taskId !== "string" ||
-      !value.payload.taskId.trim() ||
-      typeof value.payload.executorIdentity !== "string" ||
-      !value.payload.executorIdentity.trim() ||
-      value.payload.executorIdentity.length > 200 ||
-      (value.payload.reason !== undefined &&
-        value.payload.reason !== null &&
-        (typeof value.payload.reason !== "string" || value.payload.reason.length > 2_000)))
-  ) {
-    throw new ApplicationCommandError(
-      "INVALID_PAYLOAD",
-      "ReassignTaskWorkのtaskIdまたはexecutorIdentityが不正です。",
-    );
   }
   if (name === "CompleteTaskWithLearning") {
     const required = ["task", "note"];

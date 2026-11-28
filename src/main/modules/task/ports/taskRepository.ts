@@ -10,7 +10,6 @@ export interface TaskEntityAccess {
 
 /** Task aggregate write port. */
 export interface TaskRepository extends TaskEntityAccess {
-  saveTaskAssignmentForWorkStart(task: Entity): Entity;
   removeTask(id: string): Entity | null;
   /** 削除したTaskを連鎖した子ごと戻す。 */
   restoreTask(id: string): Entity | null;

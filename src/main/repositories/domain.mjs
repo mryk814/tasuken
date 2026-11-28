@@ -1032,9 +1032,8 @@ export function validateEntity(type, input) {
 }
 
 /**
- * Assignment変更はフォームのhidden work_stateを信頼せず、この関数へ正規化規則を集約する。
- * Repositoryが最終write時にも同じ関数を適用する。
- * 作業中・確認中の再割当は、暗黙にReceiptの帰属を変えないため拒否する。
+ * 担当（intended_executor）の規則はこの関数へ集約する。Repositoryが最終write時にも同じ関数を適用する。
+ * 担当と作業の状態は #755 束10b から書かないので、担当を変える保存は拒否する（値は残す）。
  * @template {Record<string, unknown>} T
  * @param {T} input
  * @param {T | null | undefined} [previous]

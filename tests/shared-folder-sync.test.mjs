@@ -567,7 +567,7 @@ test("Markdown images remain local when the shared folder is unavailable and pub
 
 // NASがAI ReadyのTaskを開始するのと同時に、本人がDesktopで依頼先を自分に戻す。本人が「この端末」を
 // 選んだ解決を、作業中のNASが「作業中の再割当」として断ると、NASの同期は同じ差分で止まり続けた。
-test("a conflict resolution that takes back an in-progress AI Task reaches the replica", async () => {
+test("a conflict resolution over an in-progress AI Task from an earlier version reaches the replica", async () => {
   const pair = createPair();
   try {
     pair.first.save(
@@ -580,7 +580,8 @@ test("a conflict resolution that takes back an in-progress AI Task reaches the r
     await pair.firstSync.configure(pair.shared);
     await pair.secondSync.configure(pair.shared);
 
-    // NAS役が開始し、同時にDesktop役が依頼先を自分に戻す。
+    // NAS役（前の版）が開始し、同時にDesktop役が題を直す。担当は #755 束10b から書かないので、
+    // 前の版の作業の状態の差分が、競合の解決を経て止まらずに届くことを見る。
     pair.second.save("task", {
       ...pair.second.get("task", "task-delegated"),
       work_state: "in_progress",
@@ -588,7 +589,7 @@ test("a conflict resolution that takes back an in-progress AI Task reaches the r
     });
     pair.first.save("task", {
       ...pair.first.get("task", "task-delegated"),
-      intended_executor: "self",
+      title: "Taken back",
     });
     await pair.firstSync.syncNow();
     await pair.secondSync.syncNow();
@@ -604,7 +605,8 @@ test("a conflict resolution that takes back an in-progress AI Task reaches the r
     assert.equal(pair.second.syncConflictCount(), 0);
     const replica = pair.second.get("task", "task-delegated");
     const desktop = pair.first.get("task", "task-delegated");
-    assert.equal(replica.intended_executor, "self");
+    assert.equal(replica.title, "Taken back");
+    assert.equal(replica.intended_executor, "ai_agent");
     assert.equal(replica.work_state, desktop.work_state);
     assert.equal(replica.version, desktop.version);
 

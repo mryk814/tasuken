@@ -8,18 +8,13 @@ import {
   aiNoteEditResponseSchema,
   aiProposalDecisionRequestSchema,
   aiProposalDecisionResponseSchema,
-  taskWorkReportsCoveredBy,
   type AiNoteEditRequest,
   type AiNoteEditResponse,
   type AiProposalDecisionRequest,
   type AiProposalDecisionResponse,
   type TaskReadModel,
 } from "../../shared/contracts/task/public.ts";
-import {
-  ApplicationCommandError,
-  type CommandEnvelope,
-  type CommandReceipt,
-} from "../../shared/applicationCommand.ts";
+import { ApplicationCommandError, type CommandReceipt } from "../../shared/applicationCommand.ts";
 import type { Entity } from "../../shared/types/workspace.ts";
 import { AiProposalAcceptanceService } from "./aiProposalAcceptanceService.ts";
 import type { ApplicationCommandService } from "./applicationCommandService.ts";
@@ -149,6 +144,15 @@ export class AiProposalDecisionService {
         422,
         { payload_type: type },
       );
+    // 作業報告を採っても Task は変わらない（#755 束10b。受け入れと完了を続ける流れは外した）。
+    // 完了は本人の言葉を根拠に change_task で行う。何も保存する前に断る。
+    if (request.complete_task)
+      throw new CorePublicError(
+        "INVALID_TRANSITION",
+        "作業報告を採ってもTaskは完了しません。complete_taskを外して送り、Taskの完了は本人の言葉を根拠にchange_taskで行ってください。",
+        422,
+        { field: "complete_task" },
+      );
     const annotation = {
       schema: "tasken-ai-direct/v1",
       action: "decide_proposal",
@@ -173,27 +177,8 @@ export class AiProposalDecisionService {
         throw new CorePublicError("ALREADY_DECIDED", "このProposalは既に決まっています。", 409, {
           proposal_status: proposal.status,
         });
-      try {
-        if (type === "task_work" && request.complete_task)
-          this.completeTask(proposal, actor, annotation);
-      } catch (error) {
-        decisionError(error);
-      }
       return this.decisionResponse("duplicate", proposal.id, changeId);
     }
-    const workEntry = (payloadOf(proposal).task_work as Entity[] | undefined)?.[0];
-    // 完了まで進められるのは、完了報告か進捗の報告を採用するときだけ（止まった報告などは
-    // 採用しても完了できないので、書く前に断る）。
-    if (
-      request.complete_task &&
-      !["report_done", "append_receipt"].includes(String(workEntry?.action || ""))
-    )
-      throw new CorePublicError(
-        "INVALID_TRANSITION",
-        "この報告の採用ではTaskを完了にできません。complete_taskを外して送ってください。",
-        422,
-        { action: workEntry?.action || null },
-      );
     const noteEntry = ((payloadOf(proposal).notes as Entity[] | undefined) || [])[0];
     const targetNoteId = noteEntry ? String(noteEntry.target_id || "") : "";
     if (targetNoteId && request.decision === "accept") {
@@ -220,15 +205,7 @@ export class AiProposalDecisionService {
       );
     try {
       if (type === "task_work") {
-        const entry =
-          (payloadOf(proposal).task_work as Entity[] | undefined)?.[0] ?? ({} as Entity);
-        const taskId = String(entry.task_id || "");
-        const task = this.deps.persistence.get("task", taskId);
-        if (!task) throw new CorePublicError("NOT_FOUND", "対象のTaskがありません。", 404);
-        const covered =
-          request.decision === "accept"
-            ? taskWorkReportsCoveredBy(proposal, this.deps.persistence.list("ai_proposal"))
-            : [];
+        // 前の版で届いた作業報告の案。採っても見送っても Task は変えない（#755 束10b）。
         this.commit(
           this.deps.commands.executeAiProposalDecision(
             {
@@ -237,28 +214,14 @@ export class AiProposalDecisionService {
               actor,
               source: "mcp",
               issuedAt: new Date().toISOString(),
-              payload: {
-                proposalId: proposal.id,
-                decision: request.decision,
-                ...(covered.length
-                  ? { coveredProposalIds: covered.map((report) => report.id) }
-                  : {}),
-              },
+              payload: { proposalId: proposal.id, decision: request.decision },
               expectedVersions: [
-                { type: "task", id: taskId, version: Number(task.version || 0) },
-                ...covered.map((report) => ({
-                  type: "ai_proposal",
-                  id: String(report.id),
-                  version: Number(report.version || 0),
-                })),
                 { type: "ai_proposal", id: proposal.id, version: request.expected_version },
               ],
             },
             annotation,
           ),
         );
-        if (request.decision === "accept" && request.complete_task)
-          this.completeTask(proposal, actor, annotation);
       } else {
         const acceptance = this.acceptance(annotation);
         const command = acceptance.noteDecisionCommand(proposal.id, request.decision, actor);
@@ -401,32 +364,6 @@ export class AiProposalDecisionService {
     // 本人の言葉で一度でも決めたNoteは、本人が手を入れたものとして扱う（Taskと同じ）。
     if (events.some((event) => aiDirectSaid(event))) return true;
     return events.length !== Number(note.version);
-  }
-
-  private completeTask(
-    proposal: Entity,
-    actor: CommandEnvelope["actor"],
-    annotation: Record<string, unknown>,
-  ): void {
-    const commandId = `${proposal.id}:ai-decide:complete`;
-    if (this.deps.persistence.listChangeEventsByCommandId(commandId).length > 0) return;
-    const entry = (payloadOf(proposal).task_work as Entity[] | undefined)?.[0] ?? ({} as Entity);
-    const task = this.deps.persistence.get("task", String(entry.task_id || ""));
-    if (!task) throw new CorePublicError("NOT_FOUND", "対象のTaskがありません。", 404);
-    this.commit(
-      this.deps.commands.executeAiProposalDecision(
-        {
-          commandId,
-          name: "AcceptTaskWork",
-          actor,
-          source: "mcp",
-          issuedAt: new Date().toISOString(),
-          payload: { taskId: task.id, receiptId: proposal.id, completeTask: true },
-          expectedVersions: [{ type: "task", id: task.id, version: Number(task.version || 0) }],
-        },
-        { ...annotation, action: "complete_task" },
-      ),
-    );
   }
 
   /** 根拠を付けてから画面に知らせる（付ける前のEventではActivityに出ない）。 */

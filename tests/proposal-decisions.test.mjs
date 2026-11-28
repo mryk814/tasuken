@@ -130,35 +130,6 @@ test("断られた決定はカードを戻し、理由を帯とは別の知ら�
   );
 });
 
-test("採れて完了だけ断られた時は、カードを戻さず、完了の版は採った答えから決める", async () => {
-  const { clock, decisions, sent, state } = setup((command) => {
-    if (command.name === "AcceptTaskWork") throw new Error("完了できません。");
-    return receipt([["task-t", 8]]);
-  });
-  hold(decisions, "p1", [workCommand("p1", 7)], {
-    completeTask: {
-      taskId: "task-t",
-      command: {
-        commandId: "p1:accept:complete",
-        name: "AcceptTaskWork",
-        payload: { taskId: "task-t", receiptId: "p1", completeTask: true },
-        actor: { kind: "user" },
-        source: "main_ui",
-        expectedVersions: [],
-        issuedAt: "2026-11-21T00:00:00.000Z",
-      },
-    },
-  });
-  await clock.advance(5_000);
-  assert.deepEqual(
-    sent.map((command) => command.name),
-    ["ApplyTaskWorkProposal", "AcceptTaskWork"],
-  );
-  assert.deepEqual(sent[1].expectedVersions, [{ type: "task", id: "task-t", version: 8 }]);
-  assert.deepEqual(state().returning, []);
-  assert.match(state().notices[0].message, /^作業報告は採りましたが、Taskを完了できませんでした。/);
-});
-
 test("送り始めた後の取り消しは断り、そう知らせる", async () => {
   let release;
   const { clock, decisions, state } = setup(

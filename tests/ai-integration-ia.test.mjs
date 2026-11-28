@@ -88,31 +88,6 @@ test("Agent Desk can resync explicitly and quietly recovers when the window rega
   assert.doesNotMatch(aiProposalPanelSource, /onClick=\{\(\) => void refreshProposals\(true\)\}/);
 });
 
-test("Agent Desk offers adopt-and-complete only for completable Task work reports", () => {
-  assert.match(
-    aiProposalPanelSource,
-    /ActionButton\s+action="aiProposalAcceptAndComplete"[\s\S]*?void acceptProposal\(\{ completeTask: true \}\)/,
-  );
-  assert.match(
-    semanticActionsSource,
-    /aiProposalAcceptAndComplete: \{[\s\S]*?label: "採って完了"[\s\S]*?role: "primary"/,
-  );
-  assert.match(aiProposalPanelSource, /activeWork && canCompleteActiveWork && \(/);
-  assert.match(
-    aiProposalPanelSource,
-    /onClick=\{\(\) => void acceptProposal\(\{ completeTask: true \}\)\}/,
-  );
-  assert.match(aiProposalPanelSource, /name: "AcceptTaskWork"/);
-  assert.match(aiProposalPanelSource, /receiptId: active\.id, completeTask: true/);
-  assert.match(aiProposalPanelSource, /\["done", "cancelled"\]\.includes\(str\(/);
-  assert.match(aiProposalPanelSource, /作業報告を採り、Taskを完了しました。/);
-  assert.match(aiProposalPanelSource, /対象Taskは既に完了またはキャンセルされています。/);
-  assert.match(
-    aiProposalPanelSource,
-    /ActionButton\s+action="aiProposalAccept"[\s\S]*?void acceptProposal\(\)/,
-  );
-});
-
 test("Attention posts lead with the content headline and keep the summary", () => {
   assert.match(aiProposalPanelSource, /export function proposalHeadline\(proposal: BaseRecord\)/);
   assert.match(
@@ -145,4 +120,21 @@ test("Agent Deskの旧deep linkはFeedのホームへ着地する（#600 集約�
   assert.match(feedPageSource, /<ProposalDetail/);
   assert.match(aiProposalPanelSource, /<h2>提案の履歴<\/h2>/);
   assert.match(aiProposalPanelSource, /履歴/);
+});
+
+// #755 束10b: 作業報告を採ってもTaskは変わらない。「採って完了」と、採用に続く受け入れは外した。
+test("作業報告の案は「採る」だけで決め、Taskの完了を続けない（#755 束10b）", () => {
+  assert.doesNotMatch(
+    aiProposalPanelSource,
+    /aiProposalAcceptAndComplete|AcceptTaskWork|採って完了/,
+  );
+  assert.doesNotMatch(semanticActionsSource, /aiProposalAcceptAndComplete/);
+  assert.match(
+    aiProposalPanelSource,
+    /name: "ApplyTaskWorkProposal",\s*payload: \{ proposalId: active\.id, decision: "accept" \}/,
+  );
+  assert.match(
+    aiProposalPanelSource,
+    /ActionButton\s+action="aiProposalAccept"[\s\S]*?void acceptProposal\(\)/,
+  );
 });

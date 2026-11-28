@@ -109,12 +109,16 @@ test("duplicated and recurring copies do not create a new delegation to an AI", 
   })
     .filter((operation) => operation.type === "task")
     .map((operation) => operation.entity);
+  // 委任の欄は書かない（#755 束10b）。写しは欄そのものを持たない（自分の担当と同じに読む）。
   for (const entity of [copy, next]) {
-    assert.equal(entity.intended_executor, "self");
-    assert.equal(entity.work_state, "not_delegated");
-    assert.equal(entity.executor_identity, null);
-    assert.equal(entity.work_attempt_id, null);
-    assert.equal(entity.handoff_instruction, null);
+    for (const key of [
+      "intended_executor",
+      "work_state",
+      "executor_identity",
+      "work_attempt_id",
+      "handoff_instruction",
+    ])
+      assert.equal(entity[key], undefined, key);
   }
   assert.equal(completed.intended_executor, "ai_agent");
   assert.equal(completed.handoff_instruction, "資料を直す");

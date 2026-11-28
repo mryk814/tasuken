@@ -248,44 +248,6 @@ function applicationEnvelope(
       expectedVersions: expectedVersions(command, currentSchedule),
     };
   }
-  if (command.name === "StartTaskWork") {
-    return {
-      ...base,
-      payload: {
-        taskId: command.payload.task_id,
-        executorKind: "ai_agent",
-        executorIdentity: command.payload.executor_identity,
-        startedAt: command.payload.started_at,
-        sourceSession: command.payload.source_session || null,
-        ...(command.payload.work_attempt_id
-          ? { workAttemptId: command.payload.work_attempt_id }
-          : {}),
-      },
-      expectedVersions: expectedVersions(command, currentSchedule),
-    };
-  }
-  if (command.name === "AcceptTaskWork") {
-    return {
-      ...base,
-      payload: {
-        taskId: command.payload.task_id,
-        receiptId: command.payload.receipt_id,
-        completeTask: command.payload.complete_task,
-      },
-      expectedVersions: expectedVersions(command, currentSchedule),
-    };
-  }
-  if (command.name === "ReturnTaskWork") {
-    return {
-      ...base,
-      payload: {
-        taskId: command.payload.task_id,
-        receiptId: command.payload.receipt_id,
-        reviewNote: command.payload.review_note,
-      },
-      expectedVersions: expectedVersions(command, currentSchedule),
-    };
-  }
   return {
     ...base,
     payload: { taskId: command.payload.task_id },
@@ -347,21 +309,6 @@ function replayApplicationEnvelope(
             }
           : {}),
       },
-    };
-  } else if (command.name === "AcceptTaskWork") {
-    replayCommand = {
-      ...command,
-      payload: { ...command.payload, expected_version: Number(taskBefore.version) },
-    };
-  } else if (command.name === "ReturnTaskWork") {
-    replayCommand = {
-      ...command,
-      payload: { ...command.payload, expected_version: Number(taskBefore.version) },
-    };
-  } else if (command.name === "StartTaskWork") {
-    replayCommand = {
-      ...command,
-      payload: { ...command.payload, expected_version: Number(taskBefore.version) },
     };
   } else {
     replayCommand = {
@@ -496,12 +443,8 @@ function eventFor(
   } as const;
   if (command.name === "CreateTask")
     return taskEventSchema.parse({ ...eventBase, name: "TaskCreated" });
-  if (
-    command.name === "CompleteTask" ||
-    (command.name === "AcceptTaskWork" && command.payload.complete_task)
-  ) {
+  if (command.name === "CompleteTask")
     return taskEventSchema.parse({ ...eventBase, name: "TaskCompleted" });
-  }
   if (command.name === "ReopenTask")
     return taskEventSchema.parse({ ...eventBase, name: "TaskReopened" });
   if (command.name === "DeleteTask") {
@@ -509,27 +452,6 @@ function eventFor(
       ...eventBase,
       name: "TaskDeleted",
       deleted_at: task.deleted_at || command.issued_at,
-    });
-  }
-  if (command.name === "AcceptTaskWork") {
-    return taskEventSchema.parse({
-      ...eventBase,
-      name: "TaskUpdated",
-      changed_fields: ["work_state"],
-    });
-  }
-  if (command.name === "ReturnTaskWork") {
-    return taskEventSchema.parse({
-      ...eventBase,
-      name: "TaskUpdated",
-      changed_fields: ["work_state", "work_review_note"],
-    });
-  }
-  if (command.name === "StartTaskWork") {
-    return taskEventSchema.parse({
-      ...eventBase,
-      name: "TaskUpdated",
-      changed_fields: ["work_state", "work_started_at", "executor_identity"],
     });
   }
   return taskEventSchema.parse({

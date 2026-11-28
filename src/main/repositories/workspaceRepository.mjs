@@ -201,12 +201,11 @@ function sameReceiptPayload(local, incoming) {
  * 同期で届いたTaskは、送った端末が保存のときに同じ割り当ての正規化と守りを通したもの、
  * または本人が競合の解決で選んだもの。受け手がもう一度守りをかけると、正しい差分を
  * 「作業中の再割当」として断り、その端末は同じ差分で永久に止まる（画面の無いNAS replicaは
- * 自分で解決もできない）。work_stateの初期化で中身が送り手と食い違うこともあるので、そのまま受け取る。
- * Snapshotの取り込みなど、ほかの入口では今までどおり正規化する。
+ * 自分で解決もできない）。Snapshotなどの取り込みも、控えの委任の値をそのまま戻す（#755 束10b から
+ * 担当と作業の状態は書かないので、取り込みで初期化も拒否もしない。値は残す）。
  */
-function normalizeImportedTask(input, previous, fallbackSource) {
-  if (fallbackSource === "sync") return input;
-  return normalizeTaskAssignment(input, previous);
+function normalizeImportedTask(input) {
+  return input;
 }
 
 /** 直接の書き込みを一度だけ有効にした印（#755 束10a。enableAiDirectWriteOnce）。端末ごとで同期しない。 */
@@ -2422,7 +2421,7 @@ export class WorkspaceDatabase {
     // AIの作業は、同期で届いた差分に余計な欄があっても決まった欄だけを残す（#751）。
     const normalizedInput =
       type === "task"
-        ? normalizeImportedTask(input, previous, fallbackSource)
+        ? normalizeImportedTask(input)
         : type === "agent_work_record"
           ? normalizeAgentWorkRecord(input)
           : input;

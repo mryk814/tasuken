@@ -20,8 +20,10 @@ const workspaceApi = readFileSync("src/renderer/src/services/workspaceApi.ts", "
 // 本人が設定で許した直接の書き込みだけ。保存済みの委任の値は、編集の隠し欄でそのまま残す。
 test("AI Readyの切り替えは一覧にも編集の欄にも無く、保存済みの委任の値は残す", () => {
   assert.doesNotMatch(taskFields, /AI Ready|toggleAiReady|AI_ICON/);
-  assert.match(taskFields, /name="intended_executor" value=\{intendedExecutor\}/);
-  assert.match(taskFields, /name="work_state" value=\{preservedWorkState\}/);
+  // 委任の欄は書かない（#755 束10b）。隠し欄で送り直さず、保存済みの値だけをそのまま運ぶ。
+  assert.doesNotMatch(taskFields, /name="intended_executor"|name="work_state"/);
+  assert.match(taskFields, /intended_executor: entity\.intended_executor/);
+  assert.match(taskFields, /work_state: entity\.work_state/);
   assert.doesNotMatch(taskFields, /担当者名/);
   assert.doesNotMatch(taskFields, /依頼者と担当を指定/);
   assert.doesNotMatch(taskFields, /開発用コンテキスト/);
@@ -49,9 +51,4 @@ test("Taskドロワーに依頼文のコピーとAIへの依頼の欄が無い",
   assert.doesNotMatch(drawer, /StartTaskWork/);
   assert.doesNotMatch(workspaceApi, /getTaskAgentLaunchOptions/);
   assert.doesNotMatch(workspaceApi, /launchTaskAgent/);
-});
-
-test("Work Receiptの受入は完了を明示して承認する", () => {
-  assert.match(drawer, /"AcceptTaskWork",\s*\{ taskId: task\.id, completeTask: true \}/);
-  assert.match(drawer, /承認して完了/);
 });

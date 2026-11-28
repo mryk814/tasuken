@@ -222,15 +222,13 @@ export function buildDomainDrawerFormPlan(context: DrawerFormPlanContext): Drawe
       state: (formText(values, "state") || "todo") as Task["state"],
       requester: (formText(values, "requester") ||
         String(base.requester || "self")) as Task["requester"],
-      intended_executor: (formText(values, "intended_executor") ||
-        String(base.intended_executor || "self")) as Task["intended_executor"],
-      executor_identity:
-        formText(values, "executor_identity") || (base.executor_identity as string | null) || null,
-      work_state: (formText(values, "work_state") ||
-        String(base.work_state || "not_delegated")) as Task["work_state"],
-      work_started_at: (base.work_started_at as string | null) ?? null,
-      work_reported_at: (base.work_reported_at as string | null) ?? null,
-      work_review_note: (base.work_review_note as string | null) ?? null,
+      // 委任の欄は書かない（#755 束10b）。保存済みの値だけをそのまま運ぶ（無ければ欄を持たない）。
+      intended_executor: base.intended_executor as Task["intended_executor"],
+      executor_identity: base.executor_identity as Task["executor_identity"],
+      work_state: base.work_state as Task["work_state"],
+      work_started_at: base.work_started_at as Task["work_started_at"],
+      work_reported_at: base.work_reported_at as Task["work_reported_at"],
+      work_review_note: base.work_review_note as Task["work_review_note"],
       priority: values.has("priority_flag") ? "high" : "normal",
       today_date: (base.today_date as string | null) ?? null,
       // 時間割の欄は Desktop から外した（#755 束6）。スマホや AI が書いた値は消さずにそのまま残す。

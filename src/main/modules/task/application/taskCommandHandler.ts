@@ -172,6 +172,20 @@ export class TaskCommandHandler {
         );
     }
 
+    if (
+      !isCreate &&
+      current &&
+      Object.prototype.hasOwnProperty.call(inputTask, "intended_executor") &&
+      String(current.intended_executor ?? "self") !== String(inputTask.intended_executor ?? "self")
+    ) {
+      // 担当（委任）は #755 束10b から書かない。保存の層（normalizeTaskAssignment）も断るが、
+      // Commandでは理由の分かる失敗として返す。
+      throw new ApplicationCommandError(
+        "INVALID_TRANSITION",
+        "Taskの担当（委任）は変えられません。AIへの委任と付け替えは外しました。",
+        { id: taskId },
+      );
+    }
     const normalized = normalizeTaskForSave(inputTask, current || undefined);
     const task =
       normalized.state === "done" ? settleTaskCompletion(normalized, command) : normalized;
@@ -211,17 +225,12 @@ export class TaskCommandHandler {
       Object.prototype.hasOwnProperty.call(inputTask, "work_state") &&
       currentTaskWorkState(current) !== currentTaskWorkState(task)
     ) {
-      const setupTransition =
-        (currentTaskWorkState(current) === "not_delegated" &&
-          currentTaskWorkState(task) === "ready_for_agent") ||
-        (currentTaskWorkState(current) === "ready_for_agent" &&
-          currentTaskWorkState(task) === "not_delegated");
-      if (!setupTransition)
-        throw new ApplicationCommandError(
-          "INVALID_TRANSITION",
-          "Work stateの変更はStart/Report/Accept/Return Commandを使用してください。",
-          { id: taskId },
-        );
+      // 作業の状態は #755 束10b から書かない（委任・開始・報告・受け入れの流れは外した）。
+      throw new ApplicationCommandError(
+        "INVALID_TRANSITION",
+        "Taskの作業の状態（work_state）は変えられません。AIへの委任の流れは外しました。",
+        { id: taskId },
+      );
     }
 
     const schedule = validateTaskScheduleWrite(
