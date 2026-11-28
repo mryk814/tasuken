@@ -6,6 +6,7 @@ import path from "node:path";
 import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { nodeExecPath } from "./helpers/childProcessNode.mjs";
 import { BODY_MAX_CHARS } from "../tools/git-worklog/projection.mjs";
 import { runWorklog } from "../tools/git-worklog/reader.mjs";
 
@@ -369,7 +370,7 @@ test("1つのリポのパスが消えていても他を完遂し、manifest に�
   ]);
   const out = path.join(root, "out-broken");
   const result = spawnSync(
-    process.execPath,
+    nodeExecPath,
     [CLI, "--config", config, "--out", out, "--now", NOW.toISOString()],
     { encoding: "utf8", env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, windowsHide: true },
   );
