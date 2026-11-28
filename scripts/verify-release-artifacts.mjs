@@ -22,6 +22,14 @@ if (missing.length > 0) {
 if (!existsSync(unpackedExecutable) || statSync(unpackedExecutable).size === 0) {
   throw new Error(`packaged smoke用の実行ファイルがありません: ${unpackedExecutable}`);
 }
+// git 作業ログの読み取り器（#835）は asar の外から Tasken 自身を node として起こすので、ファイルで同梱する。
+const gitWorklogReader = ["cli.mjs", "reader.mjs", "projection.mjs"].map((file) =>
+  path.join(releaseDirectory, "win-unpacked", "resources", "git-worklog", file),
+);
+const missingReader = gitWorklogReader.filter((file) => !existsSync(file));
+if (missingReader.length > 0) {
+  throw new Error(`git 作業ログの読み取り器が配布物にありません: ${missingReader.join(", ")}`);
+}
 
 console.log(`Windows release artifacts: ${expectedFiles.join(", ")}`);
 console.log(`Packaged executable: ${unpackedExecutable}`);
