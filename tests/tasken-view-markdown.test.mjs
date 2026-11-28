@@ -238,3 +238,48 @@ test("#849 Task は見出しとメタ行、index は Focus・Theme の表・文�
     /## 完了の保管\n\n- \[2026-11\]\(completed\/2026-11\.md\) — 2 件/,
   );
 });
+
+test("#849 持ち主の Task が閉じた文書は、Theme の一覧でも docs/ と同じく閉じた印を出す", () => {
+  const files = buildTaskenViewFiles(
+    {
+      themes: [{ id: "theme-1", name: "触媒", code: "C1" }],
+      tasks: [
+        { id: "task-done", title: "終わった件", state: "done", project_id: "theme-1" },
+        { id: "task-cancel", title: "やめた件", state: "cancelled", project_id: "theme-1" },
+        { id: "task-open", title: "続く件", state: "todo", project_id: "theme-1" },
+      ],
+      documents: [
+        {
+          id: "doc-done",
+          title: "完了の報告",
+          task_id: "task-done",
+          theme_id: "theme-1",
+          html: "",
+        },
+        {
+          id: "doc-cancel",
+          title: "中止の報告",
+          task_id: "task-cancel",
+          theme_id: "theme-1",
+          html: "",
+        },
+        {
+          id: "doc-open",
+          title: "途中の報告",
+          task_id: "task-open",
+          theme_id: "theme-1",
+          html: "",
+        },
+      ],
+    },
+    { now: NOW, generatedAt: GENERATED_AT },
+  );
+  const theme = files.get("themes/C1-触媒_theme1.md");
+  assert.match(theme, /\[完了の報告\]\([^)]+\) — Task「終わった件」（完了）（ID: doc-done）/);
+  assert.match(theme, /\[中止の報告\]\([^)]+\) — Task「やめた件」（中止）（ID: doc-cancel）/);
+  assert.match(theme, /\[途中の報告\]\([^)]+\) — Task「続く件」（ID: doc-open）/);
+  const doneDoc = [...files].find(([relative]) => relative.startsWith("docs/完了の報告"))[1];
+  assert.match(doneDoc, /Task: 終わった件（ID: task-done・完了）/);
+  const cancelDoc = [...files].find(([relative]) => relative.startsWith("docs/中止の報告"))[1];
+  assert.match(cancelDoc, /Task: やめた件（ID: task-cancel・中止）/);
+});

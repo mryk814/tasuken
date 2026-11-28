@@ -188,7 +188,11 @@ function renderTheme(model) {
   if (model.documents.length) {
     lines.push("", "## 文書", "");
     for (const document of model.documents) {
-      const owner = document.ownerTaskTitle ? ` — Task「${plain(document.ownerTaskTitle)}」` : "";
+      // 持ち主の Task が閉じていれば、docs/ の側と同じ印（完了／中止）を付ける。
+      const closed = document.ownerTaskClosedLabel ? `（${document.ownerTaskClosedLabel}）` : "";
+      const owner = document.ownerTaskTitle
+        ? ` — Task「${plain(document.ownerTaskTitle)}」${closed}`
+        : "";
       lines.push(
         `- ${link(document.title, taskenViewRelativeHref(from, document.path))}${owner}（ID: ${document.id}）`,
       );
@@ -216,7 +220,7 @@ function renderDoc(model) {
     facts.push(
       model.ownerTask.open
         ? `Task: ${link(model.ownerTask.title, taskenViewRelativeHref(from, model.themePath))}（ID: ${model.ownerTask.id}）`
-        : `Task: ${plain(model.ownerTask.title)}（ID: ${model.ownerTask.id}・完了）`,
+        : `Task: ${plain(model.ownerTask.title)}（ID: ${model.ownerTask.id}・${model.ownerTask.closedLabel || "完了"}）`,
     );
   }
   const lines = [

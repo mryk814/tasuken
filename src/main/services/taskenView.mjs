@@ -73,6 +73,14 @@ function sha256(content) {
   return createHash("sha256").update(content).digest("hex");
 }
 
+/**
+ * View の中の相対パスを、大文字小文字を区別しない比べ方のために畳む。Windows の
+ * ファイル名の比べ方（大文字に寄せる）に合わせる。
+ */
+function foldViewPath(relative) {
+  return relative.toUpperCase();
+}
+
 function toBuffers(markdownFiles) {
   const files = new Map();
   for (const [relative, content] of markdownFiles) {
@@ -327,8 +335,15 @@ export class TaskenViewService {
       return result("other-writer", { writerDeviceId });
     }
     const previousFiles = ledger?.files && typeof ledger.files === "object" ? ledger.files : {};
+    // NTFS・OneDrive は名前の大文字小文字を区別しない。残す・消すの判定は畳んだ名前で
+    // 比べる（区別して比べると、題名の大文字小文字だけを変えたとき、書いたばかりの
+    // ファイルを古い名前として消してしまう）。
+    const previousByFold = new Map(
+      Object.keys(previousFiles).map((relative) => [foldViewPath(relative), relative]),
+    );
     // 中身は読まず、台帳のハッシュ・大きさと stat で比べる。無い・違えば書き直す。
     const needsWrite = (relative, content) => {
+      if (previousByFold.get(foldViewPath(relative)) !== relative) return true;
       const previous = previousFiles[relative];
       if (!previous || previous.sha256 !== sha256(content)) return true;
       try {
@@ -347,9 +362,10 @@ export class TaskenViewService {
       // まず前の回の generated_at で作り、何も変わらなければそのまま（書かない）。
       generatedAt = previousMs === null ? nowIso : taskenViewIsoOf(previousMs);
       files = toBuffers(renderTaskenViewMarkdown(models, { generatedAt }));
+      const expectedFolds = new Set([...files.keys()].map(foldViewPath));
       const changed =
         [...files].some(([relative, content]) => needsWrite(relative, content)) ||
-        Object.keys(previousFiles).some((relative) => !files.has(relative));
+        Object.keys(previousFiles).some((relative) => !expectedFolds.has(foldViewPath(relative)));
       if (changed && generatedAt !== nowIso) {
         generatedAt = nowIso;
         files = toBuffers(renderTaskenViewMarkdown(models, { generatedAt }));
@@ -364,14 +380,24 @@ export class TaskenViewService {
       // index.md は最後に書く（読み手が index を見た時点で、リンク先がそろっているように）。
       const order = [...files.keys()].filter((relative) => relative !== TASKEN_VIEW_INDEX_FILE);
       if (files.has(TASKEN_VIEW_INDEX_FILE)) order.push(TASKEN_VIEW_INDEX_FILE);
+      // ディスクの上の実際の名前（畳んだ名前 → 名前）。大文字小文字だけが違う物は、
+      // 消して作り直さず、期待の名前へ付け替えてから書く。
+      const onDisk = new Map(
+        listViewFiles(viewDirectory).map((relative) => [foldViewPath(relative), relative]),
+      );
+      const expectedFolds = new Set([...files.keys()].map(foldViewPath));
       for (const relative of order) {
         const content = files.get(relative);
         if (!needsWrite(relative, content)) continue;
+        const actual = onDisk.get(foldViewPath(relative));
+        if (actual && actual !== relative) {
+          fs.renameSync(path.join(viewDirectory, actual), path.join(viewDirectory, relative));
+        }
         writeFileAtomic(path.join(viewDirectory, relative), content);
         written.push(relative);
       }
       for (const relative of Object.keys(previousFiles)) {
-        if (files.has(relative)) continue;
+        if (expectedFolds.has(foldViewPath(relative))) continue;
         fs.rmSync(path.join(viewDirectory, relative), { force: true });
         deleted.push(relative);
       }

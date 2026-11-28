@@ -109,6 +109,12 @@ function isIncompleteState(state) {
   return state !== "done" && state !== "cancelled";
 }
 
+/** 持ち主の Task が閉じていれば「完了」「中止」、開いていれば空文字。 */
+function closedLabelOf(task) {
+  const state = text(task?.state) || "todo";
+  return task && !isIncompleteState(state) ? STATE_LABELS[state] : "";
+}
+
 function maxIso(records) {
   let max = null;
   for (const record of records) {
@@ -684,6 +690,8 @@ export function buildTaskenViewModel(snapshot = {}, { now, today } = {}) {
           title: oneLine(document.title) || "（無題）",
           path: docPaths.get(`document:${document.id}`),
           ownerTaskTitle: owner ? oneLine(owner.title) || "（無題）" : "",
+          // 持ち主の Task が完了・中止なら、その印（docs/ の側と同じ）。未完了なら空。
+          ownerTaskClosedLabel: closedLabelOf(owner),
         };
       });
     const chatRefModels = [...bucket.chatRefs]
@@ -783,6 +791,7 @@ export function buildTaskenViewModel(snapshot = {}, { now, today } = {}) {
               title: oneLine(owner.title) || "（無題）",
               // 持ち主の Task が完了していれば、Theme のファイルには出ていない。
               open: Boolean(ownerIncomplete),
+              closedLabel: closedLabelOf(owner),
             }
           : null,
         body:
