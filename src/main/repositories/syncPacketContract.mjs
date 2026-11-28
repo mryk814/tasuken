@@ -43,6 +43,33 @@ export function isRetiredSyncPacket(packet) {
   return isPlainObject(packet) && packet.retired === true;
 }
 
+/** 空の差分に残す封筒の欄。これ以外（entity・relay など）は抜く。 */
+export const RETIRED_ENVELOPE_FIELDS = Object.freeze([
+  "format",
+  "formatVersion",
+  "workspaceId",
+  "changeId",
+  "revisionId",
+  "parentRevisionIds",
+  "deviceId",
+  "deviceSequence",
+  "entityType",
+  "entityId",
+  "createdAt",
+]);
+
+/** 送信済みの差分を、空の差分（retired）にする。移行で畳む種類だけを受ける（#751）。 */
+export function retiredSyncEnvelope(packet) {
+  if (!isPlainObject(packet) || !RETIRABLE_ENTITY_TYPES.has(packet.entityType)) {
+    throw new Error("空にできない同期差分です。");
+  }
+  const envelope = {};
+  for (const field of RETIRED_ENVELOPE_FIELDS)
+    if (packet[field] !== undefined && packet[field] !== null) envelope[field] = packet[field];
+  envelope.retired = true;
+  return envelope;
+}
+
 /**
  * この版が知らない種類の差分か。新しい種類の Entity を足すとき（#812 の本体の指定など）、
  * 知らない版の端末が受け手になる。知らない種類は中身を書かずに受け、連番だけを進める
