@@ -8,6 +8,7 @@ import type { WorkspaceRestoreController } from "../services/workspaceRestoreCon
 import type { SharedFolderSyncService } from "../services/sharedFolderSync.mjs";
 import type { TaskenRootService } from "../services/taskenRoot.mjs";
 import type { TaskenViewService } from "../services/taskenView.mjs";
+import type { GitWorklogService } from "../services/gitWorklogService.ts";
 import type { ApplicationCommandService } from "../services/applicationCommandService";
 import { AiProposalAcceptanceService } from "../services/aiProposalAcceptanceService";
 import type { MediaCaptureService } from "../services/mediaCaptureService";
@@ -229,6 +230,8 @@ export function registerIpc(
   taskenRoot?: TaskenRootService,
   /** View（現在形の射影）の書き手と、Settings の保存先の節（#811）。Desktop の起動が渡す。 */
   taskenView?: TaskenViewService,
+  /** git 作業ログの射影（#835）。Desktop の起動が渡す。 */
+  gitWorklog?: GitWorklogService,
 ): void {
   const aiProposalAcceptance = new AiProposalAcceptanceService(
     applicationCommands,
@@ -685,6 +688,25 @@ export function registerIpc(
     if (!taskenView) throw new Error("View を作り直せません。");
     return taskenView.rebuild();
   });
+  if (gitWorklog) {
+    // 更新の始まりと終わりを全部の窓へ知らせる。View は終わりの知らせで射影を読み直す。
+    gitWorklog.subscribe((status) => publishIpc(IPC.gitWorklogChanged, status));
+  }
+  const requireGitWorklog = (): GitWorklogService => {
+    if (!gitWorklog) throw new Error("git 作業ログを読めません。");
+    return gitWorklog;
+  };
+  ipcMain.handle(IPC.gitWorklogRead, () => requireGitWorklog().read());
+  ipcMain.handle(IPC.gitWorklogStatus, () => requireGitWorklog().status());
+  ipcMain.handle(IPC.gitWorklogUpdate, (_event, options) =>
+    requireGitWorklog().update({
+      force: Boolean(options && typeof options === "object" && options.force === true),
+    }),
+  );
+  ipcMain.handle(IPC.gitWorklogReadConfig, () => requireGitWorklog().readConfig());
+  ipcMain.handle(IPC.gitWorklogWriteConfig, (_event, config) =>
+    requireGitWorklog().writeConfig(config),
+  );
   ipcMain.handle(IPC.sharedSyncStatus, () => sharedSync.status());
   ipcMain.handle(IPC.sharedSyncConfigure, (_event, directory) =>
     sharedSync.configure(requireText(directory, "同期フォルダ")),

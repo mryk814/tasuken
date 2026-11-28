@@ -54,6 +54,10 @@ import { AiProposalAcceptanceService } from "./services/aiProposalAcceptanceServ
 import { SharedFolderSyncService } from "./services/sharedFolderSync.mjs";
 import { TaskenRootService } from "./services/taskenRoot.mjs";
 import { TaskenViewService } from "./services/taskenView.mjs";
+import {
+  createDesktopGitWorklogService,
+  type GitWorklogService,
+} from "./services/gitWorklogService";
 import { DocumentFileStore } from "./services/documentFileStore";
 import { runRetiredExportsOnce } from "./services/retiredExports";
 import { runWaitingConversionOnce, unconvertedWaitingsFrom } from "./services/waitingRetirement";
@@ -127,6 +131,7 @@ let memoStickyController: MemoStickyController | null = null;
 let noteWindowController: NoteWindowController | null = null;
 let sharedFolderSyncService: SharedFolderSyncService | null = null;
 let taskenViewService: TaskenViewService | null = null;
+let gitWorklogService: GitWorklogService | null = null;
 let automaticSnapshotBackup: AutomaticSnapshotBackupService | null = null;
 let agentLogSyncService: WorkspaceService | null = null;
 // 起動直後の画面表示とworkspace:loadの邪魔をしないよう、自動バックアップは少し遅らせて裏で写す。
@@ -2105,6 +2110,17 @@ async function startDesktopApp(): Promise<void> {
   });
   taskenViewService = taskenView;
   taskenView.start();
+  // git 作業ログの射影（#835）。プロファイルの下の派生キャッシュで、起動の少し後に裏で最新化する。
+  const gitWorklog = createDesktopGitWorklogService({
+    userDataPath: app.getPath("userData"),
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    appPath: app.getAppPath(),
+    execPath: process.execPath,
+    log: (level, message) => logMain(level, "git-worklog", message),
+  });
+  gitWorklogService = gitWorklog;
+  gitWorklog.start();
   sharedFolderSyncService = new SharedFolderSyncService(
     workspaceRepository,
     notifyMainWindowRefresh,
@@ -2134,6 +2150,7 @@ async function startDesktopApp(): Promise<void> {
     aiTaskChanges,
     taskenRoot,
     taskenView,
+    gitWorklog,
   );
   registerMobileGatewayIpc(composition.mobileGateway);
   // 切り離しウィンドウの共通基盤（#290）。位置・サイズは端末ごとの見え方なので
@@ -2344,6 +2361,7 @@ app.on("before-quit", (event) => {
   if (appQuitApproved) {
     sharedFolderSyncService?.stop();
     agentLogSyncService?.stopAgentLogSync();
+    gitWorklogService?.stop();
     return;
   }
   event.preventDefault();
