@@ -59,9 +59,19 @@ async function readJson(filePath) {
 async function writeJsonAtomic(filePath, value) {
   await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
   const temporaryPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fs.promises.writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  await fs.promises.rename(temporaryPath, filePath);
+  try {
+    await fs.promises.writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+    await fs.promises.rename(temporaryPath, filePath);
+  } catch (error) {
+    // 置き換えに失敗した時（同期ソフトが掴んでいる EBUSY・読み取り専用の EPERM など）、
+    // 書きかけの .tmp を同期フォルダに残さない。
+    await fs.promises.rm(temporaryPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
+
+/** 送信済みのファイルと手元の差分が食い違う（封筒が違う）。読めない・書けないとは分ける。 */
+const SYNC_PUBLISHED_MISMATCH = "SYNC_PUBLISHED_MISMATCH";
 
 function packetFileName(packet) {
   return `${String(packet.deviceSequence).padStart(12, "0")}-${packet.changeId}.json`;
@@ -90,11 +100,29 @@ async function publishPacket(filePath, packet, pending) {
       await writeJsonAtomic(filePath, packet);
       return true;
     }
-    throw new Error(
+    throw codedError(
       "送信済みの同期差分がローカル履歴と一致しません。同期フォルダを確認してください。",
+      SYNC_PUBLISHED_MISMATCH,
     );
   }
   return false;
+}
+
+/**
+ * 自端末の差分を 1 つ公開する。空の差分（#751 PR 4）で、もう置いてあるファイルを書き直す時だけ、
+ * 読めない（OneDrive のオンライン専用・壊れたファイル）・置き換えられない（EPERM・EBUSY）失敗を
+ * 止めずに後へ回す（deferred）。そのファイルは古い中身のまま有効な差分として残るので、受け手は
+ * 困らない。行は未公開のまま残り、次の同期でやり直す。数万件の書き直しの 1 件で、取り込みを
+ * 含む同期の全体を毎回止めないため。封筒の食い違いは今までどおり止める。
+ */
+async function publishOwnPacket(filePath, packet, pending, fileExists) {
+  try {
+    return { written: await publishPacket(filePath, packet, pending), deferred: null };
+  } catch (error) {
+    if (packet?.retired !== true || !fileExists || error?.code === SYNC_PUBLISHED_MISMATCH)
+      throw error;
+    return { written: false, deferred: error };
+  }
 }
 
 /** 封筒（どの端末の何番目の差分で、どの記録の物か）が同じか。中身は比べない。 */
@@ -538,6 +566,7 @@ export class SharedFolderSyncService {
     );
     let republished = 0;
     let publishedThrough = 0;
+    const deferred = [];
     const headers = this.repository.syncPacketHeaders();
     this.assertOwnSequenceNotRolledBack(present, headers);
     for (const header of headers) {
@@ -548,15 +577,41 @@ export class SharedFolderSyncService {
       if (!present.has(fileName) || !header.published) {
         const entry = this.repository.syncPacket(header.changeId);
         const filePath = path.join(deviceDirectory, packetFileName(entry.packet));
-        const written = await publishPacket(filePath, entry.packet, !header.published);
+        const result = await publishOwnPacket(
+          filePath,
+          entry.packet,
+          !header.published,
+          present.has(path.basename(filePath)),
+        );
         present.add(path.basename(filePath));
-        if (written) republished += 1;
+        if (result.written) republished += 1;
+        if (result.deferred) {
+          // ファイルは古い中身のまま残っている（連番は埋まっている）。未公開のまま次の回へ回す。
+          deferred.push(result.deferred);
+          publishedThrough = Math.max(publishedThrough, header.deviceSequence);
+          continue;
+        }
       }
       if (!header.published) this.repository.markSyncPublished(header.changeId);
       publishedThrough = Math.max(publishedThrough, header.deviceSequence);
     }
     this.healStats = { republished };
+    this.reportDeferredRetiredRewrites(deferred);
     return publishedThrough;
+  }
+
+  /**
+   * 後へ回した空の差分の書き直しを 1 行で出す（数と code。パスは出さない）。10 秒ごとの同期で
+   * 同じ数を出し続けないよう、数が変わった時だけ出す。
+   */
+  reportDeferredRetiredRewrites(deferred) {
+    const previous = this.deferredRetiredRewrites || 0;
+    this.deferredRetiredRewrites = deferred.length;
+    if (!deferred.length || deferred.length === previous) return;
+    const codes = [...new Set(deferred.map((error) => String(error?.code || error?.name || "")))];
+    console.warn(
+      `[shared-folder-sync] 空の差分の書き直しを次の回へ回した: count=${deferred.length} codes=${codes.join(",")}`,
+    );
   }
 
   /**
@@ -827,13 +882,20 @@ export class SharedFolderSyncService {
     this.relayCheckedKey = null;
     await this.relayOrphanedChanges(directory);
     let republished = 0;
+    const deferred = [];
+    const present = new Set(await fs.promises.readdir(deviceDirectory));
     for (const entry of this.repository.allSyncPackets()) {
-      const filePath = path.join(deviceDirectory, packetFileName(entry.packet));
-      if (await publishPacket(filePath, entry.packet, true)) {
-        republished += 1;
+      const fileName = packetFileName(entry.packet);
+      const filePath = path.join(deviceDirectory, fileName);
+      const result = await publishOwnPacket(filePath, entry.packet, true, present.has(fileName));
+      if (result.written) republished += 1;
+      if (result.deferred) {
+        deferred.push(result.deferred);
+        continue;
       }
       this.repository.markSyncPublished(entry.changeId);
     }
+    this.reportDeferredRetiredRewrites(deferred);
     return { republished, status: this.status() };
   }
 
