@@ -439,7 +439,7 @@ export function SettingsPage({
       const result = await workspaceApi.taskenViewRebuild();
       setToast(
         result.status === "written"
-          ? `View を作り直しました。（書き換え ${result.written.length} 件・削除 ${result.deleted.length} 件）`
+          ? `View を作り直しました。（書き換え ${result.written.length} 件・削除 ${result.deleted.length} 件・退避 ${result.moved.length} 件${result.failures.length ? `・片付けられなかった物 ${result.failures.length} 件` : ""}）`
           : result.status === "unchanged"
             ? "View は最新でした。"
             : `作り直せませんでした。（${result.status}）`,
@@ -1478,7 +1478,8 @@ export function SettingsPage({
                 </div>
               </dl>
               <div className="settings-action-row">
-                {viewStatus?.writerState === "other" && (
+                {/* 読めない台帳は、引き継ぐ・作り直すで書き直せる（#850 のレビュー）。 */}
+                {(viewStatus?.writerState === "other" || viewStatus?.writerState === "invalid") && (
                   <Button
                     variant="primary"
                     disabled={viewBusy}
@@ -1489,19 +1490,43 @@ export function SettingsPage({
                 )}
                 <Button
                   variant="secondary"
-                  disabled={viewBusy || viewStatus?.writerState !== "self"}
+                  disabled={
+                    viewBusy ||
+                    (viewStatus?.writerState !== "self" && viewStatus?.writerState !== "invalid")
+                  }
                   onClick={() => void rebuildView()}
                 >
                   作り直す
                 </Button>
               </div>
-              {viewStatus && viewStatus.conflicts.length > 0 && (
+              {viewStatus?.viewLinked && (
+                <p className="field-help">
+                  View のフォルダがリンク（ジャンクション）なので、View の中の片付けはしません。
+                </p>
+              )}
+              {viewStatus && viewStatus.cleanup.length > 0 && (
                 <div className="tasken-root-exceptions">
-                  <h3>次の作り直しで消すファイル（残す物は View の外へ）</h3>
+                  <h3>次の作り直しで片付けるファイル</h3>
                   <ul>
-                    {viewStatus.conflicts.map((relative) => (
-                      <li key={relative}>
-                        <span className="mono-value">{relative}</span>
+                    {viewStatus.cleanup.map((entry) => (
+                      <li key={entry.path}>
+                        <span className="mono-value">{entry.path}</span>
+                        {entry.action === "remove"
+                          ? "（生成物なので消す）"
+                          : "（Inbox/View から退避 へ移す）"}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {viewStatus && viewStatus.recentlyMoved.length > 0 && (
+                <div className="tasken-root-exceptions">
+                  <h3>View から退避したファイル</h3>
+                  <ul>
+                    {viewStatus.recentlyMoved.slice(0, 20).map((entry) => (
+                      <li key={`${entry.at}:${entry.from}`}>
+                        <span className="mono-value">{entry.from}</span> →{" "}
+                        <span className="mono-value">{entry.to}</span>
                       </li>
                     ))}
                   </ul>

@@ -491,22 +491,31 @@ export interface TaskenViewStatus {
   /**
    * no-root: ルート未設定。disabled: この端末で書く設定が無い。
    * self: この端末が書き手。other: 別の端末が書き手。none: 書き手がまだいない。
-   * invalid: 台帳が読めない（書かない）。
+   * invalid: 台帳が読めない（自動では書かない。引き継ぐ・作り直すで書き直せる）。
    */
   writerState: "no-root" | "disabled" | "self" | "other" | "none" | "invalid";
   lastGeneratedAt: string;
   fileCount: number;
   /**
-   * 台帳に無いのに View の中にあるファイル（本人が置いた物・同期の競合の複製・前の形の
-   * 残り）。書き手が次に作り直すときに消す（#850）。
+   * 書き手が次に作り直すときの片付け（書き出しと同じ計算、#850）。remove は書き手が
+   * 作った物と同期の競合の複製、move は見知らぬファイル（evacuationDirectory へ退避）。
    */
-  conflicts: string[];
+  cleanup: Array<{ path: string; action: "remove" | "move" }>;
+  /** View がリンク（symlink・junction）なので片付けをしない。 */
+  viewLinked: boolean;
+  /** 見知らぬファイルの退避先（{root}/Inbox/View から退避。その下に日付のフォルダ）。 */
+  evacuationDirectory: string;
+  /** 最近退避したファイル（to は root からの相対）。新しい順。 */
+  recentlyMoved: Array<{ from: string; to: string; at: string }>;
   lastRun: {
     at: string;
     reason: string;
     status: string;
     written: number;
     deleted: number;
+    moved?: number;
+    failures?: number;
+    viewLinked?: boolean;
     error?: string;
   } | null;
 }
@@ -516,6 +525,10 @@ export interface TaskenViewRunResult {
   status: string;
   written: string[];
   deleted: string[];
+  moved: Array<{ from: string; to: string }>;
+  /** 片付けで消せなかった・移せなかったファイル（作り直しは止めない）。 */
+  failures: Array<{ path: string; action: string; error: string }>;
+  viewLinked?: boolean;
   error?: string;
 }
 
