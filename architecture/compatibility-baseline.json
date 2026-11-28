@@ -242,6 +242,7 @@
         "tests/tasken-root.test.mjs",
         "tests/tasken-view.test.mjs",
         "tests/tasken-view-snapshot.test.mjs",
+        "tests/tasken-view-writer.test.mjs",
         "tests/task-notifications.test.mjs",
         "tests/task-place-reminder.test.mjs",
         "tests/task-work-receipts.test.mjs",
