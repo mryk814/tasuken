@@ -542,6 +542,9 @@ export class GitWorklogService {
     const targets: GitWorklogTargetRun[] = [];
     try {
       for (const target of this.resolvePlacement().targets) {
+        // 止めた後（終了の途中）に次の置き場の読み取り器を起こさない。親の居ない子が
+        // 同期フォルダ等へ書き続けるのを防ぐ（置き場が 2 つになる #854 で効く）。
+        if (this.stopped) break;
         targets.push(await this.runTarget(target, request.force));
       }
     } catch (error) {
