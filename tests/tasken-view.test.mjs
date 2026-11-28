@@ -172,22 +172,28 @@ function readTree(directory) {
   return result;
 }
 
-test("決定性: 同じ DB と同じ時計から 2 回作って 1 バイトも変わらない", (t) => {
+test("決定性: 同じ DB と同じ時計から 2 回作って 1 バイトも変わらない", async (t) => {
   const { service, viewDirectory } = setup(t);
-  const first = service.generateNow("test");
+  const first = await service.generateNow("test");
   assert.equal(first.status, "written");
   const tree1 = readTree(viewDirectory);
   // index・Theme・inbox・文書・台帳（#849 の形）。
   assert.ok(tree1.size >= 5, `ファイルが揃っている: ${[...tree1.keys()].join(", ")}`);
-  const second = service.generateNow("test");
+  const second = await service.generateNow("test");
   assert.equal(second.status, "unchanged");
   assert.deepEqual(second.written, []);
   assert.deepEqual(readTree(viewDirectory), tree1);
-  // 全部消しても同じものが作り直せる（台帳の generatedAt も固定時計では同じ）。
+  // 全部消しても同じものが作り直せる。台帳は #850 から書いたときの mtime を持つので、
+  // 射影のファイルだけを比べる。
+  const withoutLedger = (tree) => {
+    const copy = new Map(tree);
+    copy.delete(TASKEN_VIEW_LEDGER_FILE);
+    return copy;
+  };
   fs.rmSync(viewDirectory, { recursive: true, force: true });
-  const third = service.generateNow("test");
+  const third = await service.generateNow("test");
   assert.equal(third.status, "written");
-  assert.deepEqual(readTree(viewDirectory), tree1);
+  assert.deepEqual(withoutLedger(readTree(viewDirectory)), withoutLedger(tree1));
 });
 
 // #849 で View の形を index.md・themes/{slug}_{shortId}.md・docs/ に替えたので、前の形
@@ -233,9 +239,9 @@ test("中身の形: front matter・並び・期日と予定と知らせ・親子
   }
 });
 
-test("正本 Markdown を持つノートは本文を写さず、Document は文章にして出す", (t) => {
+test("正本 Markdown を持つノートは本文を写さず、Document は文章にして出す", async (t) => {
   const { service, viewDirectory } = setup(t);
-  service.generateNow("test");
+  await service.generateNow("test");
   const tree = readTree(viewDirectory);
   for (const content of tree.values()) {
     assert.ok(!content.includes("写さない本文"), "正本ノートの本文は写さない");
@@ -267,13 +273,13 @@ test("記録を 1 件変えて、書き換わるのが関わるファイルだ�
   assert.deepEqual(result.deleted, []);
 });
 
-test("Schedule だけを変えると、関わるファイルの updated と index の鮮度が進む", (t) => {
+test("Schedule だけを変えると、関わるファイルの updated と index の鮮度が進む", async (t) => {
   const { database, service, viewDirectory } = setup(t);
-  service.generateNow("test");
+  await service.generateNow("test");
   // 期日を延ばすだけの変更（Task 自体は触らない）。updated_at は全記録で最新にする。
   database.save("schedule", { ...database.get("schedule", "sch-1"), end_date: "2026-11-26" });
   pin(database, "sch-1", "2026-11-10T00:00:00.000Z", "2026-11-20T00:00:00.000Z");
-  const result = service.generateNow("test");
+  const result = await service.generateNow("test");
   assert.equal(result.status, "written");
   assert.deepEqual(result.written, [THEME_FILE, "index.md"], "Theme のファイルと index だけ");
   // 2026-11-20T00:00Z = +09:00 で 09:00。Schedule の updated_at が最大値になる。
@@ -285,30 +291,38 @@ test("Schedule だけを変えると、関わるファイルの updated と inde
   assert.match(index, /（2026-11-20 09:00 時点）/);
 });
 
-test("台帳に無いファイルに触らない。台帳から外れたファイルだけ消す", (t) => {
+// #850 で、View の中の期待に無いファイルは作り直しで消す（prune）決まりになった。
+// 前の「台帳に無いファイルに触らない」は逆の決まりを確かめていたので、Settings に
+// 出したうえで次の作り直しで消すこと、View の外には触らないことに書き直した。
+test("台帳に無いファイルは Settings に出し、作り直しで消す。View の外には触らない", async (t) => {
   const { database, root, service, viewDirectory } = setup(t);
+  await service.generateNow("test");
   fs.mkdirSync(path.join(viewDirectory, "themes", "EXP-A"), { recursive: true });
   const stray = path.join(viewDirectory, "themes", "EXP-A", "手書き.md");
   fs.writeFileSync(stray, "本人が置いた物", "utf8");
   const strayTop = path.join(viewDirectory, "メモ.txt");
   fs.writeFileSync(strayTop, "競合の複製のつもり", "utf8");
-  service.generateNow("test");
-  service.generateNow("test");
-  assert.equal(fs.readFileSync(stray, "utf8"), "本人が置いた物");
-  assert.equal(fs.readFileSync(strayTop, "utf8"), "競合の複製のつもり");
+  const outside = path.join(root, "メモ.txt");
+  fs.writeFileSync(outside, "ルートの物", "utf8");
   const status = service.status();
   assert.ok(status.conflicts.includes("themes/EXP-A/手書き.md"));
   assert.ok(status.conflicts.includes("メモ.txt"));
-  // 記録が消えたら、そのファイルだけが台帳から外れて消える（#849 からは docs/ の文書で見る）。
+  // 記録が消えたら、そのファイルも消える（#849 からは docs/ の文書で見る）。
   database.remove("document", "document-1");
-  const result = service.generateNow("test");
-  assert.ok(result.deleted.includes(DOCUMENT_FILE));
-  assert.ok(!fs.existsSync(path.join(viewDirectory, DOCUMENT_FILE)));
-  assert.equal(fs.readFileSync(stray, "utf8"), "本人が置いた物");
-  assert.ok(root);
+  const result = await service.generateNow("test");
+  assert.deepEqual(
+    [...result.deleted].sort(),
+    [DOCUMENT_FILE, "themes/EXP-A/手書き.md", "メモ.txt"].sort(),
+  );
+  for (const removed of [stray, strayTop, path.join(viewDirectory, DOCUMENT_FILE)]) {
+    assert.ok(!fs.existsSync(removed), removed);
+  }
+  assert.ok(!fs.existsSync(path.join(viewDirectory, "themes", "EXP-A")), "空のフォルダも消す");
+  assert.equal(fs.readFileSync(outside, "utf8"), "ルートの物");
+  assert.deepEqual(service.status().conflicts, []);
 });
 
-test("書き手でない端末は書かない。引き継ぐと書ける", (t) => {
+test("書き手でない端末は書かない。引き継ぐと書ける", async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "tasken-view-writer-"));
   const root = path.join(base, "Tasken");
   fs.mkdirSync(root, { recursive: true });
@@ -332,13 +346,13 @@ test("書き手でない端末は書かない。引き継ぐと書ける", (t) =
   });
   const firstService = new TaskenViewService(options(first));
   const secondService = new TaskenViewService(options(second));
-  assert.equal(firstService.generateNow("test").status, "written");
+  assert.equal((await firstService.generateNow("test")).status, "written");
   const before = readTree(path.join(root, "View"));
-  const refused = secondService.generateNow("test");
+  const refused = await secondService.generateNow("test");
   assert.equal(refused.status, "other-writer");
   assert.deepEqual(readTree(path.join(root, "View")), before);
   assert.equal(secondService.status().writerState, "other");
-  const taken = secondService.takeOver();
+  const taken = await secondService.takeOver();
   // 中身が同じなので射影は書き換わらない。引き継ぎの本体は台帳の書き手が替わること。
   assert.ok(taken.status === "written" || taken.status === "unchanged", taken.status);
   const ledger = readTaskenViewLedger(path.join(root, "View"));
@@ -347,28 +361,28 @@ test("書き手でない端末は書かない。引き継ぐと書ける", (t) =
   // 台帳には端末ごとの取り込み済みの連番が入る。
   first.setSyncCursor("device-x", 3);
   const firstAgain = new TaskenViewService(options(first));
-  assert.equal(firstAgain.generateNow("test").status, "other-writer");
+  assert.equal((await firstAgain.generateNow("test")).status, "other-writer");
   second.setSyncCursor("device-y", 5);
-  secondService.generateNow("test");
+  await secondService.generateNow("test");
   const ledger2 = readTaskenViewLedger(path.join(root, "View"));
   assert.equal(ledger2.ledger.cursors["device-y"], 5);
 });
 
-test("書く設定が無ければ書かない。台帳が壊れていたら書かない", (t) => {
+test("書く設定が無ければ書かない。台帳が壊れていたら書かない", async (t) => {
   const { service, viewDirectory } = setup(t, { writer: false });
-  assert.equal(service.generateNow("test").status, "not-enabled");
+  assert.equal((await service.generateNow("test")).status, "not-enabled");
   assert.ok(!fs.existsSync(viewDirectory));
 
   const broken = setup(t);
-  broken.service.generateNow("test");
+  await broken.service.generateNow("test");
   fs.writeFileSync(path.join(broken.viewDirectory, TASKEN_VIEW_LEDGER_FILE), "{壊れている", "utf8");
   const before = readTree(broken.viewDirectory);
-  assert.equal(broken.service.generateNow("test").status, "ledger-invalid");
+  assert.equal((await broken.service.generateNow("test")).status, "ledger-invalid");
   assert.deepEqual(readTree(broken.viewDirectory), before);
   assert.equal(broken.service.status().writerState, "invalid");
 });
 
-test("作るタイミング: 30 秒静かになってから、2 分に 1 回まで", (t) => {
+test("作るタイミング: 30 秒静かになってから、2 分に 1 回まで", async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "tasken-view-timing-"));
   const database = new WorkspaceDatabase(path.join(base, "tasken.sqlite"));
   t.after(() => {
@@ -426,16 +440,22 @@ test("作るタイミング: 30 秒静かになってから、2 分に 1 回ま�
     env: {},
     timers,
   });
+  // 書き出しは Promise で進む（#850）。偽の時計を進めた後は、待ちの列が片付くのを待つ。
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
   service.start();
+  await settle();
   assert.equal(service.lastRun.status, "written", "起動時に 1 回作る");
   const runsAfterStart = service.lastRun.at;
 
   service.requestGenerate();
   tick(29 * 1000);
+  await settle();
   assert.equal(service.lastRun.at, runsAfterStart, "30 秒静かになる前は作らない");
   tick(31 * 1000);
+  await settle();
   assert.equal(service.lastRun.at, runsAfterStart, "前回から 2 分は空ける");
   tick(60 * 1000);
+  await settle();
   assert.notEqual(service.lastRun.at, runsAfterStart, "2 分たったら作る");
   assert.equal(service.lastRun.status, "unchanged");
   service.stop();
@@ -495,27 +515,27 @@ function designationSetup(t, { cloud = true, designate = null } = {}) {
   return { base, database, root, service, viewDirectory: path.join(root, "View") };
 }
 
-test("段4: 本体に指定され、ルートが cloud の端末は、設定を触っていなくても既定で書く", (t) => {
+test("段4: 本体に指定され、ルートが cloud の端末は、設定を触っていなくても既定で書く", async (t) => {
   const { database, service, viewDirectory } = designationSetup(t, { designate: "self" });
   assert.equal(database.taskenViewWriterTouched(), false);
   assert.equal(service.rootKind(), "cloud");
   assert.equal(service.writerEnabled(), true);
-  assert.equal(service.generateNow("test").status, "written");
+  assert.equal((await service.generateNow("test")).status, "written");
   assert.ok(fs.existsSync(path.join(viewDirectory, TASKEN_VIEW_LEDGER_FILE)));
   const status = service.status();
   assert.equal(status.designatedDeviceId, database.deviceId);
   assert.equal(status.isDesignatedDevice, true);
 });
 
-test("段4: 本体のルートが cloud でなければ既定で書かず、他の端末の指定でも書かない", (t) => {
+test("段4: 本体のルートが cloud でなければ既定で書かず、他の端末の指定でも書かない", async (t) => {
   const local = designationSetup(t, { cloud: false, designate: "self" });
   assert.equal(local.service.rootKind(), "local");
   assert.equal(local.service.writerEnabled(), false);
-  assert.equal(local.service.generateNow("test").status, "not-enabled");
+  assert.equal((await local.service.generateNow("test")).status, "not-enabled");
 
   const other = designationSetup(t, { cloud: true, designate: "other" });
   assert.equal(other.service.writerEnabled(), false);
-  assert.equal(other.service.generateNow("test").status, "not-enabled");
+  assert.equal((await other.service.generateNow("test")).status, "not-enabled");
   assert.equal(other.service.status().isDesignatedDevice, false);
 
   const none = designationSetup(t, { cloud: true });
@@ -700,17 +720,17 @@ test("#849 変わりが無ければ index も台帳も書かず、generated_at �
   assert.match(fs.readFileSync(indexPath, "utf8"), /generated_at: 2026-11-20T10:00:00\+09:00/);
 });
 
-test("段4: 本人が書き手の設定を触ったら、本体の指定より本人の値が正になる", (t) => {
+test("段4: 本人が書き手の設定を触ったら、本体の指定より本人の値が正になる", async (t) => {
   const off = designationSetup(t, { designate: "self" });
   off.database.setPreference("taskenViewWriter", false);
   assert.equal(off.database.taskenViewWriterTouched(), true);
   assert.equal(off.service.writerEnabled(), false);
-  assert.equal(off.service.generateNow("test").status, "not-enabled");
+  assert.equal((await off.service.generateNow("test")).status, "not-enabled");
 
   const on = designationSetup(t, { cloud: false, designate: "other" });
   on.database.setPreference("taskenViewWriter", true);
   assert.equal(on.service.writerEnabled(), true);
-  assert.equal(on.service.generateNow("test").status, "written");
+  assert.equal((await on.service.generateNow("test")).status, "written");
 });
 
 // レビューで見つかった不具合の再現（#849）：NTFS・OneDrive は大文字小文字を区別しない。

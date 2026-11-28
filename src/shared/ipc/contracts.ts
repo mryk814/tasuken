@@ -496,7 +496,10 @@ export interface TaskenViewStatus {
   writerState: "no-root" | "disabled" | "self" | "other" | "none" | "invalid";
   lastGeneratedAt: string;
   fileCount: number;
-  /** 台帳に無いのに View の中にあるファイル（本人が置いた物・同期の競合の複製）。触らない。 */
+  /**
+   * 台帳に無いのに View の中にあるファイル（本人が置いた物・同期の競合の複製・前の形の
+   * 残り）。書き手が次に作り直すときに消す（#850）。
+   */
   conflicts: string[];
   lastRun: {
     at: string;

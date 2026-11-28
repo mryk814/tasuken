@@ -1431,7 +1431,7 @@ export function SettingsPage({
               hidden={activeSection !== "storage"}
             >
               {/* View（現在形の射影）は、ルートの View/ に出す決定的な生成物（#802・#811）。
-                  書き手は Workspace に 1 台だけ。台帳にあるファイルだけを書き換える。 */}
+                  書き手は Workspace に 1 台だけ。View の中の射影でないファイルは消す（#850）。 */}
               <div className="settings-section-heading">
                 <h2>View（現在形の射影）</h2>
               </div>
@@ -1497,7 +1497,7 @@ export function SettingsPage({
               </div>
               {viewStatus && viewStatus.conflicts.length > 0 && (
                 <div className="tasken-root-exceptions">
-                  <h3>台帳に無いファイル（触りません）</h3>
+                  <h3>次の作り直しで消すファイル（残す物は View の外へ）</h3>
                   <ul>
                     {viewStatus.conflicts.map((relative) => (
                       <li key={relative}>
