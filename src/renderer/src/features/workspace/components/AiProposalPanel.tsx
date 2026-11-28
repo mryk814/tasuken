@@ -34,7 +34,6 @@ import {
   setLeaving,
   undoProposalDecision,
   type DecisionKind,
-  type HeldProposalDecision,
 } from "../lib/proposalDecisions";
 import { MarkdownPreview } from "./MarkdownPreview";
 import {

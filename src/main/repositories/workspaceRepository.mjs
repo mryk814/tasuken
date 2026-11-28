@@ -2416,7 +2416,7 @@ export class WorkspaceDatabase {
     return this.loadWorkspace();
   }
 
-  insertImported(type, input, fallbackSource = "imported", previous = null, options = {}) {
+  insertImported(type, input, fallbackSource = "imported", _previous = null, options = {}) {
     assertEntityType(type);
     // AIの作業は、同期で届いた差分に余計な欄があっても決まった欄だけを残す（#751）。
     const normalizedInput =
