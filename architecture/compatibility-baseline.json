@@ -211,6 +211,7 @@
         "src/main/services/snapshotService.mjs",
         "tests/activity-event.test.mjs",
         "tests/agent-roundtrip-acceptance.test.mjs",
+        "tests/agent-session-fold.test.mjs",
         "tests/ai-collaboration-e2e.test.mjs",
         "tests/ai-document-creation.test.mjs",
         "tests/ai-proposal-decision.test.mjs",
