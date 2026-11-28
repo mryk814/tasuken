@@ -6,6 +6,7 @@ import {
   THEME_FOLDER_MANIFEST,
   themeFolderManifestMatches,
 } from "../../shared/storageResolver.mjs";
+import { themesSegments } from "../../shared/taskenRootLayout.mjs";
 
 // #755 束2 で外した Theme の AI Pack と日別 Context が、前の版で同期先に書き出したファイルを、
 // 一度だけ片付ける。本人の答えは「次の版で、アプリが自分で出したファイルだけを消す」。
@@ -313,7 +314,7 @@ function themeFolderCandidates(fileSystem, artifactDirectory, themes) {
   const candidates = [];
   const root = text(artifactDirectory);
   if (root && path.isAbsolute(root)) {
-    const themesDirectory = path.join(path.resolve(root), "Themes");
+    const themesDirectory = path.join(path.resolve(root), ...themesSegments());
     if (
       plainEntry(fileSystem, path.resolve(root)) === "directory" &&
       plainEntry(fileSystem, themesDirectory) === "directory"

@@ -11,16 +11,24 @@
  * theme:<id>）は動かさない。欄は読むだけで残す。
  *
  * この関数はpathを組み立てるだけで、ファイルI/Oはしない（node:fsに依存しない）。
+ * フォルダの名前と段の決まりは taskenRootLayout.mjs が正本（#844）。ここは優先順位だけを持つ。
  */
 
 import { canonicalThemeId, isPersonalDefaultThemeId } from "./themeRef.mjs";
+import {
+  TASKEN_CONTENT_FOLDERS,
+  TASKEN_ROOT_FOLDERS,
+  safeFolderSegment,
+  themeFolderSegments,
+} from "./taskenRootLayout.mjs";
+
+// 前からここを読んでいる呼び出しのために残す。正本は taskenRootLayout.mjs。
+export { safeFolderSegment };
 
 /** 標準サブフォルダ。利用者へ細かい設定を公開せず、ここで最小限に固定する。 */
 export const STORAGE_SUBFOLDERS = {
-  notes: "Notes",
-  artifacts: "Artifacts",
-  exports: "Exports",
-  activity: "Activity",
+  ...TASKEN_CONTENT_FOLDERS,
+  activity: TASKEN_ROOT_FOLDERS.activity,
 };
 
 /** Themeフォルダに置くmarker。Theme名を変えてもIDとの対応を見失わないようにする。 */
@@ -39,15 +47,6 @@ export function buildThemeFolderManifest({ themeId, displayName }) {
 export function themeFolderManifestMatches(manifest, themeId) {
   if (!manifest || manifest.schema !== THEME_FOLDER_MANIFEST_SCHEMA) return false;
   return String(manifest.themeId || "") === String(themeId || "");
-}
-
-export function safeFolderSegment(value, fallback = "theme") {
-  const cleaned = String(value || "")
-    .replace(/[\\/:*?"<>|]/g, "_")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 80);
-  return cleaned || fallback;
 }
 
 function subfolderFor(purpose) {
@@ -95,14 +94,19 @@ export function resolveStorageLocation({
     return {
       status: "ok",
       root: base,
-      segments: subfolder === STORAGE_SUBFOLDERS.artifacts ? ["Inbox"] : ["Inbox", subfolder],
+      // Inbox の Artifact だけは前から Inbox/ の直下に置いている。決まり（Inbox/Artifacts/、
+      // taskenRootLayout の inboxContentSegments）へ寄せるのは #845。
+      segments:
+        subfolder === STORAGE_SUBFOLDERS.artifacts
+          ? [TASKEN_ROOT_FOLDERS.inbox]
+          : [TASKEN_ROOT_FOLDERS.inbox, subfolder],
       source: "app_default",
     };
   }
   return {
     status: "ok",
     root: base,
-    segments: ["Themes", safeFolderSegment(themeCode || id), subfolder],
+    segments: [...themeFolderSegments(themeCode || id), subfolder],
     source: "app_default",
   };
 }

@@ -9,6 +9,7 @@ import {
   safeFolderSegment,
   themeFolderManifestMatches,
 } from "../../shared/storageResolver.mjs";
+import { themesSegments } from "../../shared/taskenRootLayout.mjs";
 import { writeAtomicTextFile } from "./atomicText.mjs";
 
 // Theme folder（Tasken ルート/Themes/<code>）を、Theme名ではなく
@@ -154,7 +155,7 @@ export function discoverThemeFolderLocation({
     }
     source = "legacy_theme_root";
   } else {
-    const themesDirectory = path.join(path.resolve(root), "Themes");
+    const themesDirectory = path.join(path.resolve(root), ...themesSegments());
     const matches = [];
     if (isDirectory(fileSystem, themesDirectory) && !isSymbolicLink(fileSystem, themesDirectory)) {
       for (const entry of fileSystem.readdirSync(themesDirectory, { withFileTypes: true })) {

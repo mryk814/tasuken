@@ -1,3 +1,5 @@
+import { activitySegments, joinUnderRoot } from "../../../../../shared/taskenRootLayout.mjs";
+
 function text(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -13,6 +15,5 @@ export function activityLogDirectoryFor(
 ): string {
   const root = text(artifactDirectory);
   if (!root) return text(legacyDirectory);
-  const separator = root.includes("\\") ? "\\" : "/";
-  return `${root.replace(/[\\/]+$/, "")}${separator}Activity`;
+  return joinUnderRoot(root, ...activitySegments());
 }

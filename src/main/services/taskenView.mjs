@@ -37,6 +37,7 @@ import {
   effectiveTaskenRootKind,
   normalizeTaskenRootKindPreference,
 } from "../../shared/taskenRoot.mjs";
+import { viewSegments } from "../../shared/taskenRootLayout.mjs";
 import {
   findWorkspaceDesignation,
   workspaceDesignationDeviceId,
@@ -174,7 +175,7 @@ export class TaskenViewService {
 
   viewDirectory() {
     const root = this.root();
-    return root ? path.join(root, "View") : "";
+    return root ? path.join(root, ...viewSegments()) : "";
   }
 
   rootKind() {

@@ -21,6 +21,7 @@ import {
   syncFolderDefaultPath,
   taskenRootCandidate,
 } from "../../shared/taskenRoot.mjs";
+import { resolveSyncDirectory } from "../../shared/taskenRootLayout.mjs";
 
 function text(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -130,6 +131,18 @@ export function rewriteTaskenRootMarkerWorkspace({ root, fromWorkspaceId, toWork
   } catch (error) {
     return { status: "failed", error: errorMessage(error) };
   }
+}
+
+/**
+ * 端末間同期の場所と、それが旧同期フォルダか（#844）。2 段階移行の前半なので、設定済みの
+ * 同期フォルダはそのまま使い続け、{root}/Sync と違えば legacy として Settings に出す。
+ * @returns {{ path: string, source: "root" | "legacy" | "root_default" | "needs_root", enabled: boolean }}
+ */
+function syncLocation({ root, syncDirectory, syncEnabled }) {
+  const resolved = resolveSyncDirectory({ root, configuredDirectory: syncDirectory });
+  return resolved.status === "ok"
+    ? { path: resolved.path, source: resolved.source, enabled: syncEnabled }
+    : { path: "", source: /** @type {const} */ ("needs_root"), enabled: syncEnabled };
 }
 
 /**
@@ -247,6 +260,7 @@ export class TaskenRootService {
       }),
       candidate: taskenRootCandidate({ root, syncDirectory }),
       syncDefaultPath: syncFolderDefaultPath(root),
+      sync: syncLocation({ root, syncDirectory, syncEnabled }),
     };
   }
 

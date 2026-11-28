@@ -2,13 +2,25 @@
  * Tasken ルート（#803 段 1・#809）の、ファイルに触らない決まり。
  *
  * ルートは設定 `artifactDirectory`（meta の `artifact_directory`）そのもので、見せる名前だけを
- * 「Tasken ルート」にした。配下の決まりは storageResolver.mjs が持つ。ここでは、
+ * 「Tasken ルート」にした。配下の決まりとパスの形は taskenRootLayout.mjs が持つ。ここでは、
  * ルートの目印の形、場所の性質（cloud / nas / local）の判定、ルートの外にある場所（例外）の
  * 一覧を決める。どれも端末ごとの値で、同期される記録には入れない。
  *
- * node:fs・node:path に依存しない。Windows のパスと POSIX のパスを同じ関数で扱うため、
- * 区切りと大文字小文字の扱いはここで決める。
+ * node:fs・node:path に依存しない。
  */
+
+import {
+  TASKEN_ROOT_FOLDERS,
+  activitySegments,
+  comparablePath,
+  isPathInside,
+  joinUnderRoot,
+  parentDirectory,
+  resolveSyncDirectory,
+} from "./taskenRootLayout.mjs";
+
+// 前からここを読んでいる呼び出しと試験のために残す。正本は taskenRootLayout.mjs。
+export { comparablePath, isPathInside, joinUnderRoot, parentDirectory };
 
 export const TASKEN_ROOT_MARKER = ".tasken-root.json";
 export const TASKEN_ROOT_MARKER_SCHEMA = "tasken-root/v1";
@@ -17,8 +29,7 @@ export const TASKEN_ROOT_MARKER_SCHEMA = "tasken-root/v1";
 export const TASKEN_ROOT_KIND_PREFERENCES = ["auto", "cloud", "nas", "local"];
 
 /** 同期を新しく始めるときの、ルートの下の置き場。既存の同期フォルダは動かさない。 */
-export const TASKEN_ROOT_SYNC_FOLDER = "Sync";
-const ACTIVITY_FOLDER = "Activity";
+export const TASKEN_ROOT_SYNC_FOLDER = TASKEN_ROOT_FOLDERS.sync;
 
 // Google Drive for desktop が作るフォルダの名前。ドライブ文字は端末ごとに違うので、名前で見る。
 const GOOGLE_DRIVE_SEGMENTS = ["my drive", "マイドライブ", "google drive", "googledrive"];
@@ -28,87 +39,8 @@ function text(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
-/** ドライブ文字か UNC で始まるなら Windows のパスとして扱う（大文字小文字を区別しない）。 */
-function isWindowsPath(value) {
-  return /^[a-zA-Z]:([\\/]|$)/.test(value) || /^\\\\/.test(value);
-}
-
 function isUncPath(value) {
   return /^(\\\\|\/\/)[^\\/]+[\\/]+[^\\/]+/.test(value);
-}
-
-/**
- * 比べるための形にする。区切りを揃え、`.` と `..` を畳み、末尾の区切りを落とす。
- * Windows のパスは小文字にする。返すのは比べる専用の文字列で、表示や書き込みには使わない。
- */
-export function comparablePath(value) {
-  const raw = text(value);
-  if (!raw) return "";
-  const windows = isWindowsPath(raw) || isUncPath(raw);
-  const unified = windows ? raw.replace(/\//g, "\\") : raw;
-  const separator = windows ? "\\" : "/";
-  let prefix = "";
-  let rest = unified;
-  if (windows && /^\\\\/.test(unified)) {
-    prefix = "\\\\";
-    rest = unified.slice(2);
-  } else if (windows) {
-    prefix = `${unified.slice(0, 2)}\\`;
-    rest = unified.slice(2);
-  } else if (unified.startsWith("/")) {
-    prefix = "/";
-    rest = unified.slice(1);
-  }
-  const segments = [];
-  for (const segment of rest.split(separator)) {
-    if (!segment || segment === ".") continue;
-    if (segment === "..") {
-      segments.pop();
-      continue;
-    }
-    segments.push(segment);
-  }
-  const joined = prefix + segments.join(separator);
-  return windows ? joined.toLowerCase() : joined;
-}
-
-/** child が parent と同じか、その下にあるか。 */
-export function isPathInside(child, parent) {
-  const a = comparablePath(child);
-  const b = comparablePath(parent);
-  if (!a || !b) return false;
-  if (a === b) return true;
-  const separator = b.includes("\\") || /^[a-z]:/.test(b) ? "\\" : "/";
-  const base = b.endsWith(separator) ? b : `${b}${separator}`;
-  return a.startsWith(base);
-}
-
-function separatorOf(value) {
-  return isWindowsPath(value) || isUncPath(value) ? "\\" : "/";
-}
-
-/** ルートの下の子の場所。表示と既定の場所に使うので、元の大文字小文字を残す。 */
-export function joinUnderRoot(root, ...segments) {
-  const base = text(root);
-  if (!base) return "";
-  const separator = separatorOf(base);
-  const trimmed = base.replace(/[\\/]+$/, "") || base;
-  return [trimmed, ...segments].join(separator);
-}
-
-/** 親のフォルダ。ドライブや共有の頭（C:\ や \\server\share）より上には上がらない。 */
-export function parentDirectory(value) {
-  const raw = text(value).replace(/[\\/]+$/, "");
-  if (!raw) return "";
-  const unc = raw.match(/^(\\\\|\/\/)[^\\/]+[\\/]+[^\\/]+/);
-  const index = Math.max(raw.lastIndexOf("\\"), raw.lastIndexOf("/"));
-  if (index < 0) return "";
-  if (unc && raw.length <= unc[0].length) return "";
-  const parent = raw.slice(0, index);
-  if (unc && parent.length < unc[0].length) return "";
-  if (/^[a-zA-Z]:$/.test(parent)) return `${parent}\\`;
-  if (parent === "") return "/";
-  return parent;
 }
 
 /**
@@ -223,7 +155,7 @@ export function listTaskenRootExceptions({
     activity &&
     !(
       rootPath &&
-      comparablePath(activity) === comparablePath(joinUnderRoot(rootPath, ACTIVITY_FOLDER))
+      comparablePath(activity) === comparablePath(joinUnderRoot(rootPath, ...activitySegments()))
     )
   ) {
     result.push({ kind: "activity", path: activity });
@@ -254,5 +186,6 @@ export function taskenRootCandidate({ root = "", syncDirectory = "" } = {}) {
 
 /** 同期フォルダを選ぶダイアログの初期位置。ルートが無ければ null（OS の既定）。 */
 export function syncFolderDefaultPath(root) {
-  return text(root) ? joinUnderRoot(root, TASKEN_ROOT_SYNC_FOLDER) : null;
+  const resolved = resolveSyncDirectory({ root });
+  return resolved.status === "ok" ? resolved.path : null;
 }
