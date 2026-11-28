@@ -70,7 +70,9 @@ export const NOTE_TYPE_LABELS: Record<string, string> = {
   reflection: "Note",
 };
 
-export function notesKindFromNoteType(noteType: string | null | undefined): Exclude<NotesKind, "resource"> {
+export function notesKindFromNoteType(
+  noteType: string | null | undefined,
+): Exclude<NotesKind, "resource"> {
   const type = String(noteType || "note");
   if (type === "report") return "report";
   if (type === "prompt" || type === "report_prompt") return "prompt";
@@ -94,7 +96,8 @@ export const KNOWLEDGE_NODE_LABELS: Record<string, string> = {
 // kindとは直交。period/milestoneは既定でplan、それ以外はtask。明示値があればそれを優先。
 export const PLAN_KINDS = ["period", "milestone"];
 export const LEVEL_LABELS: Record<string, string> = { plan: "計画（大きな線）", task: "タスク" };
-export const defaultLevel = (kind?: string): string => (kind && PLAN_KINDS.includes(kind) ? "plan" : "task");
+export const defaultLevel = (kind?: string): string =>
+  kind && PLAN_KINDS.includes(kind) ? "plan" : "task";
 export const itemLevel = (item: Item): string => item.level || defaultLevel(item.kind);
 export const hasPlannedSchedule = (item: Pick<Item, "planned_start" | "planned_end">): boolean =>
   Boolean(item.planned_start || item.planned_end);
@@ -102,9 +105,14 @@ export const hasPlannedSchedule = (item: Pick<Item, "planned_start" | "planned_e
 // 進捗率は廃止し、状態（未着手/進行中/完了）から到達度を導く。イナズマ線はこの値で描く。
 export function statusProgress(status?: string): number {
   switch (status) {
-    case "done": case "completed": case "完了":
+    case "done":
+    case "completed":
+    case "完了":
       return 1;
-    case "doing": case "review": case "進行中": case "確認待ち":
+    case "doing":
+    case "review":
+    case "進行中":
+    case "確認待ち":
       return 0.5;
     default:
       return 0;
@@ -115,19 +123,37 @@ export function statusProgress(status?: string): number {
 // 能動的な状態（進行中）を前に、終端（完了・中止）を後退させる。未着手・分類タグは idle（中立）。
 export function statusTone(status?: string): string {
   switch (status) {
-    case "done": case "completed": case "on_track": case "adopted": case "完了":
+    case "done":
+    case "completed":
+    case "on_track":
+    case "adopted":
+    case "完了":
       return "done";
-    case "doing": case "進行中":
+    case "doing":
+    case "進行中":
       return "active";
-    case "review": case "pending": case "確認待ち":
+    case "review":
+    case "pending":
+    case "確認待ち":
       return "review";
-    case "waiting": case "at_risk": case "paused": case "delayed": case "overdue": case "待ち": case "保留":
+    case "waiting":
+    case "at_risk":
+    case "paused":
+    case "delayed":
+    case "overdue":
+    case "待ち":
+    case "保留":
       return "blocked";
-    case "open": case "planned": case "未着手": case "計画中":
+    case "open":
+    case "planned":
+    case "未着手":
+    case "計画中":
       return "idle";
     case "neutral":
       return "neutral";
-    case "cancelled": case "stale": case "中止":
+    case "cancelled":
+    case "stale":
+    case "中止":
       return "dropped";
     default:
       return "idle"; // inbox / todo / 計画中 / note_type・link_type 等の分類
@@ -137,6 +163,9 @@ export function statusTone(status?: string): string {
 export function entityTitle(type: string, entity: BaseRecord): string {
   if (type === "theme") return String(entity.name ?? "");
   if (type === "status_update") return String(entity.summary ?? "");
+  // AI の作業は題名を持たない。同期の競合で両側を見分けられるよう、要約と消した印を出す（#751 PR 4）。
+  if (type === "agent_work_record")
+    return `${String(entity.summary ?? "AI の作業")}${entity.deleted_at ? "（消した物）" : ""}`;
   return String(entity.title ?? entity.name ?? "無題");
 }
 
