@@ -163,7 +163,13 @@ function renderTheme(model) {
   const from = model.path;
   const lines = [fileFrontMatter(model.frontMatter), "", `# ${plain(model.heading)}`];
   if (model.description) lines.push("", demoteHeadings(model.description, 2));
-  lines.push("", `[全体の地図（index）](${taskenViewRelativeHref(from, "index.md")})`);
+  // 完了した Task はここに出さない。ドライブ側の AI が Theme のファイルだけを読んでも完了の在り処に
+  // 気づけるよう、時計に依らない固定の一文で index の月ごとの保管へ導く（保管へ直に結ぶと、窓が
+  // 動くたびに Theme のファイルが書き換わる）。
+  lines.push(
+    "",
+    `[全体の地図（index）](${taskenViewRelativeHref(from, "index.md")})。完了した Task は、index から月ごとの完了の保管へ。`,
+  );
   lines.push("", `## 未完了の Task（${model.openCount}）`, "");
   if (!model.tasks.length) lines.push("（ありません）");
   model.tasks.forEach((task, index) => {
