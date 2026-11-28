@@ -15,7 +15,7 @@ import {
   canonicalMarkdownBindingRef,
 } from "../src/shared/canonicalMarkdown.mjs";
 import { buildPersonalDefaultTheme } from "../src/shared/personalTheme.mjs";
-import { buildTaskenViewFiles } from "../src/shared/taskenView.mjs";
+import { buildTaskenViewFiles } from "../src/shared/taskenViewMarkdown.mjs";
 
 // 同期される記録の中のパスをルート相対にする（#803 段 6・#814）。
 // 自分の端末のルートで始まる記録だけが { storage_root_id: "sync", relative_path } に
@@ -568,9 +568,10 @@ test("Tasken View はルート相対の結び付けを正本 Markdown へのリ�
     },
     { now: new Date("2026-11-20T09:00:00+09:00") },
   );
-  const themeFile = files.get("themes/EXP-A.md");
+  // #849 で Theme のファイルは themes/{slug}_{shortId}.md になった。
+  const themeFile = files.get("themes/EXP-A-実験_themeexp.md");
   assert.ok(themeFile, "theme file exists");
-  assert.match(themeFile, /\(\.\.\/\.\.\/Themes\/EXP-A\/Notes\/正本\.md\)（正本 Markdown）/);
+  assert.match(themeFile, /\[正本 Markdown\]\(\.\.\/\.\.\/Themes\/EXP-A\/Notes\/正本\.md\)/);
   // 正本の本文は View に写さない。
   assert.ok(![...files.keys()].some((filePath) => filePath.includes("note-view")));
   assert.ok(!themeFile.includes("写さない本文"));

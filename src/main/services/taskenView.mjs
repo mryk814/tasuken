@@ -6,8 +6,13 @@
  * 作るタイミングを担う。repository と読み取り口だけに依存するので、NAS の
  * node でも同じコードが使える。
  *
- * 段 7（#815）からは、now と Theme の docx も同じ台帳で管理して書く
- * （中身は shared の buildTaskenViewDocxFiles が同じ中間の形から作る）。
+ * #849 から、射影の材料と内容モデルは shared の taskenViewSnapshot.mjs、Markdown の
+ * 形は taskenViewMarkdown.mjs が作る。View の自動の射影は Markdown だけで、docx は
+ * もう書かない（#815 の docx は人に渡す別の役割。前に書いた docx は、台帳に載って
+ * いるので次の作り直しで消える）。
+ *
+ * index.md の generated_at は、何かが変わった回の時刻にする。変わりが無ければ前の
+ * 回の時刻（台帳の generatedAt）を保ち、index も台帳も書き換えない。
  *
  * 書き手は Workspace に 1 台。Settings の「この端末で View を書く」を本人が
  * 入れた端末だけが書く。書く前に台帳 .tasken-view.json の writerDeviceId を
@@ -29,9 +34,15 @@ import path from "node:path";
 import {
   TASKEN_VIEW_LEDGER_FILE,
   TASKEN_VIEW_LEDGER_SCHEMA,
-  buildTaskenViewDocxFiles,
-  buildTaskenViewFiles,
+  taskenViewInstantOf,
+  taskenViewIsoOf,
 } from "../../shared/taskenView.mjs";
+import { renderTaskenViewMarkdown } from "../../shared/taskenViewMarkdown.mjs";
+import {
+  TASKEN_VIEW_INDEX_FILE,
+  buildTaskenViewModel,
+  collectTaskenViewSnapshot,
+} from "../../shared/taskenViewSnapshot.mjs";
 import {
   detectTaskenRootKind,
   effectiveTaskenRootKind,
@@ -59,8 +70,15 @@ function errorMessage(error) {
 }
 
 function sha256(content) {
-  // 文字列は utf8 のバイト列として、Buffer はそのまま数える（docx はバイト列）。
   return createHash("sha256").update(content).digest("hex");
+}
+
+function toBuffers(markdownFiles) {
+  const files = new Map();
+  for (const [relative, content] of markdownFiles) {
+    files.set(relative, Buffer.from(content, "utf8"));
+  }
+  return files;
 }
 
 /** 一時ファイルに書いてから rename する。途中で失敗しても壊れたファイルを残さない。 */
@@ -276,22 +294,7 @@ export class TaskenViewService {
   }
 
   snapshot() {
-    const documents = this.repository.list("document").map((document) => {
-      let html = null;
-      try {
-        html = this.readDocumentHtml(document);
-      } catch {
-        html = null;
-      }
-      return { ...document, html };
-    });
-    return {
-      themes: this.repository.list("theme"),
-      tasks: this.repository.list("task"),
-      schedules: this.repository.list("schedule"),
-      notes: this.repository.list("note"),
-      documents,
-    };
+    return collectTaskenViewSnapshot(this.repository, { readDocumentHtml: this.readDocumentHtml });
   }
 
   /**
@@ -323,66 +326,74 @@ export class TaskenViewService {
     if (writerDeviceId && writerDeviceId !== this.repository.deviceId) {
       return result("other-writer", { writerDeviceId });
     }
-    let files;
-    try {
-      const markdownFiles = buildTaskenViewFiles(this.snapshot(), { now: this.now() });
-      // 台帳と比較・書き込みはバイト列でそろえる（Markdown は utf8、docx はバイト列）。
-      files = new Map();
-      for (const [relative, content] of markdownFiles) {
-        files.set(relative, Buffer.from(content, "utf8"));
+    const previousFiles = ledger?.files && typeof ledger.files === "object" ? ledger.files : {};
+    // 中身は読まず、台帳のハッシュ・大きさと stat で比べる。無い・違えば書き直す。
+    const needsWrite = (relative, content) => {
+      const previous = previousFiles[relative];
+      if (!previous || previous.sha256 !== sha256(content)) return true;
+      try {
+        const stat = fs.statSync(path.join(viewDirectory, relative));
+        return !stat.isFile() || stat.size !== Number(previous.size);
+      } catch {
+        return true;
       }
-      // 段 7（#815）：now と Theme の docx を、同じ中間の形から出す。
-      for (const [relative, content] of buildTaskenViewDocxFiles(markdownFiles)) {
-        files.set(relative, Buffer.from(content));
+    };
+    let files;
+    let generatedAt;
+    try {
+      const models = buildTaskenViewModel(this.snapshot(), { now: this.now() });
+      const nowIso = taskenViewIsoOf(this.now().getTime());
+      const previousMs = taskenViewInstantOf(text(ledger?.generatedAt));
+      // まず前の回の generated_at で作り、何も変わらなければそのまま（書かない）。
+      generatedAt = previousMs === null ? nowIso : taskenViewIsoOf(previousMs);
+      files = toBuffers(renderTaskenViewMarkdown(models, { generatedAt }));
+      const changed =
+        [...files].some(([relative, content]) => needsWrite(relative, content)) ||
+        Object.keys(previousFiles).some((relative) => !files.has(relative));
+      if (changed && generatedAt !== nowIso) {
+        generatedAt = nowIso;
+        files = toBuffers(renderTaskenViewMarkdown(models, { generatedAt }));
       }
     } catch (error) {
       return result("failed", { error: errorMessage(error) });
     }
-    const previousFiles = ledger?.files && typeof ledger.files === "object" ? ledger.files : {};
     const written = [];
     const deleted = [];
     try {
       fs.mkdirSync(viewDirectory, { recursive: true });
-      for (const [relative, content] of files) {
-        const hash = sha256(content);
-        const size = content.length;
-        const previous = previousFiles[relative];
-        let needsWrite = !previous || previous.sha256 !== hash;
-        if (!needsWrite) {
-          // 中身は読まず、台帳の大きさと stat で比べる。無い・大きさが違えば書き直す。
-          try {
-            const stat = fs.statSync(path.join(viewDirectory, relative));
-            if (!stat.isFile() || stat.size !== Number(previous.size)) needsWrite = true;
-          } catch {
-            needsWrite = true;
-          }
-        }
-        if (needsWrite) {
-          writeFileAtomic(path.join(viewDirectory, relative), content);
-          written.push(relative);
-        }
+      // index.md は最後に書く（読み手が index を見た時点で、リンク先がそろっているように）。
+      const order = [...files.keys()].filter((relative) => relative !== TASKEN_VIEW_INDEX_FILE);
+      if (files.has(TASKEN_VIEW_INDEX_FILE)) order.push(TASKEN_VIEW_INDEX_FILE);
+      for (const relative of order) {
+        const content = files.get(relative);
+        if (!needsWrite(relative, content)) continue;
+        writeFileAtomic(path.join(viewDirectory, relative), content);
+        written.push(relative);
       }
       for (const relative of Object.keys(previousFiles)) {
         if (files.has(relative)) continue;
         fs.rmSync(path.join(viewDirectory, relative), { force: true });
         deleted.push(relative);
       }
-      const nextFiles = {};
-      for (const relative of [...files.keys()].sort()) {
-        const content = files.get(relative);
-        nextFiles[relative] = { sha256: sha256(content), size: content.length };
+      // 台帳は、何かが変わったとき・書き手が替わったとき・まだ無いときだけ書く。
+      if (written.length || deleted.length || writerDeviceId !== this.repository.deviceId) {
+        const nextFiles = {};
+        for (const relative of [...files.keys()].sort()) {
+          const content = files.get(relative);
+          nextFiles[relative] = { sha256: sha256(content), size: content.length };
+        }
+        const nextLedger = {
+          schema: TASKEN_VIEW_LEDGER_SCHEMA,
+          writerDeviceId: this.repository.deviceId,
+          generatedAt,
+          cursors: this.repository.syncCursors ? this.repository.syncCursors() : {},
+          files: nextFiles,
+        };
+        writeFileAtomic(
+          path.join(viewDirectory, TASKEN_VIEW_LEDGER_FILE),
+          `${JSON.stringify(nextLedger, null, 2)}\n`,
+        );
       }
-      const nextLedger = {
-        schema: TASKEN_VIEW_LEDGER_SCHEMA,
-        writerDeviceId: this.repository.deviceId,
-        generatedAt: this.now().toISOString(),
-        cursors: this.repository.syncCursors ? this.repository.syncCursors() : {},
-        files: nextFiles,
-      };
-      writeFileAtomic(
-        path.join(viewDirectory, TASKEN_VIEW_LEDGER_FILE),
-        `${JSON.stringify(nextLedger, null, 2)}\n`,
-      );
     } catch (error) {
       return result("failed", { error: errorMessage(error) });
     }
