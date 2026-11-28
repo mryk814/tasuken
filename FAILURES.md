@@ -2,6 +2,14 @@
 
 このリポジトリで試して失敗したことと、その直し方・再発防止。ほかのリポジトリでも起きる失敗（PC・シェル・道具の癖）は `~/.codex/FAILURES.md` に書く。
 
+## 2026-11-29 View の書き出しを Promise にした枝を main に載せ直したら、main で増えた呼び手の試験が落ちた（#850）
+
+- しようとしたこと: #850 で `TaskenViewService.generateNow` を Promise を返す形にし（試し直しの待ちで main を止めないため）、呼び手の試験に await を付けた。レビューの後、枝を新しい origin/main に載せ直して `npm run ci` を流した。
+- 起きたこと: `tests/backups-outside-sync.test.mjs`（#846。載せ直しで入ってきた）の 1 件が `actual: undefined, expected: 'written'` で落ちた。同期の呼び方で `view.generateNow("test").status` を読んでいた。
+- 原因: 呼び方を変えたときに呼び手を探したのは、元にした main の時点だけだった。載せ直しで、その後に main に足された呼び手が入ってきた。
+- 直し方: その試験に await を付けた。
+- 再発防止: 記録だけ（`npm run ci` の全体の試験が機械的に見つける）。関数の同期・非同期や返り値の形を変えた枝は、載せ直した後に `rg "<関数名>\("` で呼び手を探し直す。
+
 ## 2026-11-22 画面の文を変えて試験を通してから commit したら、文の照合の試験が落ちた（#810）
 
 - しようとしたこと: 日誌の欄（ActivityLogPanel.tsx）の説明の文を変え、today-ia の文の照合を新しい文に書き換えて、試験を通してから commit した。
