@@ -541,7 +541,17 @@ function RepoPanel({
           "warning",
           {
             label: "元に戻す",
-            run: () => writeConfig(config),
+            // 外す前の設定を丸ごと書き戻すと、その間の編集や別の取り外しが消える。
+            // 今の設定に、外した 1 件だけを元の位置へ差し戻す（もう戻っていれば何もしない）。
+            run: () => {
+              const current = useGitWorklogStore.getState().configState?.config ?? next;
+              if (current.repos.some((entry) => entry.path === removed.path)) return;
+              const repos = [...current.repos];
+              repos.splice(Math.min(index, repos.length), 0, removed);
+              return writeConfig({ ...current, repos }).catch((error) =>
+                setToast(`元に戻せませんでした。${errorText(error)}`, "danger"),
+              );
+            },
           },
         ),
       )
