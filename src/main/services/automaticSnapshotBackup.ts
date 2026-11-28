@@ -22,13 +22,27 @@ import { backupAttachmentRoot, mirrorAttachments } from "./workspaceRestore";
  * 名前で中身が決まり書き換わらないので、世代ごとに丸ごと持たず、消しもしない。
  *
  * 保存先は Tasken ルートの Backups/{deviceId}/（#846）。本人が選んだ場所があればそこ、ルートが無い・
- * 見えないときはアプリのデータ内の Backups（前の既定）。前の既定に残った世代は動かさず、消さず、
- * 入れ替えにも数えない（戻す一覧には previousDirectories として載る）。
+ * 見えないときはアプリのデータ内の Backups（前の既定）。ルートの Backups/ を使っている間は、前の既定に
+ * 残った世代を動かさず、消さず、入れ替えにも数えない（戻す一覧には previousDirectories として載る）。
+ * ルートが見えずアプリのデータ内へ戻ったときは、そこが今の保存先なので、前の世代も含めて入れ替える。
+ *
+ * ルートと選んだ場所は、ほかの PC と共有されうる（クラウド・NAS）。別の PC の控えから戻した PC は
+ * 端末 ID も持ち越すので、2 台が同じ Backups/{deviceId}/ に書くことがある。そこでは、この PC が
+ * 自分で作った世代（台帳 OWN_BACKUP_LEDGER に名前がある物）だけを入れ替え、ほかの世代は消さない。
+ * アプリのデータ内はもともと PC ごとなので、前と同じく Workspace の世代をすべて数える。
  */
 const AUTOMATIC_BACKUP_PATTERN = /^tasken-auto-(\d{8}T\d{9}Z)-[0-9a-f]{8}\.sqlite$/;
 /** 終了や失敗で残った作成途中のファイル。自分が作る名前だけを片付ける。 */
 const AUTOMATIC_BACKUP_TEMPORARY_PATTERN =
   /^\.tasken-auto-\d{8}T\d{9}Z-[0-9a-f]{8}\.sqlite\.tmp(?:-journal|-wal|-shm)?$/;
+/**
+ * この PC が作った自動の控えの名前の台帳。アプリのデータ内の保存先（defaultDirectory）に置く。
+ * PC ごとの場所なので同期されず、DB にも入らない（別の PC の DB を戻しても持ち越さない）。
+ */
+const OWN_BACKUP_LEDGER = ".tasken-own-backups.json";
+const OWN_BACKUP_LEDGER_SCHEMA = "tasken-own-backups/v1";
+/** 台帳に残す名前の上限。世代数の上限（20）より十分大きく、場所を替えた後の分も入る。 */
+const OWN_BACKUP_LEDGER_LIMIT = 200;
 
 export interface AutomaticBackupDatabase {
   /** 正本の件数（削除済みを含む）。写しの確認に使う。 */
@@ -87,6 +101,19 @@ function isoFromFileTimestamp(value: string): string {
 }
 
 class BackupCancelledError extends Error {}
+
+/**
+ * フォルダとして見えるか。つながらない UNC（\\nas\share が落ちている）では statSync が
+ * throwIfNoEntry: false でも UNKNOWN などで投げるので、どの失敗も「見えない」として扱う。
+ * ここで投げると、サービスの constructor（起動）や Settings の状態の取得まで止まる。
+ */
+function isReachableDirectory(directory: string): boolean {
+  try {
+    return fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory() === true;
+  } catch {
+    return false;
+  }
+}
 
 export class AutomaticSnapshotBackupService {
   private readonly database: AutomaticBackupDatabase;
@@ -155,7 +182,8 @@ export class AutomaticSnapshotBackupService {
 
   /**
    * 前の既定の場所（アプリのデータ内）。ルートの Backups/ へ切り替えた後も、切り替える前の
-   * 最新の控えから戻せるよう、戻す一覧で読む。ここは消さず、世代の入れ替えにも数えない。
+   * 最新の控えから戻せるよう、戻す一覧で読む。ルートの Backups/ を使っている間は、ここを消さず、
+   * 世代の入れ替えにも数えない。
    */
   previousDirectories(): string[] {
     const location = this.location();
@@ -203,9 +231,9 @@ export class AutomaticSnapshotBackupService {
   private async createRetirementCopyOnce(): Promise<string | null> {
     await this.running?.catch(() => undefined);
     if (this.closed || this.database.userEntityCount() === 0) return null;
-    const directory = this.location().path;
     let temporaryPath = "";
     try {
+      const directory = this.location().path;
       fs.mkdirSync(directory, { recursive: true });
       for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
         if (entry.isFile() && RETIREMENT_BACKUP_TEMPORARY_PATTERN.test(entry.name))
@@ -245,9 +273,11 @@ export class AutomaticSnapshotBackupService {
       return this.status();
     }
 
-    const directory = this.location().path;
     let temporaryPath = "";
     try {
+      // 場所を決められない失敗も、投げずに lastError として返す（起動時のタイマーから呼ばれる）。
+      const location = this.location();
+      const directory = location.path;
       // 起動のたびに既定Theme「個人業務」が自動で作られるので、全件の数では空を判定できない。
       // DBを移した直後などに空の写しを作ると、世代の入れ替えで本物の写しが消えていく。
       if (this.database.userEntityCount() === 0) {
@@ -271,13 +301,14 @@ export class AutomaticSnapshotBackupService {
       }
       fs.renameSync(temporaryPath, finalPath);
       temporaryPath = "";
+      this.recordOwnBackup(fileName);
       this.runtime.lastSuccessAt = attemptedAt.toISOString();
       this.runtime.latestFilePath = finalPath;
       this.log(
         "info",
         `自動バックアップを作成した (trigger=${trigger}, generations=${this.config.generations})`,
       );
-      this.removeOldGenerations(directory);
+      this.removeOldGenerations(directory, location.source);
       await this.backupAttachments(directory);
     } catch (error) {
       if (temporaryPath) this.removeTemporaryFile(temporaryPath);
@@ -316,12 +347,15 @@ export class AutomaticSnapshotBackupService {
    * 今のWorkspaceの写しを新しい順に数え、世代数を超えた古いものを消す。
    * 別のWorkspaceの写し（DBを作り直す前のものなど）と、開けない写しは数えず消さない。
    * 消せないファイル（同期ソフトが掴んでいるなど）は警告にとどめ、作成の成功は取り消さない。
+   * ルートと選んだ場所では、この PC が作った世代（台帳にある物）だけを数えて消す。
    */
-  private removeOldGenerations(directory: string): void {
+  private removeOldGenerations(directory: string, source: "explicit" | "root" | "app_data"): void {
     const workspaceId = this.database.workspaceId();
+    const own = source === "app_data" ? null : this.readOwnBackups();
     let kept = 0;
     // 今の保存先の世代だけを数えて消す。前の既定の場所（previousDirectories）には触れない。
     for (const backup of this.listBackups(directory)) {
+      if (own && !own.has(path.basename(backup.path))) continue;
       let backupWorkspaceId = "";
       try {
         backupWorkspaceId = this.database.inspectBackup(backup.path).workspaceId;
@@ -337,6 +371,54 @@ export class AutomaticSnapshotBackupService {
       } catch (error) {
         this.log("warn", "古い自動バックアップを消せなかった（次の作成で再び試す）", error);
       }
+    }
+  }
+
+  private ownBackupLedgerPath(): string {
+    return path.join(this.defaultDirectory, OWN_BACKUP_LEDGER);
+  }
+
+  /** 台帳を読む。無い・壊れているときは空（何も自分の物と見なさず、消さない側に倒す）。 */
+  private readOwnBackups(): Set<string> {
+    try {
+      const value = JSON.parse(fs.readFileSync(this.ownBackupLedgerPath(), "utf8"));
+      if (value?.schema !== OWN_BACKUP_LEDGER_SCHEMA || !Array.isArray(value.files))
+        return new Set();
+      return new Set(
+        value.files.filter(
+          (name: unknown): name is string =>
+            typeof name === "string" && AUTOMATIC_BACKUP_PATTERN.test(name),
+        ),
+      );
+    } catch {
+      return new Set();
+    }
+  }
+
+  /**
+   * 作った控えの名前を台帳に足す。書けなくても控えの作成は成功のまま（その世代は入れ替えで
+   * 消されず残るだけ）。名前は時刻で始まるので、新しい順に上限まで残す。
+   */
+  private recordOwnBackup(fileName: string): void {
+    try {
+      const files = [...this.readOwnBackups(), fileName]
+        .sort((left, right) => right.localeCompare(left))
+        .slice(0, OWN_BACKUP_LEDGER_LIMIT);
+      fs.mkdirSync(this.defaultDirectory, { recursive: true });
+      const target = this.ownBackupLedgerPath();
+      const temporary = `${target}.tmp`;
+      fs.writeFileSync(
+        temporary,
+        `${JSON.stringify({ schema: OWN_BACKUP_LEDGER_SCHEMA, files }, null, 2)}\n`,
+        "utf8",
+      );
+      fs.renameSync(temporary, target);
+    } catch (error) {
+      this.log(
+        "warn",
+        "自分で作った控えの台帳を書けなかった（この世代は入れ替えで消さない）",
+        error,
+      );
     }
   }
 
@@ -389,10 +471,9 @@ export class AutomaticSnapshotBackupService {
     const resolved = resolveBackupDirectory({
       root: absoluteRoot,
       deviceId,
-      // ルートのフォルダが見えないとき（外れたドライブ、消えたフォルダ）は作り直さない。
-      rootAvailable:
-        Boolean(absoluteRoot) &&
-        fs.statSync(absoluteRoot, { throwIfNoEntry: false })?.isDirectory() === true,
+      // ルートのフォルダが見えないとき（外れたドライブ、消えたフォルダ、つながらない NAS）は
+      // 作り直さない。
+      rootAvailable: Boolean(absoluteRoot) && isReachableDirectory(absoluteRoot),
       configuredDirectory,
       appDataDirectory: this.defaultDirectory,
     });
