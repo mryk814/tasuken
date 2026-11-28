@@ -2959,6 +2959,21 @@ export class WorkspaceDatabase {
     );
   }
 
+  /**
+   * View（現在形の射影、#848）の鮮度の印の材料。消した記録も含めた全記録の最新の
+   * updated_at と、この端末が出した同期差分の最後の連番。どちらも読むだけ。
+   */
+  taskenViewSourceMarks() {
+    const latest = this.db.prepare("SELECT MAX(updated_at) AS latest FROM entities").get();
+    const sequence = this.db
+      .prepare("SELECT MAX(device_sequence) AS sequence FROM sync_outbox")
+      .get();
+    return {
+      latestChangeAt: latest?.latest || null,
+      localSequence: Number(sequence?.sequence) || 0,
+    };
+  }
+
   /** 端末ごとの取り込み済みの連番すべて。View の台帳（#811）にだけ書く端末ごとの値。 */
   syncCursors() {
     const rows = this.db
