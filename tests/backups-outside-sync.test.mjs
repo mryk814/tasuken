@@ -153,7 +153,7 @@ test("同期の処理は、ルートの中の Backups/ を読まず書かず消�
   // View の生成と、前の版の出力の片付けもルートの下を見るが、Backups/ には触れない。
   first.repository.setPreference("taskenViewWriter", true);
   const view = new TaskenViewService({ repository: first.repository, env: {} });
-  const generated = view.generateNow("test");
+  const generated = await view.generateNow("test");
   assert.equal(generated.status, "written", JSON.stringify(view.lastRun));
   assert.equal(
     generated.written.some((file) => String(file).includes("Backups")),
