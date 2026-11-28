@@ -5,6 +5,7 @@ import {
   backupSegments,
   deriveTaskenRootLayout,
   joinUnderRoot,
+  resolveBackupDirectory,
   resolveSyncDirectory,
   rootRelativePathOf,
   themeContentSegments,
@@ -114,4 +115,43 @@ test("同期の場所: 設定済みの同期フォルダを先に読み、ルー
     source: "root_default",
   });
   assert.deepEqual(resolveSyncDirectory({}), { status: "needs_root" });
+});
+
+test("控えの場所: ルートの Backups/{端末}/ を既定にし、選んだ場所は残し、前の版が書き戻した既定は選んだ場所と見なさない（#846）", () => {
+  const appData = "C:\\Users\\me\\AppData\\Roaming\\tasken\\Backups";
+  const base = { root: WINDOWS_ROOT, deviceId: "dev-a", appDataDirectory: appData };
+  assert.deepEqual(resolveBackupDirectory(base), {
+    path: `${WINDOWS_ROOT}\\Backups\\dev-a`,
+    source: "root",
+  });
+  // 本人が選んだ場所は、そのまま使い続ける。
+  assert.deepEqual(resolveBackupDirectory({ ...base, configuredDirectory: "E:\\TaskenBackups" }), {
+    path: "E:\\TaskenBackups",
+    source: "explicit",
+  });
+  // 前の版の Settings は表示した既定（アプリのデータ内）を保存し直していた。その値ならルートへ移る。
+  assert.deepEqual(
+    resolveBackupDirectory({ ...base, configuredDirectory: appData.toLowerCase() }),
+    { path: `${WINDOWS_ROOT}\\Backups\\dev-a`, source: "root" },
+  );
+  // ルートの場所を書き戻した値も、決まりの場所として扱う。
+  assert.equal(
+    resolveBackupDirectory({ ...base, configuredDirectory: `${WINDOWS_ROOT}/Backups/dev-a/` })
+      .source,
+    "root",
+  );
+  // ルートが見えない・無い・端末 ID が無いときは、前の既定（消えたルートを作り直さない）。
+  for (const input of [
+    { ...base, rootAvailable: false },
+    { ...base, root: "" },
+    { ...base, deviceId: "" },
+  ]) {
+    assert.deepEqual(resolveBackupDirectory(input), { path: appData, source: "app_data" });
+  }
+  // NAS の POSIX のルートでも同じ決まり。端末 ID は 1 段の安全な名前にする。
+  assert.equal(
+    resolveBackupDirectory({ root: NAS_ROOT, deviceId: "a/b", appDataDirectory: "/data/Backups" })
+      .path,
+    "/volume1/tasken/Backups/a_b",
+  );
 });

@@ -53,7 +53,8 @@ const TASKEN_ROOT_KIND_LABELS: Record<TaskenRootKind, string> = {
   local: "この PC",
 };
 
-// ルートの外にある場所の呼び名。控えだけは、外にある理由を名前に含める（同期の事故と一緒に壊れないため）。
+// ルートの外にある場所の呼び名。控えの既定はルートの Backups/{端末}/（#846）なので、控えが載るのは
+// 本人が選んだ場所か、ルートが見えないときのアプリのデータ内だけ。
 // Theme の保存先と日誌の個別指定は #810 から新しい保存に使わない。前に置いたファイルの場所として出す。
 function taskenRootExceptionLabel(
   entry: TaskenRootStatus["exceptions"][number],
@@ -75,7 +76,7 @@ function taskenRootExceptionLabel(
     return hasRoot
       ? "日誌（前の出力先。新しい日誌はルートの Activity へ）"
       : "日誌（ルートを設定するまでの出力先）";
-  return "控え（ルートの外。同期と独立させるため）";
+  return "控え";
 }
 
 interface SettingsPageProps extends PageProps {
@@ -150,6 +151,7 @@ export function SettingsPage({
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckResult | null>(null);
   const [artifactDirectory, setArtifactDirectory] = useState("");
   const [rootStatus, setRootStatus] = useState<TaskenRootStatus | null>(null);
+  const currentTaskenRoot = rootStatus?.root || "";
   const [viewStatus, setViewStatus] = useState<TaskenViewStatus | null>(null);
   const [viewBusy, setViewBusy] = useState(false);
   const [syncStatus, setSyncStatus] = useState<SharedSyncStatus | null>(null);
@@ -169,7 +171,10 @@ export function SettingsPage({
   const [automaticBackupStatus, setAutomaticBackupStatus] =
     useState<AutomaticSnapshotBackupStatus | null>(null);
   const [automaticBackupEnabled, setAutomaticBackupEnabled] = useState(true);
+  // 表示する保存先と、本人が選んだ場所（"" は決まりどおり。#846）。送るのは選んだ場所だけにして、
+  // 表示した決まりの場所を送り返さない（ルートを変えた後に前の場所へ固定されないため）。
   const [automaticBackupDirectory, setAutomaticBackupDirectory] = useState("");
+  const [automaticBackupChosenDirectory, setAutomaticBackupChosenDirectory] = useState("");
   const [automaticBackupGenerations, setAutomaticBackupGenerations] = useState(5);
   const [automaticBackupBusy, setAutomaticBackupBusy] = useState(false);
   const [automaticBackupState, setAutomaticBackupState] = useState<"loading" | "error" | "success">(
@@ -292,7 +297,8 @@ export function SettingsPage({
         setAutomaticBackupError(`自動バックアップの状態を確認できませんでした。${message}`);
         setToast(`自動バックアップの状態を確認できませんでした。${message}`, "danger");
       });
-  }, [automaticBackupReloadToken, setToast]);
+    // 控えの既定の場所はルートの下なので、ルートが変わったら読み直す（#846）。
+  }, [automaticBackupReloadToken, currentTaskenRoot, setToast]);
 
   async function loadMobileGateway(): Promise<void> {
     setMobileGatewayState("loading");
@@ -351,6 +357,9 @@ export function SettingsPage({
     setAutomaticBackupStatus(status);
     setAutomaticBackupEnabled(status.enabled);
     setAutomaticBackupDirectory(status.directory);
+    setAutomaticBackupChosenDirectory(
+      status.directorySource === "explicit" ? status.directory : "",
+    );
     setAutomaticBackupGenerations(status.generations);
     setAutomaticBackupState("success");
     setAutomaticBackupError("");
@@ -700,7 +709,10 @@ export function SettingsPage({
   async function chooseAutomaticBackupDirectory() {
     try {
       const result = await workspaceApi.chooseDirectory("自動バックアップの保存先を選択");
-      if (!result.canceled && result.path) setAutomaticBackupDirectory(result.path);
+      if (!result.canceled && result.path) {
+        setAutomaticBackupDirectory(result.path);
+        setAutomaticBackupChosenDirectory(result.path);
+      }
     } catch (error) {
       setToast(
         `保存先を選べませんでした。${error instanceof Error ? error.message : String(error)}`,
@@ -709,10 +721,13 @@ export function SettingsPage({
     }
   }
 
-  async function saveAutomaticBackupSettings(showSuccess = true) {
+  async function saveAutomaticBackupSettings(
+    showSuccess = true,
+    directory = automaticBackupChosenDirectory,
+  ) {
     const status = await workspaceApi.configureAutomaticSnapshot({
       enabled: automaticBackupEnabled,
-      directory: automaticBackupDirectory,
+      directory,
       generations: automaticBackupGenerations,
     });
     acceptAutomaticBackupStatus(status);
@@ -728,6 +743,25 @@ export function SettingsPage({
     } catch (error) {
       setToast(
         `自動バックアップの設定を保存できませんでした。${error instanceof Error ? error.message : String(error)}`,
+        "danger",
+      );
+    } finally {
+      setAutomaticBackupBusy(false);
+    }
+  }
+
+  // 選んだ場所をやめて、決まりの場所（ルートの Backups/{端末}/）へ戻す。前の場所の控えは消さない。
+  async function resetAutomaticBackupDirectory() {
+    setAutomaticBackupBusy(true);
+    try {
+      await saveAutomaticBackupSettings(false, "");
+      setToast(
+        "控えの保存先を既定の場所に戻しました。前の場所の控えはそのまま残っています。",
+        "success",
+      );
+    } catch (error) {
+      setToast(
+        `保存先を戻せませんでした。${error instanceof Error ? error.message : String(error)}`,
         "danger",
       );
     } finally {
@@ -825,9 +859,7 @@ export function SettingsPage({
         : rootStatus?.marker.state === "missing" && rootStatus.marker.error
           ? `ルートの目印 .tasken-root.json を書けませんでした。${rootStatus.marker.error}`
           : "";
-  const rootNeedsAttention =
-    Boolean(rootMarkerNotice) ||
-    Boolean(rootStatus?.exceptions.some((entry) => entry.warning === "backup_in_cloud_root"));
+  const rootNeedsAttention = Boolean(rootMarkerNotice);
   const rootSummary = !rootStatus
     ? { label: "確認中", tone: "loading" as const }
     : !rootStatus.root
@@ -1178,6 +1210,28 @@ export function SettingsPage({
                   title={automaticBackupDirectory}
                 />
               </label>
+              {automaticBackupChosenDirectory ? (
+                <p className="field-help">
+                  選んだ場所に置いています。{" "}
+                  <button
+                    type="button"
+                    className="text-button compact"
+                    disabled={automaticBackupBusy}
+                    onClick={() => void resetAutomaticBackupDirectory()}
+                  >
+                    既定の場所に戻す
+                  </button>
+                </p>
+              ) : automaticBackupStatus?.directorySource === "root" ? (
+                <p className="field-help">
+                  Tasken ルートの <code>Backups/</code> の下に、この端末の分だけを置きます。
+                  {"クラウドにも写りますが、端末間同期とは別に、端末ごとに入れ替えて戻します。"}
+                </p>
+              ) : automaticBackupStatus?.directorySource === "app_data" && rootStatus?.root ? (
+                <p className="field-help">
+                  Tasken ルートのフォルダが見えないため、Taskenデータ内に置いています。
+                </p>
+              ) : null}
               <label>
                 保持する世代数
                 <input
@@ -1353,11 +1407,6 @@ export function SettingsPage({
                             <code>Sync/</code> へ移せます。それまではこの場所のまま同期します。
                           </p>
                         )}
-                        {entry.warning === "backup_in_cloud_root" && (
-                          <p className="alert-note warning">
-                            控えがクラウドのルートの中にあります。クラウドの事故と一緒に消えないよう、ルートの外へ移してください。
-                          </p>
-                        )}
                       </li>
                     ))}
                   </ul>
@@ -1370,8 +1419,8 @@ export function SettingsPage({
                     OneDrive等のTasken ルート配下に <code>Inbox/</code> と{" "}
                     <code>Themes/識別子/</code>、その中の <code>Notes|Artifacts|Exports/</code>{" "}
                     を必要時だけ自動生成します。日誌は <code>Activity/</code>
-                    、新しく始める端末間同期は <code>Sync/</code>{" "}
-                    に置きます。PDFは書き出すたびに場所を選び、linked
+                    、新しく始める端末間同期は <code>Sync/</code>、自動の控えは{" "}
+                    <code>Backups/端末/</code> に置きます。PDFは書き出すたびに場所を選び、linked
                     Artifactは元の場所のまま扱います。
                   </p>
                 </div>

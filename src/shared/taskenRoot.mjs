@@ -111,22 +111,21 @@ export function compareTaskenRootMarker({ marker, workspaceId, workspaceSettled 
 
 /**
  * ルートの外にある場所（例外）の一覧。並びは 同期フォルダ → Theme → 日誌 → 控え。
- * 控えは同期やクラウドの事故と一緒に壊れないよう、いつもルートの外に置く前提なので常に載せる。
- * ルートがクラウドで、控えがその配下にあるときだけ注意を付ける。
+ * 控えの既定はルートの Backups/{deviceId}/（#846・#803 決定 1）で、クラウドのルートの中にあるのは
+ * 狙いどおり（オフサイトの写し。同期の処理は Backups/ に触れない）なので、ルートの中なら載せない。
+ * 本人が選んだ場所やルートが見えないときのアプリのデータ内など、ルートの外にあるときだけ載せる。
  *
  * @param {{
  *   root?: string,
- *   rootKind?: "cloud" | "nas" | "local" | null,
  *   syncDirectory?: string,
  *   themes?: Array<{ id?: unknown, name?: unknown, code?: unknown, storage_root?: unknown, deleted_at?: unknown }>,
  *   activityLogDirectory?: string,
  *   backupDirectory?: string,
  * }} input
- * @returns {Array<{ kind: "sync" | "theme" | "activity" | "backup", path: string, themeId?: string, themeName?: string, warning?: "backup_in_cloud_root" }>}
+ * @returns {Array<{ kind: "sync" | "theme" | "activity" | "backup", path: string, themeId?: string, themeName?: string }>}
  */
 export function listTaskenRootExceptions({
   root = "",
-  rootKind = null,
   syncDirectory = "",
   themes = [],
   activityLogDirectory = "",
@@ -161,13 +160,8 @@ export function listTaskenRootExceptions({
     result.push({ kind: "activity", path: activity });
   }
   const backup = text(backupDirectory);
-  if (backup) {
-    const insideCloudRoot = rootKind === "cloud" && rootPath && isPathInside(backup, rootPath);
-    result.push(
-      insideCloudRoot
-        ? { kind: "backup", path: backup, warning: "backup_in_cloud_root" }
-        : { kind: "backup", path: backup },
-    );
+  if (backup && !(rootPath && isPathInside(backup, rootPath))) {
+    result.push({ kind: "backup", path: backup });
   }
   return result;
 }

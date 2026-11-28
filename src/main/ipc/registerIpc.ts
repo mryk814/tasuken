@@ -648,9 +648,15 @@ export function registerIpc(
   ipcMain.handle(IPC.automaticSnapshotConfigure, (_event, config) => {
     const normalized = requireAutomaticSnapshotConfig(config);
     repository.setPreference("automaticSnapshotBackupEnabled", normalized.enabled);
-    repository.setPreference("automaticSnapshotBackupDirectory", normalized.directory);
     repository.setPreference("automaticSnapshotBackupGenerations", normalized.generations);
-    return automaticSnapshotBackup.configure(normalized);
+    const status = automaticSnapshotBackup.configure(normalized);
+    // 決まりの場所（ルートの Backups/{端末}/ かアプリのデータ内）と同じ値は "" で保存し、決まりに
+    // 従わせる。Settings は表示した場所を送り返すので、そのままだと前の場所に固定される（#846）。
+    repository.setPreference(
+      "automaticSnapshotBackupDirectory",
+      automaticSnapshotBackup.configuredDirectory(),
+    );
+    return status;
   });
   ipcMain.handle(IPC.automaticSnapshotRun, () => automaticSnapshotBackup.run("manual"));
   ipcMain.handle(IPC.backupList, () => workspaceRestore.list());

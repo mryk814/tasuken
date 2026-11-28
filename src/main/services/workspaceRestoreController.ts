@@ -23,6 +23,11 @@ export interface WorkspaceRestoreControllerOptions {
   userDataPath: string;
   /** 控えの保存先（自動バックアップと同じ場所）。設定が変わるので毎回たずねる。 */
   backupDirectory(): string;
+  /**
+   * 前の保存先（#846 でルートの Backups/ へ移る前の、アプリのデータ内）。そこに残った控えも
+   * 一覧に載せて戻せるようにする。書き込みはしない。
+   */
+  previousBackupDirectories?(): string[];
   database: RestoreDatabasePort & { workspaceId(): string; syncEnabled(): boolean };
   inspect(filePath: string): RestoreSourceInfo;
   prepare(filePath: string): { entityCount: number; syncWasEnabled: boolean };
@@ -46,9 +51,20 @@ export class WorkspaceRestoreController {
 
   list(): WorkspaceBackupList {
     const directory = this.options.backupDirectory();
+    const directories = [directory, ...(this.options.previousBackupDirectories?.() || [])];
+    const seen = new Set<string>();
+    const entries = directories
+      .flatMap((candidate) => listBackups(candidate))
+      .filter((entry) => {
+        const key = path.resolve(entry.filePath);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
     return {
       directory,
-      backups: listBackups(directory).map((entry) => ({
+      backups: entries.map((entry) => ({
         token: this.issue(entry.filePath),
         fileName: path.basename(entry.filePath),
         createdAt: entry.createdAt,

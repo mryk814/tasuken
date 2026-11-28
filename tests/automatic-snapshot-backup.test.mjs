@@ -282,3 +282,71 @@ test("写す前の控えは別の名前で作り、自動の控えの世代の�
     1,
   );
 });
+
+test("ルートがあれば控えは Backups/{端末}/ に入り、前の既定の場所の世代は消さず入れ替えにも数えない（#846）", async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "tasken-auto-backup-root-"));
+  const repository = new WorkspaceDatabase(path.join(base, "data", "research-desk.sqlite"));
+  t.after(() => {
+    repository.db.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  repository.save("note", { id: "note-1", title: "守る対象", body_markdown: "本文" });
+  const appData = path.join(base, "userData", "Backups");
+  const root = path.join(base, "OneDrive", "Tasken");
+  const rootBackups = path.join(root, "Backups", repository.deviceId);
+  let currentRoot = root;
+  let tick = 0;
+  const make = (directory) =>
+    new AutomaticSnapshotBackupService({
+      database: databasePort(repository),
+      defaultDirectory: appData,
+      taskenRoot: () => ({ root: currentRoot, deviceId: repository.deviceId }),
+      // 前の版の Settings が書き戻した既定の場所（アプリのデータ内）。
+      directory,
+      enabled: true,
+      generations: 1,
+      now: () => new Date(`2026-11-29T01:02:${String(tick++).padStart(2, "0")}.000Z`),
+    });
+
+  // 前の版が作った世代（1 世代設定でも、切り替えの後に消してはいけない最新の控え）。
+  const before = make("");
+  assert.equal(before.status().directorySource, "app_data", "ルートのフォルダがまだ無い");
+  await before.run("manual");
+  const previous = fs.readdirSync(appData).filter((name) => name.endsWith(".sqlite"));
+  assert.equal(previous.length, 1);
+
+  fs.mkdirSync(root, { recursive: true });
+  const service = make(appData);
+  // 書き戻された前の既定は選んだ場所と見なさず、ルートの Backups/{端末}/ を使う。
+  assert.equal(service.configuredDirectory(), "");
+  assert.equal(service.status().directory, rootBackups);
+  assert.equal(service.status().directorySource, "root");
+  assert.deepEqual(service.previousDirectories(), [appData]);
+  await service.run("manual");
+  const status = await service.run("manual");
+  assert.equal(status.lastError, "");
+  assert.equal(status.backupCount, 1, "入れ替えは今の保存先の世代だけを数える");
+  assert.equal(path.dirname(status.latestFilePath), rootBackups);
+  assert.equal(titleIn(status.latestFilePath, "note-1"), "守る対象");
+  assert.deepEqual(
+    fs.readdirSync(appData).filter((name) => name.endsWith(".sqlite")),
+    previous,
+    "前の既定の場所の世代は消さない",
+  );
+  // Settings が表示した場所を送り返しても、選んだ場所にはならない。選んだ場所は残る。
+  service.configure({ enabled: true, directory: rootBackups, generations: 1 });
+  assert.equal(service.configuredDirectory(), "");
+  const chosen = path.join(base, "Chosen");
+  service.configure({ enabled: true, directory: chosen, generations: 1 });
+  assert.equal(service.configuredDirectory(), chosen);
+  assert.equal(service.status().directorySource, "explicit");
+  assert.deepEqual(service.previousDirectories(), []);
+
+  // ルートが見えなくなったら（外れたドライブ）、ルートを作り直さずアプリのデータ内に置く。
+  service.configure({ enabled: true, directory: "", generations: 1 });
+  currentRoot = path.join(base, "Missing", "Tasken");
+  const fallback = await service.run("manual");
+  assert.equal(fallback.directorySource, "app_data");
+  assert.equal(path.dirname(fallback.latestFilePath), appData);
+  assert.equal(fs.existsSync(currentRoot), false);
+});
