@@ -5,7 +5,8 @@
   "sourceRoots": [
     "src",
     "tests",
-    "scripts"
+    "scripts",
+    "tools"
   ],
   "fixtureRoots": [
     "tests/fixtures/architecture-audit"
