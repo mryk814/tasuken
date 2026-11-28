@@ -325,6 +325,9 @@ function notifyCommandApplied(
       !(receipt as CommandReceipt & { replayed?: boolean }).replayed,
   );
   if (!receipts.length) return;
+  // ローカルの編集の確定（Command の経路）も View の作り直しの契機にする（#851）。
+  // 間隔の制御と書き手の判定はサービス側が持つ。
+  taskenViewService?.requestGenerate();
   const entityChanges = receipts.flatMap((receipt) => receipt.changes);
   const eventChanges = receipts.flatMap(
     (receipt) =>

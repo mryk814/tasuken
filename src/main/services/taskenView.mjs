@@ -31,15 +31,38 @@
  *   何かが変わったときの時刻を保つ）。
  *
  * 台帳 .tasken-view.json は View の中に置き、期待の一覧に含める（片付けない）。
- * 書き手の端末の主張（writerDeviceId）を端末をまたいで見せる役があるため（#851 で
- * 見直す）。台帳だけは一時ファイル＋rename で書く。小さく、壊れると書き手が止まる
- * ので、churn より形が保たれることを取る。読めない台帳は、本人が Settings の
- * 「引き継ぐ」「作り直す」で書き直せる。
+ * 書き手の端末の主張（writerDeviceId）を端末をまたいで見せる役がある。台帳だけは
+ * 一時ファイル＋rename で書く。小さく、壊れると書き手が止まるので、churn より形が
+ * 保たれることを取る。読めない台帳は、本人が Settings の「引き継ぐ」「作り直す」で
+ * 書き直せる。
  *
- * 書き手は Workspace に 1 台。Settings の「この端末で View を書く」を本人が入れた端末
- * だけが書く。書く前に台帳の writerDeviceId を見て、別の端末なら書かない（引き継ぐ
- * ときだけ台帳の書き手を自分に変える）。段 4（#812）以降は、本体の指定（同期される
- * 記録）が書き手の既定になる。
+ * 書き手（#851 [802U4]）:
+ * - Workspace に 1 台。Settings の「この端末で View を書く」を本人が入れた端末だけが
+ *   自動で書く。段 4（#812）以降は、本体の指定（同期される記録）が書き手の既定になる
+ *   （将来 NAS replica に任せるときも、本体の指定で同じように決める）。書く前に台帳の
+ *   writerDeviceId を見て、別の端末なら書かない（引き継ぐときだけ台帳の書き手を自分に
+ *   変える）。書き手でない端末は、予定の作り直しを組まない。
+ * - 作るタイミングは、保存（ローカルの編集の確定）と同期の受信のあと。30 秒静かに
+ *   なってから、前回から 2 分は空ける。編集が続いても、最初の依頼から 5 分で 1 回は作る。
+ * - 差分は 2 段で見る。予定の作り直しでは、先に到達点（端末ごとの連番）・最新の更新
+ *   時刻・日付・View の場所の組を、前回に全部を比べ終えたときの組と比べ、同じなら
+ *   何も読まずに終える（粗い判定）。違えば #850 のファイル単位の比較をする。起動時と
+ *   本人の操作では、粗い判定を使わない（版の更新や、外から触られたファイルを直すため）。
+ * - フェイルセーフ: 何かを書く前に index.md の front matter（publisher_device・
+ *   source_watermark）を読む。別の端末が、この端末の知らない連番まで進んだ内容で
+ *   書いていたら（どこか 1 台でも、相手の連番 > こちらの連番）、書かずに止める
+ *   （foreign-newer）。互いに相手の知らない連番を持つ（並行）ときも止める。こちらが
+ *   書くと、相手だけが知る変更が View から消えるため。自分が書いた index・相手の到達点が
+ *   こちら以下・印の無い index（Tasken の書き手は必ず印を書くので、本人が書き換えた物）・
+ *   index が無いときは書く。index を読めない（ロック・まだ下ろせないクラウドのファイル）
+ *   ときは、相手の到達点が分からないので書かずに止め（index-unreadable）、次の依頼で
+ *   試し直す。止めた理由は Settings に出し、同期が追いついて到達点が変われば自動で試し
+ *   直す。本人が「上書きする」か「引き継ぐ」を選んだときだけ、この判定を飛ばす。
+ * - 書き手でない端末の「今すぐ書き出す」（書き手の端末が使えないときの補い）は、
+ *   書き手の設定も台帳の書き手（writerDeviceId）も変えずに 1 回だけ書く。台帳の
+ *   ファイルの一覧は更新する（書き手の次の回が、補いが作ったファイルを本人の物と
+ *   取り違えて退避しないように）。フェイルセーフはそのまま効く。index.md の
+ *   publisher_device は、実際に書いた端末になる。
  *
  * 書き出しは同期の出来事を作らない（DB に何も書かない。台帳も View の中だけ）。
  */
@@ -60,6 +83,8 @@ import {
   TASKEN_VIEW_INDEX_FILE,
   buildTaskenViewModel,
   collectTaskenViewSnapshot,
+  formatTaskenViewWatermark,
+  parseTaskenViewWatermark,
 } from "../../shared/taskenViewSnapshot.mjs";
 import {
   detectTaskenRootKind,
@@ -87,6 +112,11 @@ export { scanTaskenView } from "./taskenViewCleanup.mjs";
 export const TASKEN_VIEW_QUIET_MS = 30 * 1000;
 /** 作り直しの最短間隔（設計 3.4「2 分に 1 回まで」）。 */
 export const TASKEN_VIEW_MIN_INTERVAL_MS = 2 * 60 * 1000;
+/**
+ * 編集が続いて静かにならなくても、最初の依頼からこの時間で 1 回は作る（#851）。
+ * 長い Note を打ち続けると自動保存が 30 秒より短い間隔で続き、View がいつまでも古いままになるため。
+ */
+export const TASKEN_VIEW_MAX_WAIT_MS = 5 * 60 * 1000;
 /** 一時的なロックで落ちたときの待ち（#850）。最初の 1 回と合わせて 4 回まで試す。 */
 export const TASKEN_VIEW_RETRY_DELAYS_MS = Object.freeze([100, 300, 1000]);
 /** 台帳に残す、最近退避したファイルの数（Settings に出す）。 */
@@ -158,6 +188,60 @@ export function readTaskenViewLedger(viewDirectory, fileSystem = nodeFs) {
   return parseLedger(raw);
 }
 
+/**
+ * index.md の front matter から鮮度の印を読む（#851 のフェイルセーフ）。値は
+ * taskenViewMarkdown.mjs の yamlValue の形（そのままか JSON の文字列）。front matter が
+ * 無い・閉じていなければ null。
+ * @returns {{ publisherDevice: string, sourceWatermark: string, generatedAt: string } | null}
+ */
+export function readTaskenViewIndexMarks(content) {
+  const lines = String(content || "")
+    .replace(/^﻿/, "")
+    .split(/\r?\n/);
+  if (lines[0]?.trim() !== "---") return null;
+  const values = {};
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.trim() === "---") {
+      return {
+        publisherDevice: text(values.publisher_device),
+        sourceWatermark: text(values.source_watermark),
+        generatedAt: text(values.generated_at),
+      };
+    }
+    const match = line.match(/^([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$/);
+    if (!match) continue;
+    let value = match[2].trim();
+    if (value.startsWith('"')) {
+      try {
+        value = String(JSON.parse(value));
+      } catch {
+        continue;
+      }
+    }
+    values[match[1]] = value;
+  }
+  return null;
+}
+
+/**
+ * 相手の到達点のうち、こちらより先に進んでいる端末（相手の連番 > こちらの連番。
+ * こちらに無い端末は 0 とみなす）。空なら、相手の到達点はこちら以下。
+ * @param {Record<string, number>} theirs
+ * @param {Record<string, number>} ours
+ */
+export function taskenViewWatermarkAhead(theirs, ours) {
+  const ahead = [];
+  for (const deviceId of Object.keys(theirs || {}).sort()) {
+    const theirSequence = Number(theirs[deviceId]) || 0;
+    const ourSequence = Number(ours?.[deviceId]) || 0;
+    if (theirSequence > ourSequence) {
+      ahead.push({ deviceId, theirs: theirSequence, ours: ourSequence });
+    }
+  }
+  return ahead;
+}
+
 /** 台帳の名前（ファイルと、消し損ねて残した物）。 */
 function ledgerNamesOf(ledger) {
   const files = ledger?.files && typeof ledger.files === "object" ? Object.keys(ledger.files) : [];
@@ -215,7 +299,13 @@ export class TaskenViewService {
     this.timer = null;
     this.dateTimer = null;
     this.lastRequestAtMs = 0;
+    // まだ作っていない依頼のうち最初の時刻（0 は依頼なし）。編集が続いても待ちすぎないため。
+    this.pendingSinceMs = 0;
     this.lastRunAtMs = 0;
+    // 前回に全部を比べ終えて、書くべき物が残らなかったときの粗い判定の組（#851）。
+    this.settledKey = "";
+    // フェイルセーフで止めたときの理由と、その時の粗い判定の組。到達点が動けば試し直す。
+    this.blocked = null;
     this.lastDate = "";
     this.running = false;
     this.queued = false;
@@ -336,12 +426,26 @@ export class TaskenViewService {
       viewLinked: false,
       evacuationDirectory: this.evacuationDirectory(),
       recentlyMoved: [],
+      publisherDeviceId: "",
       lastRun: this.lastRun,
     };
     if (!root) return base;
     const viewDirectory = this.viewDirectory();
     const read = readTaskenViewLedger(viewDirectory, this.fs);
     const ledger = read.state === "present" ? read.ledger : null;
+    // 今の View を最後に書いた端末（index.md の publisher_device）。補いの書き出しの後は
+    // 台帳の書き手と違う。読めなければ空。
+    let publisherDeviceId = "";
+    try {
+      const content = this.fs.readFileSync(
+        path.join(viewDirectory, TASKEN_VIEW_INDEX_FILE),
+        "utf8",
+      );
+      publisherDeviceId = readTaskenViewIndexMarks(content)?.publisherDevice || "";
+    } catch {
+      // 無い・読めないときは空のまま。
+    }
+    base.publisherDeviceId = publisherDeviceId;
     let cleanup = [];
     let viewLinked = false;
     try {
@@ -408,10 +512,65 @@ export class TaskenViewService {
    * 射影を作り直す。作るタイミングの制御はせず、その場で判定して書く。
    * 個々のファイルの書き込みに失敗したら台帳は更新しない（次回に、台帳と違うファイルを
    * 書き直す）。片付けの失敗では止めない。
-   * @returns {Promise<{ status: string, written: string[], deleted: string[], moved: Array<{ from: string, to: string }>, failures: Array<{ path: string, action: string, error: string }>, error?: string }>}
+   * options:
+   * - standIn: 書き手でない端末からの補い（書き手の設定と台帳の書き手を見ず、変えない）。
+   * - overrideNewer: 本人が「上書きする」を選んだ。index.md のフェイルセーフを飛ばす。
+   * - coarse: 予定の作り直し。粗い判定で変わりが無ければ何も読まずに終える。
+   * @param {string} [reason]
+   * @param {{ standIn?: boolean, overrideNewer?: boolean, coarse?: boolean }} [options]
+   * @returns {Promise<{ status: string, written: string[], deleted: string[], moved: Array<{ from: string, to: string }>, failures: Array<{ path: string, action: string, error: string }>, blockedBy?: { publisherDevice: string, ahead: Array<{ deviceId: string, theirs: number, ours: number }> }, error?: string }>}
    */
-  generateNow(reason = "manual") {
-    return this.enqueue(() => this.generateOnce(reason));
+  generateNow(reason = "manual", options = {}) {
+    return this.enqueue(() => this.generateOnce(reason, options));
+  }
+
+  /**
+   * 粗い判定の組（#851）。到達点（受け取った連番と、この端末が出した最後の連番）・
+   * DB 全体の最新の更新時刻・射影の日付（期限の区分が日付で変わる）・View の場所。
+   * 射影の中身はこれらと時計の日付だけで決まるので、組が同じなら書く物は無い。
+   */
+  coarseKey() {
+    const marks =
+      typeof this.repository.taskenViewSourceMarks === "function"
+        ? this.repository.taskenViewSourceMarks()
+        : null;
+    const cursors = { ...(this.repository.syncCursors ? this.repository.syncCursors() : {}) };
+    if (marks && Number(marks.localSequence) > 0) {
+      cursors[this.repository.deviceId] = Number(marks.localSequence);
+    }
+    return JSON.stringify([
+      this.viewDirectory(),
+      formatTaskenViewWatermark(cursors),
+      marks?.latestChangeAt ?? null,
+      taskenViewDateOf(this.now().getTime()),
+    ]);
+  }
+
+  /**
+   * フェイルセーフ（#851）。index.md の publisher_device と source_watermark を読み、
+   * 別の端末がこちらの知らない連番まで進んだ内容で書いていないかを見る。
+   * @returns {Promise<{ state: "clear" } | { state: "foreign-newer", publisherDevice: string, ahead: Array<{ deviceId: string, theirs: number, ours: number }> } | { state: "unreadable", error: string }>}
+   */
+  async checkIndexPublisher(viewDirectory, ownWatermark) {
+    let content;
+    try {
+      content = await this.withRetry(() =>
+        this.fs.readFileSync(path.join(viewDirectory, TASKEN_VIEW_INDEX_FILE), "utf8"),
+      );
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return { state: "clear" };
+      return { state: "unreadable", error: errorMessage(error) };
+    }
+    const marks = readTaskenViewIndexMarks(content);
+    // 印の無い index は Tasken の書き手の物ではない（本人が書き換えた）。守る相手がいない。
+    if (!marks || !marks.publisherDevice) return { state: "clear" };
+    if (marks.publisherDevice === this.repository.deviceId) return { state: "clear" };
+    const ahead = taskenViewWatermarkAhead(
+      parseTaskenViewWatermark(marks.sourceWatermark),
+      parseTaskenViewWatermark(ownWatermark),
+    );
+    if (!ahead.length) return { state: "clear" };
+    return { state: "foreign-newer", publisherDevice: marks.publisherDevice, ahead };
   }
 
   async readLedger(viewDirectory) {
@@ -445,7 +604,7 @@ export class TaskenViewService {
     }
   }
 
-  async generateOnce(reason) {
+  async generateOnce(reason, { standIn = false, overrideNewer = false, coarse = false } = {}) {
     const result = (status, extra = {}) => {
       const outcome = { status, written: [], deleted: [], moved: [], failures: [], ...extra };
       this.lastRun = {
@@ -456,25 +615,36 @@ export class TaskenViewService {
         deleted: outcome.deleted.length,
         moved: outcome.moved.length,
         failures: outcome.failures.length,
+        ...(standIn ? { standIn: true } : {}),
         ...(outcome.viewLinked ? { viewLinked: true } : {}),
+        ...(outcome.blockedBy ? { blockedBy: outcome.blockedBy } : {}),
         ...(outcome.error ? { error: outcome.error } : {}),
       };
       return outcome;
     };
     const root = this.root();
     if (!root) return result("no-root");
-    if (!this.writerEnabled()) return result("not-enabled");
+    if (!standIn && !this.writerEnabled()) return result("not-enabled");
     const viewDirectory = this.viewDirectory();
     const read = await this.readLedger(viewDirectory);
     // 読めない台帳では自動では書かない（誰が書き手か分からない）。本人の「引き継ぐ」
-    // 「作り直す」が台帳を書き直してから作る。
+    // 「作り直す」が台帳を書き直してから作る。補いも書かない（引き継ぐで直す）。
     if (read.state === "invalid") return result("ledger-invalid", { error: read.error || "" });
     const ledger = read.state === "present" ? read.ledger : null;
     const writerDeviceId = text(ledger?.writerDeviceId);
-    if (writerDeviceId && writerDeviceId !== this.repository.deviceId) {
+    if (!standIn && writerDeviceId && writerDeviceId !== this.repository.deviceId) {
       return result("other-writer", { writerDeviceId });
     }
+    // 台帳に書く書き手。補いは今の主張を変えない（まだ誰もいなければ空のまま）。
+    const ledgerWriterDeviceId = standIn ? writerDeviceId : this.repository.deviceId;
     const previousFiles = ledger?.files && typeof ledger.files === "object" ? ledger.files : {};
+
+    // 粗い判定（#851）。組を作り直しの前に取る（作る間に入った編集を見落とさないため）。
+    const key = this.coarseKey();
+    if (coarse && this.settledKey && key === this.settledKey) {
+      return result("unchanged", { coarse: true });
+    }
+    this.settledKey = "";
 
     let plan;
     try {
@@ -482,7 +652,30 @@ export class TaskenViewService {
     } catch (error) {
       return result("failed", { error: errorMessage(error) });
     }
-    const { files, toWrite, view, emptyDirectories, generatedAt, refreshed } = plan;
+    const { files, toWrite, view, emptyDirectories, generatedAt, refreshed, watermark } = plan;
+
+    // フェイルセーフ（#851）。書く物があるときだけ index.md を読む（何も書かない回は読まない）。
+    const cleans = view.viewLinked ? 0 : view.remove.length + view.move.length;
+    if (!overrideNewer && (toWrite.length || view.renames.length || cleans)) {
+      const check = await this.checkIndexPublisher(viewDirectory, watermark);
+      if (check.state === "foreign-newer") {
+        const blockedBy = { publisherDevice: check.publisherDevice, ahead: check.ahead };
+        this.blocked = { status: "foreign-newer", key };
+        this.log(
+          "warn",
+          `別の端末（${check.publisherDevice}）がこの端末より新しい到達点で View を書いているため、書きませんでした: ${check.ahead
+            .map((entry) => `${entry.deviceId} ${entry.theirs} > ${entry.ours}`)
+            .join(", ")}`,
+        );
+        return result("foreign-newer", { blockedBy });
+      }
+      if (check.state === "unreadable") {
+        this.blocked = { status: "index-unreadable", key };
+        this.log("warn", `View の index.md を読めないため、書きませんでした: ${check.error}`);
+        return result("index-unreadable", { error: check.error });
+      }
+    }
+    this.blocked = null;
 
     const written = [];
     const deleted = [];
@@ -586,7 +779,7 @@ export class TaskenViewService {
         changed ||
         refreshed.size ||
         !ledger ||
-        writerDeviceId !== this.repository.deviceId ||
+        writerDeviceId !== ledgerWriterDeviceId ||
         previousLeftovers.length !== leftovers.length
       ) {
         const ledgerByFold = new Map(
@@ -604,7 +797,7 @@ export class TaskenViewService {
         ].slice(0, RECENTLY_MOVED_LIMIT);
         await this.writeLedger(viewDirectory, {
           schema: TASKEN_VIEW_LEDGER_SCHEMA,
-          writerDeviceId: this.repository.deviceId,
+          writerDeviceId: ledgerWriterDeviceId,
           generatedAt,
           cursors: this.repository.syncCursors ? this.repository.syncCursors() : {},
           files: nextFiles,
@@ -626,9 +819,11 @@ export class TaskenViewService {
     if (changed) {
       this.log(
         "info",
-        `View を作り直しました（${reason}）: 書き換え ${written.length} 件、削除 ${deleted.length} 件、退避 ${moved.length} 件`,
+        `View を作り直しました（${reason}${standIn ? "・補い" : ""}）: 書き換え ${written.length} 件、削除 ${deleted.length} 件、退避 ${moved.length} 件`,
       );
     }
+    // 全部を比べ終え、書き残しが無いときだけ、次の予定の作り直しの粗い判定に使う。
+    if (!failures.length) this.settledKey = key;
     return result(changed ? "written" : "unchanged", {
       written,
       deleted,
@@ -709,7 +904,15 @@ export class TaskenViewService {
         (directory) => !keep.some((relative) => relative.startsWith(`${foldViewPath(directory)}/`)),
       )
       .sort((a, b) => b.split("/").length - a.split("/").length || (a < b ? 1 : -1));
-    return { files, toWrite, view, emptyDirectories, generatedAt, refreshed };
+    return {
+      files,
+      toWrite,
+      view,
+      emptyDirectories,
+      generatedAt,
+      refreshed,
+      watermark: snapshot.marks?.sourceWatermark || "",
+    };
   }
 
   /**
@@ -746,24 +949,45 @@ export class TaskenViewService {
           error: errorMessage(error),
         };
       }
-      return this.generateOnce("takeover");
+      // 引き継ぎは本人が「この端末で書く」と決めた操作なので、index.md のフェイルセーフを
+      // 飛ばす（#851）。前の書き手が使えなくなって引き継ぐことが多く、その端末の未送信の
+      // 変更は届かないまま止まり続けるため。前の書き手は台帳を見て書かなくなる。
+      return this.generateOnce("takeover", { overrideNewer: true });
     });
   }
 
-  /** Settings の「作り直す」。台帳が読めなければ引き継いで書き直す。 */
-  async rebuild() {
+  /**
+   * Settings の「作り直す」「今すぐ書き出す」。
+   * - この端末が書き手（書く設定があり、台帳の書き手が自分かまだいない）なら作り直す。
+   *   台帳が読めなければ引き継いで書き直す。
+   * - 書き手でなければ、補いとして 1 回だけ書く（書き手の設定も台帳の書き手も変えない）。
+   *   台帳が読めなければ書かない（補いで台帳の書き手を奪わないため。引き継ぐで直す）。
+   * overrideNewer は、本人が「上書きする」を選んだとき（index.md のフェイルセーフを飛ばす）。
+   * @param {{ overrideNewer?: boolean }} [options]
+   */
+  async rebuild({ overrideNewer = false } = {}) {
     const read = await this.readLedger(this.viewDirectory());
-    if (this.root() && read.state === "invalid") return this.takeOver();
-    return this.generateNow("manual");
+    const enabled = this.writerEnabled();
+    if (this.root() && read.state === "invalid" && enabled) return this.takeOver();
+    const ledgerWriter = read.state === "present" ? text(read.ledger.writerDeviceId) : "";
+    const isWriter = enabled && (!ledgerWriter || ledgerWriter === this.repository.deviceId);
+    return this.generateNow("manual", {
+      standIn: !isWriter,
+      overrideNewer: overrideNewer === true,
+    });
   }
 
   /**
    * 保存・受信のあとの作り直し依頼。30 秒静かになってから、ただし
-   * 前回から 2 分は空ける（設計 3.4）。
+   * 前回から 2 分は空ける（設計 3.4）。編集が続いても、最初の依頼から 5 分で 1 回は作る。
+   * 書き手でない端末では何も組まない（自動では書かない。#851）。
    */
   requestGenerate() {
     if (this.stopped) return;
-    this.lastRequestAtMs = this.now().getTime();
+    if (!this.writerEnabled()) return;
+    const nowMs = this.now().getTime();
+    this.lastRequestAtMs = nowMs;
+    if (!this.pendingSinceMs) this.pendingSinceMs = nowMs;
     if (this.running) {
       this.queued = true;
       return;
@@ -771,21 +995,20 @@ export class TaskenViewService {
     this.armTimer();
   }
 
+  /** 次に作る時刻。静かになった時か、待ちの上限の早い方。ただし前回から最短間隔は空ける。 */
+  scheduledAtMs() {
+    const quietAt = this.lastRequestAtMs + TASKEN_VIEW_QUIET_MS;
+    const capAt = this.pendingSinceMs ? this.pendingSinceMs + TASKEN_VIEW_MAX_WAIT_MS : quietAt;
+    return Math.max(Math.min(quietAt, capAt), this.lastRunAtMs + TASKEN_VIEW_MIN_INTERVAL_MS);
+  }
+
   armTimer() {
     if (this.timer !== null) return;
-    const nowMs = this.now().getTime();
-    const fireAt = Math.max(
-      this.lastRequestAtMs + TASKEN_VIEW_QUIET_MS,
-      this.lastRunAtMs + TASKEN_VIEW_MIN_INTERVAL_MS,
-    );
-    const delay = Math.max(0, fireAt - nowMs);
+    const delay = Math.max(0, this.scheduledAtMs() - this.now().getTime());
     this.timer = this.timers.setTimeout(() => {
       this.timer = null;
-      const currentMs = this.now().getTime();
-      if (
-        currentMs < this.lastRequestAtMs + TASKEN_VIEW_QUIET_MS ||
-        currentMs < this.lastRunAtMs + TASKEN_VIEW_MIN_INTERVAL_MS
-      ) {
+      // 待つ間に依頼が増えていたら、組み直す（タイマーは 1 本だけにしておく）。
+      if (this.now().getTime() < this.scheduledAtMs()) {
         this.armTimer();
         return;
       }
@@ -793,14 +1016,24 @@ export class TaskenViewService {
     }, delay);
   }
 
-  async runScheduled() {
+  /**
+   * 予定の作り直し。起動時（startup）は粗い判定を使わずに全部を比べる（版の更新で
+   * 形が変わった・止まっている間に外から触られた、を直すため）。
+   */
+  async runScheduled(reason = "scheduled") {
     if (this.running) {
       this.queued = true;
       return;
     }
+    // 書き手でなければ作らない（設定を切った後に残っていた依頼も含めて）。
+    if (!this.writerEnabled()) {
+      this.pendingSinceMs = 0;
+      return;
+    }
     this.running = true;
+    this.pendingSinceMs = 0;
     try {
-      await this.generateNow("scheduled");
+      await this.generateNow(reason, { coarse: reason === "scheduled" });
     } catch (error) {
       this.log("warn", `View の生成に失敗しました: ${errorMessage(error)}`);
     } finally {
@@ -817,12 +1050,23 @@ export class TaskenViewService {
   start() {
     this.stopped = false;
     this.lastDate = this.todayString();
-    void this.runScheduled();
+    void this.runScheduled("startup");
     if (this.dateTimer === null) {
       this.dateTimer = this.timers.setInterval(() => {
         const today = this.todayString();
         if (today !== this.lastDate) {
           this.lastDate = today;
+          this.requestGenerate();
+          return;
+        }
+        // フェイルセーフで止めた後は、到達点が動いた（同期が追いついた）ら試し直す。
+        // index を読めなかったときは、組が同じでも試し直す（ロックは待てば外れる）。
+        const blocked = this.blocked;
+        if (
+          blocked &&
+          this.timer === null &&
+          (blocked.status === "index-unreadable" || blocked.key !== this.coarseKey())
+        ) {
           this.requestGenerate();
         }
       }, DATE_CHECK_MS);
