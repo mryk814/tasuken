@@ -275,7 +275,18 @@ test("#848 消した記録・完了と中止の Task・Timeline・外した会�
   seed(database);
   const snapshot = collect(database);
   const models = buildTaskenViewModel(snapshot, { now: NOW });
-  const serialized = JSON.stringify([...models.entries()]);
+  // #852 で完了（done）の Task は completed/ の保管に出るようになったので、保管の
+  // ファイルは除いて確かめる（保管の側は下で、完了だけが入ることを確かめる）。
+  const serialized = JSON.stringify(
+    [...models.entries()].filter(([relative]) => !relative.startsWith("completed/")),
+  );
+  const archived = JSON.stringify(
+    [...models.entries()].filter(([relative]) => relative.startsWith("completed/")),
+  );
+  assert.ok(archived.includes("d4e5f6a7-done"), "完了は保管に入る");
+  for (const absent of ["e5f6a7b8-cancel", "f6a7b8c9-deleted", "消した件の題名"]) {
+    assert.ok(!archived.includes(absent), `${absent} は保管にも出さない`);
+  }
   for (const absent of [
     "f6a7b8c9-deleted",
     "消した件の題名",
@@ -381,6 +392,8 @@ test("#848 ファイルの置き場: Theme・inbox・長いノートと文書は
       "themes/_inbox.md",
       "docs/報告書_77778888.md",
       "docs/長い考察_33334444.md",
+      // #852：2026-11-15 に完了した Task の保管。
+      "completed/2026-11.md",
     ],
   );
   const theme = models.get("themes/EXP-A-触媒の条件出し_3f2a9c1e.md");
@@ -414,7 +427,10 @@ test("#848 ファイルの置き場: Theme・inbox・長いノートと文書は
       ["Theme なし・個人業務", 1, 0],
     ],
   );
-  assert.deepEqual(index.completedArchives, [], "完了の保管は #852 まで無い");
+  // #852 で完了の保管ができたので、空の確かめを、出たファイルを結ぶ確かめに替えた。
+  assert.deepEqual(index.completedArchives, [
+    { path: "completed/2026-11.md", title: "2026-11", count: 1 },
+  ]);
 });
 
 test("#848 鮮度の材料: 同期の到達点にこの端末の連番を足し、消すと source_as_of が進む", (t) => {

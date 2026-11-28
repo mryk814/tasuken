@@ -225,17 +225,28 @@ test("#849 Task は見出しとメタ行、index は Focus・Theme の表・文�
   );
   assert.ok(theme.endsWith("\n") && !theme.endsWith("\n\n"));
   assert.ok(!theme.includes("\r"));
-  // 完了の保管があれば index から結ぶ（#852 が中身を作る）。
+  // 完了の保管があれば index から結ぶ。#852 でビルダーが完了の Task から作るように
+  // なったので、snapshot に保管を差し込む形から、完了の Task を渡す形に替えた。
+  const base = snapshotWith(["触媒の条件出し"]);
   const withArchive = buildTaskenViewFiles(
     {
-      ...snapshotWith(["触媒の条件出し"]),
-      completedArchives: [{ path: "completed/2026-11.md", title: "2026-11", count: 2 }],
+      ...base,
+      tasks: [
+        ...base.tasks,
+        ...["11-01T10:00", "11-19T10:00"].map((at, index) => ({
+          id: `done-${index}`,
+          title: `終えた件${index}`,
+          state: "done",
+          project_id: base.themes[0].id,
+          completed_at: `2026-${at}:00+09:00`,
+        })),
+      ],
     },
     { now: NOW, generatedAt: GENERATED_AT },
   );
   assert.match(
     withArchive.get("index.md"),
-    /## 完了の保管\n\n- \[2026-11\]\(completed\/2026-11\.md\) — 2 件/,
+    /## 完了の保管\n\n当月と前 2 か月に完了した Task を、月ごとに置いています（中止は含みません）。\n\n- \[2026-11\]\(completed\/2026-11\.md\) — 2 件/,
   );
 });
 
@@ -282,4 +293,56 @@ test("#849 持ち主の Task が閉じた文書は、Theme の一覧でも docs/
   assert.match(doneDoc, /Task: 終わった件（ID: task-done・完了）/);
   const cancelDoc = [...files].find(([relative]) => relative.startsWith("docs/中止の報告"))[1];
   assert.match(cancelDoc, /Task: やめた件（ID: task-cancel・中止）/);
+});
+
+test("#852 完了の保管があっても、出力の相対リンクはすべて出力の中のファイルを指す（リンク切れ 0）", () => {
+  for (const titles of [NASTY_TITLES, ["普通の題名", "二つ目"]]) {
+    const base = snapshotWith(titles);
+    const done = titles.map((title, index) => ({
+      id: `done-${index}`,
+      title: `${title}（完了）`,
+      state: "done",
+      // 半分は Theme なし（Theme なしのファイルが無いときは結ばない）。
+      project_id: index % 2 ? base.themes[index].id : "",
+      description: `[相対](../x.md) ${title}`,
+      completion_note: "[メモ](note.md)",
+      completed_at: `2026-${index % 3 ? "11" : "10"}-0${(index % 9) + 1}T10:00:00+09:00`,
+    }));
+    const documents = [
+      ...base.documents,
+      ...done.map((task, index) => ({
+        id: `donedoc-${index}`,
+        title: `${task.title}の報告`,
+        task_id: task.id,
+        html: "<p>本文</p>",
+      })),
+    ];
+    const files = buildTaskenViewFiles(
+      { ...base, tasks: [...base.tasks, ...done], documents },
+      { now: NOW, generatedAt: GENERATED_AT },
+    );
+    const archives = [...files.keys()].filter((relative) => relative.startsWith("completed/"));
+    assert.deepEqual(archives, ["completed/2026-11.md", "completed/2026-10.md"]);
+    let checked = 0;
+    let fromArchives = 0;
+    for (const [relative, content] of files) {
+      for (const href of linksOf(content)) {
+        if (/^[a-z][a-z0-9+.-]*:/i.test(href)) continue;
+        const target = resolveRelative(relative, href);
+        assert.ok(files.has(target), `${relative} → ${href}（${target}）が無い`);
+        checked += 1;
+        if (relative.startsWith("completed/")) fromArchives += 1;
+      }
+    }
+    assert.ok(fromArchives >= titles.length, `保管から確かめたリンク: ${fromArchives}`);
+    assert.ok(checked > titles.length * 4, `リンクを確かめた数: ${checked}`);
+    // index は在る保管だけを結ぶ。Theme のファイルは保管を結ばない（時計に依らせない）。
+    const index = files.get("index.md");
+    for (const archive of archives) assert.ok(index.includes(`](${archive})`), archive);
+    for (const [relative, content] of files) {
+      if (!relative.startsWith("themes/")) continue;
+      assert.ok(!content.includes("completed/"), `${relative} は保管を結ばない`);
+      assert.ok(!/ID: done-\d+ /.test(content), `${relative} に完了の Task を出さない`);
+    }
+  }
 });

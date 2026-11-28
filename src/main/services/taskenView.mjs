@@ -691,9 +691,16 @@ export class TaskenViewService {
       refreshed.clear();
       toWrite = writesOf();
     }
-    // Theme のファイルは docs/ を指すので後に書く。並びは決まった順。
+    // Theme のファイルは docs/ を、完了の保管（#852）は Theme と docs/ を指すので後に書く。
+    // 並びは決まった順。
     const rank = (relative) =>
-      relative === TASKEN_VIEW_INDEX_FILE ? 2 : relative.startsWith("themes/") ? 1 : 0;
+      relative === TASKEN_VIEW_INDEX_FILE
+        ? 3
+        : relative.startsWith("completed/")
+          ? 2
+          : relative.startsWith("themes/")
+            ? 1
+            : 0;
     toWrite.sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0));
     // 空になりうるフォルダ（期待のファイル・台帳・リンクを持たない物）。深い方から。
     const keep = [...files.keys(), TASKEN_VIEW_LEDGER_FILE, ...view.links].map(foldViewPath);

@@ -7,6 +7,7 @@
  * - 前の形（#811〜#815）の書き手が作った名前（README.md・now.md・now.docx・
  *   themes/{Theme}.md|docx・themes/{Theme}/notes|documents/…--{ID 8 文字}.md・
  *   archive/{Theme}/{年}.md）。台帳の無い View を初めて作り直すときのため。
+ * - 完了の保管の名前（completed/YYYY-MM.md、#852）。窓を出た月は台帳からも消える。
  * - 前の書き手の一時ファイル（{名前}.{pid}.{時刻}.tmp）。
  * - 期待の名前・台帳の名前の、OneDrive などの競合の複製（「name (1).md」
  *   「name-DESKTOP-ABC123.md」）。
@@ -136,6 +137,14 @@ export function oldLayoutMatcher(themes) {
   };
 }
 
+/**
+ * 完了の保管（completed/YYYY-MM.md、#852）の名前か。窓を出た月のファイルは書き手の
+ * 出力なので、台帳に載っていなくても（台帳を作り直した後など）退避せずに消す。
+ */
+export function isCompletedArchiveName(relative) {
+  return /^COMPLETED\/\d{4}-\d{2}\.MD$/.test(foldViewPath(relative));
+}
+
 /** 前の書き手（一時ファイル＋rename）が残しうる一時ファイルか。 */
 export function isWriterTemporary(relative) {
   return /\.\d+\.\d+\.tmp$/i.test(String(relative));
@@ -209,6 +218,7 @@ export function classifyTaskenViewFiles({ files, expected, ledgerNames, isOldLay
     }
     if (
       ledgerFolds.has(folded) ||
+      isCompletedArchiveName(relative) ||
       isOldLayout(relative) ||
       isWriterTemporary(relative) ||
       isConflictCopy(relative)
