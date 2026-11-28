@@ -58,8 +58,16 @@ const TASKEN_ROOT_KIND_LABELS: Record<TaskenRootKind, string> = {
 function taskenRootExceptionLabel(
   entry: TaskenRootStatus["exceptions"][number],
   hasRoot: boolean,
+  syncEnabled = false,
 ): string {
-  if (entry.kind === "sync") return "同期フォルダ";
+  // ルートがあるのに外の同期フォルダを使っている端末は、2 段階移行の前半にいる（#844）。
+  // 場所は全端末が揃って「Sync/ へ移す」を押すまで変えない。
+  if (entry.kind === "sync")
+    return hasRoot
+      ? syncEnabled
+        ? "旧同期フォルダ（使用中）"
+        : "旧同期フォルダ（停止中）"
+      : "同期フォルダ";
   if (entry.kind === "theme")
     return `Theme「${entry.themeName || entry.themeId || ""}」（前の保存先。新しい保存はルートへ）`;
   // 日誌の個別指定は、ルートを設定するまではまだ使う（#810）。
@@ -511,16 +519,24 @@ export function SettingsPage({
     if (!result.ok) setToast(`フォルダを開けませんでした。${result.error || ""}`, "danger");
   }
 
-  async function chooseSyncDirectory() {
+  /**
+   * 同期を始める。directory を渡せばその場所（ルートの Sync/、#844）、無ければ選ばせる。
+   * ルートの Sync/ に別の端末の同期フォルダが既にあれば、選んだときと同じくそこへ参加する。
+   */
+  async function chooseSyncDirectory(directory?: string) {
     setSyncBusy(true);
     try {
-      // ルートがあれば {root}/Sync で開く（#809）。既存の同期フォルダは動かさない。
-      const result = await workspaceApi.chooseDirectory(
-        "Tasken同期フォルダを選択",
-        rootStatus?.syncDefaultPath || undefined,
-      );
-      if (result.canceled || !result.path) return;
-      const status = await workspaceApi.configureSharedSync(result.path);
+      let target = directory || "";
+      if (!target) {
+        // ルートがあれば {root}/Sync で開く（#809）。既存の同期フォルダは動かさない。
+        const result = await workspaceApi.chooseDirectory(
+          "Tasken同期フォルダを選択",
+          rootStatus?.syncDefaultPath || undefined,
+        );
+        if (result.canceled || !result.path) return;
+        target = result.path;
+      }
+      const status = await workspaceApi.configureSharedSync(target);
       setSyncStatus(status);
       setToast("端末間同期を開始しました。", "success");
       void reloadRootStatus();
@@ -1322,11 +1338,21 @@ export function SettingsPage({
                     {rootStatus.exceptions.map((entry) => (
                       <li key={`${entry.kind}:${entry.themeId || entry.path}`}>
                         <span className="tasken-root-label">
-                          {taskenRootExceptionLabel(entry, Boolean(rootStatus.root))}
+                          {taskenRootExceptionLabel(
+                            entry,
+                            Boolean(rootStatus.root),
+                            rootStatus.sync.enabled,
+                          )}
                         </span>
                         <span className="mono-value" title={entry.path}>
                           {entry.path}
                         </span>
+                        {entry.kind === "sync" && rootStatus.root && rootStatus.sync.enabled && (
+                          <p className="field-help">
+                            全端末を新しい版にしてから、端末間同期の「Sync/ へ移す」でルートの{" "}
+                            <code>Sync/</code> へ移せます。それまではこの場所のまま同期します。
+                          </p>
+                        )}
                         {entry.warning === "backup_in_cloud_root" && (
                           <p className="alert-note warning">
                             控えがクラウドのルートの中にあります。クラウドの事故と一緒に消えないよう、ルートの外へ移してください。
@@ -1343,8 +1369,9 @@ export function SettingsPage({
                   <p className="field-help">
                     OneDrive等のTasken ルート配下に <code>Inbox/</code> と{" "}
                     <code>Themes/識別子/</code>、その中の <code>Notes|Artifacts|Exports/</code>{" "}
-                    を必要時だけ自動生成します。日誌は <code>Activity/</code>{" "}
-                    に出します。PDFは書き出すたびに場所を選び、linked
+                    を必要時だけ自動生成します。日誌は <code>Activity/</code>
+                    、新しく始める端末間同期は <code>Sync/</code>{" "}
+                    に置きます。PDFは書き出すたびに場所を選び、linked
                     Artifactは元の場所のまま扱います。
                   </p>
                 </div>
@@ -1461,7 +1488,13 @@ export function SettingsPage({
               <dl className="settings-meta-list">
                 <div>
                   <dt>同期先</dt>
-                  <dd title={syncStatus?.directory}>{syncStatus?.directory || "未設定"}</dd>
+                  <dd title={syncStatus?.directory}>
+                    {syncStatus?.directory || "未設定"}
+                    {/* 2 段階移行の前半（#844）。ルートがあるのに外の同期フォルダを使っている。 */}
+                    {syncStatus?.directory && rootStatus?.sync.source === "legacy" && (
+                      <span className="tasken-root-label sync-legacy-label">旧同期フォルダ</span>
+                    )}
+                  </dd>
                 </div>
                 {!lastSyncedAt && (
                   <div>
@@ -1525,8 +1558,26 @@ export function SettingsPage({
                 </p>
               )}
               <div className="settings-action-row">
-                <Button variant="secondary" disabled={syncBusy} onClick={chooseSyncDirectory}>
-                  {syncStatus?.directory ? "同期先を変更" : "同期先を選ぶ"}
+                {/* 新しく始める端末は、ルートの Sync/ をそのまま使える（#844）。 */}
+                {rootStatus?.sync.source === "root_default" && (
+                  <Button
+                    variant="primary"
+                    disabled={syncBusy}
+                    onClick={() => void chooseSyncDirectory(rootStatus.sync.path)}
+                  >
+                    ルートの Sync/ で始める
+                  </Button>
+                )}
+                <Button
+                  variant="secondary"
+                  disabled={syncBusy}
+                  onClick={() => void chooseSyncDirectory()}
+                >
+                  {syncStatus?.directory
+                    ? "同期先を変更"
+                    : rootStatus?.sync.source === "root_default"
+                      ? "別の場所を選ぶ"
+                      : "同期先を選ぶ"}
                 </Button>
                 {syncStatus?.enabled && (
                   <>
