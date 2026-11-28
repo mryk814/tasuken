@@ -271,6 +271,36 @@ test("状態: 書けなかった理由を Settings に出し、書けたら消�
   assert.equal(status.kind, "local");
   assert.equal(status.syncDefaultPath, path.join(root, "Sync"));
   assert.deepEqual(status.exceptions, [{ kind: "backup", path: path.join(base, "Backups") }]);
+  // 同期を始めていない端末は、ルートの Sync/ を同期の場所として導く（#844）。
+  assert.deepEqual(status.sync, {
+    path: path.join(root, "Sync"),
+    source: "root_default",
+    enabled: false,
+  });
+});
+
+test("状態: ルートの外の同期フォルダを使っている端末は、旧同期フォルダとして出し場所は変えない（#844）", (t) => {
+  const base = tempDir(t);
+  const root = path.join(base, "Tasken");
+  const oldSync = path.join(base, "OldSync");
+  const preferences = {
+    artifactDirectory: root,
+    sharedSyncEnabled: true,
+    sharedSyncDirectory: oldSync,
+  };
+  const service = new TaskenRootService({
+    repository: fakeRepository(preferences),
+    backupDirectory: () => "",
+    env: {},
+  });
+  let status = service.status();
+  assert.deepEqual(status.sync, { path: oldSync, source: "legacy", enabled: true });
+  assert.deepEqual(status.exceptions, [{ kind: "sync", path: oldSync }]);
+
+  preferences.sharedSyncDirectory = path.join(root, "Sync");
+  status = service.status();
+  assert.equal(status.sync.source, "root");
+  assert.deepEqual(status.exceptions, []);
 });
 
 test("状態: 別の Workspace の目印は、同期に参加した端末でだけ食い違いとして出す", (t) => {

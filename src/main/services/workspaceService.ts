@@ -118,6 +118,7 @@ import {
 import { resolveRootRelativePath } from "../../shared/rootRelativePath.mjs";
 import { validateArtifactProposal } from "../../shared/proposalMedia.mjs";
 import { THEME_FOLDER_MANIFEST, buildThemeFolderManifest } from "../../shared/storageResolver.mjs";
+import { TASKEN_ROOT_FOLDERS } from "../../shared/taskenRootLayout.mjs";
 import { canonicalThemeId, PERSONAL_DEFAULT_THEME_ID } from "../../shared/themeRef.mjs";
 import {
   buildActivityRootRegistry,
@@ -3586,7 +3587,7 @@ export class WorkspaceService {
     try {
       // Theme単位のフォルダは Themes/<folder>。Inbox（Themeなし・個人業務）には置かない。
       const themeFolder =
-        location.segments[0] === "Themes" && location.segments[1]
+        location.segments[0] === TASKEN_ROOT_FOLDERS.themes && location.segments[1]
           ? path.join(location.root, location.segments[0], location.segments[1])
           : "";
       if (!themeFolder) return;

@@ -534,6 +534,15 @@ export interface TaskenRootStatus {
   candidate: string | null;
   /** 同期フォルダを選ぶダイアログの初期位置（{root}/Sync）。 */
   syncDefaultPath: string | null;
+  /**
+   * 端末間同期の場所（#844）。root: {root}/Sync を使用中。legacy: 旧同期フォルダ（個別の指定）を
+   * 使用中。root_default: まだ始めていない（始めるなら {root}/Sync）。needs_root: ルートも同期も未設定。
+   */
+  sync: {
+    path: string;
+    source: "root" | "legacy" | "root_default" | "needs_root";
+    enabled: boolean;
+  };
 }
 
 /**
