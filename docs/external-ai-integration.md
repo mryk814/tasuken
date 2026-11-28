@@ -80,7 +80,7 @@ AIへの仕事の頼み方は、AIとの会話で伝えることだけです。A
 3. AIは、あなたの言葉を`said`に写して`change_task`でTaskを編集・完了・再開します（`undo_change`で取り消せます）。新しいTaskやNoteは`create_task`・`create_note`で作ります。Task配下に残すHTML文書は`create_document`で直接作ります（#789）。どれもAIの操作として記録され、日誌のActivityから取り消せます。
 4. 作業の終わりに、AIは`report_work`を`task_id`なしで一度呼び、自分の作業を1件残します（案を通さず、Taskは変えません）。
 
-前の版で委任したTask（作業中・確認待ち）への報告は、`task_id`を付けた`report_work`で送ると、これまでどおり案として届きます。人がFeedで採用し、Taskの完了は別に判断します。検証済みのチェック項目IDを`completed_checklist_item_ids`に添えると、採用時に反映されます。同じ`idempotency_key`で内容を変えると競合になるため、再送時は日時・内容も維持します。作業単位ID（`work_attempt_id`）と`request_id`の扱いは [agent-work-contract.md](./agent-work-contract.md)。
+`task_id`を付けた`report_work`は、そのTaskを結び付けたAIの作業の記録になります（作業報告の案は作りません。#755 束10b）。前の版で届いて採用待ちのまま残った作業報告の案は、Feedで採るか見送るかを決めます。採ってもTaskは変わりません。
 
 ## 会話から気軽に残す
 
@@ -182,6 +182,6 @@ Agent Deskの項目名プレビューから指定Checklist itemだけをチェ�
 
 ### 参照先
 
-- [AI collaboration E2E](ai-collaboration-e2e.md): 一時DB・実stdioによる着手、報告、採用、再起動の検証。
+- [AI collaboration E2E](ai-collaboration-e2e.md): AIの作業の記録と、実stdioによる検証。
 - `tests/mcp-runtime.test.mjs`: 起動不能、無応答、Core停止、読み取り専用、診断からの内容漏出防止。
 - [Claude Code MCP](https://code.claude.com/docs/en/mcp)、[Codex MCP](https://developers.openai.com/codex/mcp/)、GitHub Copilot CLIの`copilot mcp --help`で登録方法を確認（2026-09-05）。
