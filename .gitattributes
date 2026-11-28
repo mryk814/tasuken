@@ -4,3 +4,5 @@ src/shared/searchdict/kotoba/** text eol=lf
 src/shared/searchdict/kotobaFiles.generated.ts text eol=lf
 # kotoba の動物の姿の写し（scripts/copy-animal.mjs）。試験が sha256 を LF の中身で照らすので LF に固定する。
 src/renderer/src/features/workspace/lib/generated/kaeruPoses.ts text eol=lf
+# git 作業ログ読み取り器の出力見本。試験がバイトで比べるので、どの checkout でも LF に固定する。
+tools/git-worklog/sample/** text eol=lf
