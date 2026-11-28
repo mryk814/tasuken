@@ -19,14 +19,20 @@ import {
  * - 畳んだ記録の中身は、画面が今その会話を読んでいるカード（listAgentWorkCards）と同じ。
  *   ID は会話の ID（カードの読み手は「移行で畳んだ記録は会話と同じ ID」を前提にしている）。
  *   根拠は folded、書き手は migration。中身は会話（と、その結び付け・Task の Theme）だけから決め、
- *   端末や時刻を混ぜない。版の ID も会話の ID だけから決める（foldedRecordRevisionId）ので、
- *   2 台が同じ会話を別々に畳んでも同じ版になり、同期では重複として 1 件に収まる。
+ *   端末や時刻を混ぜない。版の ID は ID と中身（消した印を含む）から決める（WorkspaceDatabase
+ *   .foldAgentSessions。待ちを写した Task と同じ道）ので、2 台が同じ中身に畳めば同じ版として
+ *   1 件に収まり、中身が違えば競合として本人に見せる。
+ * - 採用待ちの会話の案にだけある会話も畳む（日誌と近況が今も読んでいて、ほかに写しが無い）。
+ *   本人が退けた案にだけある会話は畳まない。
  * - 画面に出ていない会話は畳まない。記録が範囲を覆っていて画面が隠している会話（covered）と、
  *   始まりの時刻が読めずカードにならない会話（unfoldable）は、畳まずに退かせる（控えにだけ残る）。
  * - 本人が消した会話は、消した印の付いた記録として畳む（画面には出ない）。消した会話を捨てると、
  *   ログの拾い上げ（同じ会話の記録を、消した物も含めて見る）が、同じ会話をもう一度拾ってしまう。
  * - 同じ ID の記録が、消した物も含めて既にあれば畳まない（先に畳んだ端末の記録が届いている）。
  *   会話はそれでも退かせる。古い版の端末から後で届いた会話も、次の起動で同じように扱う。
+ *   後から届いた会話に消した印があり、記録が消されていなければ、記録を消す（本人の削除を落とさない）。
+ * - 退かせるのは、控えを取る前に決めた物だけ。控えを取る間に届いた物は、次の起動で控えを
+ *   取り直してから退かせる。
  * - 畳んだ後、会話・会話の案（payload_type = agent_sessions）・それらの来歴・会話の結び付けを
  *   手元から消し、送信済みの差分は中身を抜いた封筒にする（WorkspaceDatabase.foldAgentSessions）。
  *   ファイルを縮める VACUUM は、次の起動で窓を出す前に一度だけ行う（compactIfRequested）。
@@ -48,7 +54,6 @@ export interface FoldedAgentWorkRecord {
   entity: RecordLike;
   /** 更新の時刻。会話の updated_at（端末の時計で決めない）。 */
   operationAt: string;
-  revisionId: string;
 }
 
 export interface AgentSessionRetirementTargets {
@@ -61,17 +66,25 @@ export interface AgentSessionRetirementTargets {
 export interface AgentSessionFoldCounts {
   folded: number;
   folded_deleted: number;
+  pending_sessions: number;
+  pending_folded: number;
+  rejected_only: number;
   existing: number;
   covered: number;
   unfoldable: number;
+  records_deleted: number;
   retired: Record<keyof AgentSessionRetirementTargets, number>;
   outbox_retired: number;
 }
 
 export interface AgentSessionFoldRepository extends AgentSessionFoldSource {
   agentSessionRetirementTargets(): AgentSessionRetirementTargets;
-  foldAgentSessions(records: FoldedAgentWorkRecord[]): {
+  foldAgentSessions(
+    records: FoldedAgentWorkRecord[],
+    targets: AgentSessionRetirementTargets,
+  ): {
     folded: number;
+    records_deleted: number;
     retired: Record<keyof AgentSessionRetirementTargets, number>;
     outbox_retired: number;
   };
@@ -88,15 +101,6 @@ const BACKUP_MARK = "agent_session_fold_backup";
 export const FOLDED_RECORD_WRITER = "migration";
 /** 結果の文が無い会話の要約。古い hooks の受け口（foldSession）と同じ文。 */
 const MISSING_SUMMARY = "回答の記録がありません。";
-
-/**
- * 畳んだ記録の版の ID。会話の ID だけから決まる（端末や時刻を混ぜない）。形も入力も変えないこと
- * （変えると、先に畳んだ端末と後から畳む端末で版がそろわず、競合になる）。
- */
-export function foldedRecordRevisionId(recordId: string): string {
-  const hash = createHash("sha256").update(`agent-work-fold-v1\0${recordId}`).digest("hex");
-  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
-}
 
 function text(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
@@ -175,25 +179,113 @@ export interface AgentSessionFoldPlan {
   existing: number;
   covered: number;
   unfoldable: number;
+  /** 採用待ちの案にだけある会話（会話の行が無い物）の数と、そのうち畳んだ数。 */
+  pending_sessions: number;
+  pending_folded: number;
+  /** 本人が退けた案にだけある会話の数。畳まない（控えにだけ残る）。 */
+  rejected_only: number;
+}
+
+function proposalPayload(proposal: RecordLike): RecordLike | null {
+  let raw = proposal.payload;
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as RecordLike) : null;
+}
+
+function proposedSessions(proposal: RecordLike): RecordLike[] {
+  const entries = proposalPayload(proposal)?.agent_sessions;
+  if (!Array.isArray(entries)) return [];
+  return entries.flatMap((entry) => {
+    const session = (entry as RecordLike | null)?.session;
+    return session &&
+      typeof session === "object" &&
+      !Array.isArray(session) &&
+      text((session as RecordLike).id)
+      ? [session as RecordLike]
+      : [];
+  });
 }
 
 /**
  * 畳む記録の一覧。会話の読み替え（listAgentWorkCards）を、画面と同じ材料（消していない
- * Theme の結び付け・作業場所・Task）で通す。消した会話は、消していない物として同じ読み替えを
- * 通してから、消した印を付ける。並びは ID の順（控えの署名とログの数を安定させるため）。
+ * Theme の結び付け・作業場所・Task）で通す。
+ * - 会話の行（消した物も含む）と、採用待ちの会話の案（payload_type = agent_sessions、
+ *   status = pending、消していない案）にだけある会話を畳む。採用待ちの会話は、日誌と近況が
+ *   今も読んでいて、ほかのどこにも無い。同じ ID の会話の行があれば行を取る（日誌と同じ）。
+ *   同じ会話が 2 つの案にあれば、新しい方（updated_at、同じなら ID の順）を取る。
+ * - 本人が退けた案（rejected）にだけある会話は畳まない（数だけ数え、控えにだけ残る）。
+ * - 消した会話は、消していない物として同じ読み替えを通してから、消した印を付ける。
+ * - targets を渡すと、その中の会話の行と案だけを見る（控えの前に決めた物だけを畳む）。
+ * 並びは ID の順（ログの数を安定させるため）。
  */
-export function planAgentSessionFold(source: AgentSessionFoldSource): AgentSessionFoldPlan {
-  const sessions = source.list("agent_session", true);
+export function planAgentSessionFold(
+  source: AgentSessionFoldSource,
+  targets?: Pick<AgentSessionRetirementTargets, "agent_session" | "ai_proposal">,
+): AgentSessionFoldPlan {
+  const sessionTargets = targets ? new Set(targets.agent_session) : null;
+  const proposalTargets = targets ? new Set(targets.ai_proposal) : null;
+  const sessions = source
+    .list("agent_session", true)
+    .filter((session) => !sessionTargets || sessionTargets.has(text(session.id)));
+  const sessionIds = new Set(sessions.map((session) => text(session.id)));
+  // 退かせる行が targets の外にあっても、同じ ID の行があれば案の会話は使わない。
+  const anySessionRow = (id: string) =>
+    sessionIds.has(id) || Boolean(source.get("agent_session", id, true));
+  const proposals = source
+    .list("ai_proposal", true)
+    .filter(
+      (proposal) =>
+        proposal.payload_type === "agent_sessions" &&
+        (!proposalTargets || proposalTargets.has(text(proposal.id))),
+    )
+    .sort(
+      (left, right) =>
+        text(right.updated_at).localeCompare(text(left.updated_at)) ||
+        text(left.id).localeCompare(text(right.id)),
+    );
+  const pending = new Map<string, { session: RecordLike; proposal: RecordLike }>();
+  const rejected = new Set<string>();
+  for (const proposal of proposals) {
+    const live = !proposal.deleted_at;
+    for (const session of proposedSessions(proposal)) {
+      const id = text(session.id);
+      if (anySessionRow(id)) continue;
+      if (live && proposal.status === "pending") {
+        if (!pending.has(id)) pending.set(id, { session, proposal });
+      } else if (proposal.status === "rejected") rejected.add(id);
+    }
+  }
+  for (const id of pending.keys()) rejected.delete(id);
+
   const shared = {
     references: source.list("reference"),
     working_copies: source.list("working_copy"),
     tasks: source.list("task"),
   };
+  const pendingSessions = [...pending.values()].map(({ session, proposal }) => ({
+    ...session,
+    deleted_at: null,
+    // 案の中の会話は保存の時刻を持たない事がある。端末の時計で決めないよう、案の時刻を使う。
+    created_at:
+      timestamp(session.created_at) ||
+      timestamp(proposal.created_at) ||
+      timestamp(proposal.received_at),
+    updated_at:
+      timestamp(session.updated_at) ||
+      timestamp(proposal.created_at) ||
+      timestamp(proposal.received_at),
+  }));
   const shown = new Map<string, AgentWorkCard>();
   for (const card of listAgentWorkCards({
     ...shared,
     records: source.list("agent_work_record", true),
-    sessions: sessions.filter((session) => !session.deleted_at),
+    sessions: [...sessions.filter((session) => !session.deleted_at), ...pendingSessions],
   }))
     if (card.origin === "session") shown.set(card.id, card);
   for (const card of listAgentWorkCards({
@@ -210,10 +302,15 @@ export function planAgentSessionFold(source: AgentSessionFoldSource): AgentSessi
     existing: 0,
     covered: 0,
     unfoldable: 0,
+    pending_sessions: pendingSessions.length,
+    pending_folded: 0,
+    rejected_only: rejected.size,
   };
-  for (const session of [...sessions].sort((left, right) =>
-    text(left.id).localeCompare(text(right.id)),
-  )) {
+  const candidates = [
+    ...sessions.map((session) => ({ session, pending: false })),
+    ...pendingSessions.map((session) => ({ session: session as RecordLike, pending: true })),
+  ].sort((left, right) => text(left.session.id).localeCompare(text(right.session.id)));
+  for (const { session, pending: fromProposal } of candidates) {
     const id = text(session.id);
     if (!id) continue;
     if (source.get("agent_work_record", id, true)) {
@@ -237,8 +334,8 @@ export function planAgentSessionFold(source: AgentSessionFoldSource): AgentSessi
     plan.records.push({
       entity,
       operationAt: timestamp(session.updated_at) || text(entity.ended_at),
-      revisionId: foldedRecordRevisionId(id),
     });
+    if (fromProposal) plan.pending_folded += 1;
   }
   return plan;
 }
@@ -331,21 +428,26 @@ export async function runAgentSessionFoldOnce(input: {
         JSON.stringify({ signature, path: backupPath }),
       );
     }
-    // 控えを取っている間に同期で届いた記録を見直す。ここから書き終えるまでは同期の await を挟まない。
-    const plan = planAgentSessionFold(repository);
-    const written = repository.foldAgentSessions(plan.records);
+    // 控えを取っている間に同期で届いた記録（先に畳んだ端末の記録など）は見直すが、畳んで退かせるのは
+    // 控えの前に決めた物だけ（届いた会話は控えに無い）。ここから書き終えるまで await を挟まない。
+    const plan = planAgentSessionFold(repository, targets);
+    const written = repository.foldAgentSessions(plan.records, targets);
     const counts: AgentSessionFoldCounts = {
       folded: written.folded,
       folded_deleted: plan.records.filter((record) => record.entity.deleted_at).length,
+      pending_sessions: plan.pending_sessions,
+      pending_folded: plan.pending_folded,
+      rejected_only: plan.rejected_only,
       existing: plan.existing + (plan.records.length - written.folded),
       covered: plan.covered,
       unfoldable: plan.unfoldable,
+      records_deleted: written.records_deleted,
       retired: written.retired,
       outbox_retired: written.outbox_retired,
     };
     log(
       "info",
-      `AI の作業ログを畳んだ: folded=${counts.folded} folded_deleted=${counts.folded_deleted} existing=${counts.existing} covered=${counts.covered} unfoldable=${counts.unfoldable} retired_sessions=${counts.retired.agent_session} retired_proposals=${counts.retired.ai_proposal} retired_events=${counts.retired.change_event} retired_references=${counts.retired.reference} outbox_retired=${counts.outbox_retired}`,
+      `AI の作業ログを畳んだ: folded=${counts.folded} folded_deleted=${counts.folded_deleted} pending_sessions=${counts.pending_sessions} pending_folded=${counts.pending_folded} rejected_only=${counts.rejected_only} existing=${counts.existing} covered=${counts.covered} unfoldable=${counts.unfoldable} records_deleted=${counts.records_deleted} retired_sessions=${counts.retired.agent_session} retired_proposals=${counts.retired.ai_proposal} retired_events=${counts.retired.change_event} retired_references=${counts.retired.reference} outbox_retired=${counts.outbox_retired}`,
     );
     return { state: "done", ...counts };
   } catch (error) {

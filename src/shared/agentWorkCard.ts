@@ -303,6 +303,9 @@ export interface AgentWorkCardSources {
  * 本人が消した記録は、この判定に数えない。消した記録と同じ会話の古い会話は、もう一度並ぶ
  * （画面は消した記録を持っていないので、画面と Core の読む道具で結果を変えないため。隠れたまま
  * 消せない記録を作らない）。移行の後は古い会話が無くなるので、この並び直しも無くなる。
+ * ただし同じ ID の古い会話は、記録が消されていても並べない（移行で畳んだ記録を本人が消した後も、
+ * 会話を持ったままの端末、たとえば移行をしない NAS の replica に、消した作業を出さない）。これが
+ * 効くのは、消した記録を records に渡した時だけ。
  */
 export function listAgentWorkCards(sources: AgentWorkCardSources): AgentWorkCard[] {
   const themeByTask = new Map<string, string>();
@@ -325,7 +328,12 @@ export function listAgentWorkCards(sources: AgentWorkCardSources): AgentWorkCard
   const cards: AgentWorkCard[] = [];
   for (const entry of sources.records || []) {
     const row = record(entry);
-    const card = row && !row.deleted_at ? agentWorkCardFromRecord(row) : null;
+    if (row?.deleted_at) {
+      // 消した記録は並べず、範囲の判定にも数えない。同じ ID の会話を隠すためだけに覚える。
+      if (text(row.id)) recordIds.add(text(row.id));
+      continue;
+    }
+    const card = row ? agentWorkCardFromRecord(row) : null;
     if (!card) continue;
     recordIds.add(card.id);
     const key = conversationKey(card.client_kind, card.source_session_id);

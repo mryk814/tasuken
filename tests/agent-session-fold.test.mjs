@@ -13,9 +13,9 @@ import {
   RETIRED_ENVELOPE_FIELDS,
   assertSyncPacket,
 } from "../src/main/repositories/syncPacketContract.mjs";
+import { derivedRootRevisionId } from "../src/main/repositories/derivedRecords.mjs";
 import { SharedFolderSyncService } from "../src/main/services/sharedFolderSync.mjs";
 import {
-  foldedRecordRevisionId,
   planAgentSessionFold,
   runAgentSessionFoldOnce,
 } from "../src/main/services/agentSessionFold.ts";
@@ -57,7 +57,7 @@ function repositoryFor(db) {
     list: (type, includeDeleted) => db.list(type, includeDeleted),
     get: (type, id, includeDeleted) => db.get(type, id, includeDeleted),
     agentSessionRetirementTargets: () => db.agentSessionRetirementTargets(),
-    foldAgentSessions: (records) => db.foldAgentSessions(records),
+    foldAgentSessions: (records, targets) => db.foldAgentSessions(records, targets),
     readRetiredExportMark: (name) => db.readRetiredExportMark(name),
     markRetiredExportDone: (name, value) => db.markRetiredExportDone(name, value),
   };
@@ -305,7 +305,10 @@ test("畳む: 記録の中身は画面のカードと同じ。ID は会話と同
   assert.deepEqual(linked.theme_ids, ["theme-a", "theme-b"]);
   assert.deepEqual(linked.task_ids, ["task-a"]);
   assert.deepEqual(linked.repository_context_ids, ["repo-a"]);
-  assert.equal(db.syncHead(TYPE, "s-linked"), foldedRecordRevisionId("s-linked"));
+  assert.equal(
+    db.syncHead(TYPE, "s-linked"),
+    derivedRootRevisionId(TYPE, db.get(TYPE, "s-linked", true)),
+  );
 
   const odd = db.get(TYPE, "s-odd");
   assert.equal(odd.source_session_id.length <= 200, true);
@@ -403,11 +406,13 @@ test("退かせる: 送信済みの差分は行も連番も残し、退かせた
   }
   assert.ok(retired > 0);
   assert.equal(written.outbox_retired, retired);
-  // 畳んだ記録の差分は、版の ID を固定した 1 件ずつ。
+  // 畳んだ記録の差分は、中身から決めた版の ID の最初の版が 1 件ずつ。
   for (const row of after.slice(before.length)) {
     const packet = JSON.parse(row.payload_json);
     assert.equal(packet.entityType, TYPE);
-    assert.equal(packet.revisionId, foldedRecordRevisionId(packet.entityId));
+    assert.equal(packet.revisionId, derivedRootRevisionId(TYPE, packet.entity));
+    assert.equal(packet.changeId, packet.revisionId);
+    assert.deepEqual(packet.parentRevisionIds, []);
   }
 });
 
@@ -620,4 +625,281 @@ test("共有フォルダ: 空にした差分は、封筒が同じ自端末のフ
   );
   await assert.rejects(firstSync.syncNow(), /一致しません/);
   assert.ok(live);
+});
+
+/** 古い版の端末から届いた差分（届いた物は自端末の送信履歴に入らない）。 */
+function arrive(db, sequence, entityType, entity) {
+  const other = "00000000-0000-4000-8000-0000000000cc";
+  const id = `00000000-0000-4000-8000-${String(sequence).padStart(12, "0")}`;
+  return db.applySyncPacket({
+    format: "tasken-sync-change",
+    formatVersion: 1,
+    workspaceId: db.workspaceId,
+    changeId: id,
+    revisionId: id,
+    parentRevisionIds: [],
+    deviceId: other,
+    deviceSequence: sequence,
+    entityType,
+    entityId: entity.id,
+    entity: {
+      created_at: at("09:00"),
+      updated_at: at("09:00"),
+      deleted_at: null,
+      device_id: other,
+      version: 1,
+      ...entity,
+    },
+    createdAt: at("09:00"),
+  });
+}
+
+function sessionProposal(id, status, sessions, patch = {}) {
+  return {
+    ...proposal(id, "agent_sessions", {
+      agent_sessions: sessions.map((entry) => ({
+        action: "capture",
+        session: entry,
+        references: [],
+      })),
+    }),
+    status,
+    ...patch,
+  };
+}
+
+test("採用待ちの案の会話も畳む。退けた案・消した案にだけある会話は畳まない。会話の行があれば行を取る", async (t) => {
+  const env = temporary(t);
+  const db = env.open();
+  db.save("agent_session", session("s-row", { outcome: { summary: "行の結果" } }));
+  db.save(
+    "ai_proposal",
+    sessionProposal(
+      "p-pending-old",
+      "pending",
+      [session("s-pending", { outcome: { summary: "古い案" } })],
+      {
+        created_at: at("09:00"),
+      },
+    ),
+  );
+  db.save(
+    "ai_proposal",
+    sessionProposal(
+      "p-pending",
+      "pending",
+      [
+        session("s-pending", { outcome: { summary: "新しい案" } }),
+        // 行と同じ ID の会話は、行を取る（日誌と同じ）。
+        session("s-row", { outcome: { summary: "案の結果" } }),
+      ],
+      { created_at: at("10:00") },
+    ),
+  );
+  db.save("ai_proposal", sessionProposal("p-rejected", "rejected", [session("s-rejected")]));
+  db.save("ai_proposal", sessionProposal("p-erased", "pending", [session("s-erased-proposal")]));
+  db.remove("ai_proposal", "p-erased");
+  // AI が書いた記録が範囲を覆う会話は、案の会話でも畳まない（同じ作業を 2 枚にしない）。
+  db.save(
+    "ai_proposal",
+    sessionProposal("p-covered", "pending", [
+      session("s-pending-covered", { client_kind: "claude_code", source_session_id: "conv-p" }),
+    ]),
+  );
+  db.save(TYPE, {
+    id: "record-covering-p",
+    started_at: at("08:00"),
+    ended_at: at("09:00"),
+    client_kind: "claude_code",
+    client_label: null,
+    model_label: null,
+    source_session_id: "conv-p",
+    theme_ids: [],
+    task_ids: [],
+    repository_context_ids: [],
+    intent: null,
+    summary: "AI が書いた記録",
+    changed: [],
+    changed_more: 0,
+    verified: [],
+    remaining: [],
+    status: "done",
+    notice: null,
+    basis: "ai_report",
+    written_by: "claude-code",
+    request_fingerprint: null,
+  });
+  const logs = [];
+  const result = await runAgentSessionFoldOnce({
+    repository: repositoryFor(db),
+    backup: backupSpy(env.dir).backup,
+    log: (_level, message) => logs.push(message),
+  });
+  assert.equal(result.state, "done");
+  assert.equal(result.folded, 2);
+  assert.equal(result.pending_sessions, 2);
+  assert.equal(result.pending_folded, 1);
+  assert.equal(result.covered, 1);
+  assert.equal(result.rejected_only, 1);
+  assert.match(logs.join("\n"), /pending_folded=1 rejected_only=1/);
+  assert.equal(db.get(TYPE, "s-pending").summary, "新しい案");
+  assert.equal(db.get(TYPE, "s-row").summary, "行の結果");
+  assert.equal(db.get(TYPE, "s-rejected", true), null);
+  assert.equal(db.get(TYPE, "s-erased-proposal", true), null);
+  assert.equal(db.get(TYPE, "s-pending-covered", true), null);
+  // 案の会話の記録の時刻は案から決まる（端末の時計で決めない）。
+  assert.equal(db.get(TYPE, "s-pending").created_at, at("10:00"));
+  // 案は全部退かせる（会話の案だけ）。
+  assert.equal(
+    db.list("ai_proposal", true).filter((entry) => entry.payload_type === "agent_sessions").length,
+    0,
+  );
+});
+
+test("畳んだ後に古い版の端末で消された会話が届けば、記録もふつうの道で消し、他の端末へ届ける", async (t) => {
+  const env = temporary(t);
+  const db = env.open();
+  db.save("agent_session", session("s-1"));
+  const spy = backupSpy(env.dir);
+  const run = () => runAgentSessionFoldOnce({ repository: repositoryFor(db), backup: spy.backup });
+  assert.equal((await run()).folded, 1);
+  assert.ok(db.get(TYPE, "s-1"));
+  const outboxBefore = outboxRows(db).length;
+
+  arrive(db, 1, "agent_session", { ...session("s-1"), deleted_at: at("11:00") });
+  // 会話を持ち続ける端末（NAS の replica）でも、消した記録と同じ ID の会話は並べない。
+  assert.deepEqual(
+    listAgentWorkCards({
+      records: db.list(TYPE, true),
+      sessions: [{ ...session("s-1"), updated_at: at("09:00") }],
+    }).map((card) => card.id),
+    ["s-1"],
+  );
+  const result = await run();
+  assert.equal(result.records_deleted, 1);
+  assert.equal(result.retired.agent_session, 1);
+  assert.equal(db.get(TYPE, "s-1"), null);
+  assert.ok(db.get(TYPE, "s-1", true).deleted_at);
+  const added = outboxRows(db).slice(outboxBefore);
+  assert.equal(added.length, 1);
+  const packet = JSON.parse(added[0].payload_json);
+  assert.equal(packet.entityType, TYPE);
+  assert.ok(packet.entity.deleted_at);
+  assert.equal(
+    listAgentWorkCards({ records: db.list(TYPE, true), sessions: [session("s-1")] }).length,
+    0,
+  );
+  // 記録が既に消されていれば、もう一度は消さない。
+  arrive(db, 2, "agent_session", { ...session("s-1"), deleted_at: at("12:00") });
+  assert.equal((await run()).records_deleted, 0);
+});
+
+test("控えを取る間に届いた会話は、その回では畳まず退かせない。次の回で控えを取り直してから退かせる", async (t) => {
+  const env = temporary(t);
+  const db = env.open();
+  db.save("agent_session", session("s-before"));
+  const calls = [];
+  const backup = async () => {
+    calls.push("backup");
+    // 控えを取っている間に、同期で会話と、会話の案が届く。
+    if (calls.length === 1) {
+      arrive(db, 1, "agent_session", session("s-during"));
+      arrive(
+        db,
+        2,
+        "ai_proposal",
+        sessionProposal("p-during", "pending", [session("s-during-proposal")]),
+      );
+    }
+    const filePath = path.join(env.dir, `backup-${calls.length}.sqlite`);
+    fs.writeFileSync(filePath, "backup");
+    return filePath;
+  };
+  const first = await runAgentSessionFoldOnce({ repository: repositoryFor(db), backup });
+  assert.equal(first.folded, 1);
+  assert.equal(first.retired.agent_session, 1);
+  assert.ok(db.get("agent_session", "s-during"));
+  assert.ok(db.get("ai_proposal", "p-during"));
+  assert.equal(db.get(TYPE, "s-during", true), null);
+  const second = await runAgentSessionFoldOnce({ repository: repositoryFor(db), backup });
+  assert.equal(calls.length, 2);
+  assert.equal(second.folded, 2);
+  assert.equal(db.get("agent_session", "s-during", true), null);
+  assert.equal(db.get("ai_proposal", "p-during", true), null);
+  assert.ok(db.get(TYPE, "s-during-proposal"));
+});
+
+/** 自端末の会話の差分を 2 つ公開してから畳み、書き直しを待つ状態にする。 */
+async function publishedThenFolded(t) {
+  const env = temporary(t);
+  const shared = path.join(env.dir, "shared");
+  const first = env.open("first");
+  const second = env.open("second");
+  const firstSync = env.sync(first, "first");
+  const secondSync = env.sync(second, "second");
+  await firstSync.configure(shared);
+  await secondSync.configure(shared);
+  first.save("agent_session", session("s-1"));
+  first.save("agent_session", session("s-2"));
+  await firstSync.syncNow();
+  await secondSync.syncNow();
+  first.foldAgentSessions(planAgentSessionFold(first).records);
+  const directory = path.join(shared, "devices", first.deviceId);
+  const sessionFiles = fs
+    .readdirSync(directory)
+    .filter((name) => /^\d{12}-/.test(name))
+    .filter(
+      (name) =>
+        JSON.parse(fs.readFileSync(path.join(directory, name), "utf8")).entityType ===
+        "agent_session",
+    )
+    .sort();
+  return { env, first, second, firstSync, secondSync, directory, sessionFiles };
+}
+
+const isRetiredFile = (directory, name) =>
+  JSON.parse(fs.readFileSync(path.join(directory, name), "utf8")).retired === true;
+
+test("共有フォルダ: 空の差分の書き直しで置き換えられないファイル（EPERM）は後へ回し、同期は止めない", async (t) => {
+  const { first, second, firstSync, secondSync, directory, sessionFiles } =
+    await publishedThenFolded(t);
+  const locked = path.join(directory, sessionFiles[0]);
+  // 読み取り専用のファイルへの置き換えは、Windows では EPERM になる（同期ソフトが掴んだ時と同じ失敗）。
+  fs.chmodSync(locked, 0o444);
+  t.after(() => fs.existsSync(locked) && fs.chmodSync(locked, 0o666));
+  // 書き直しの後ろに続く、ふつうの差分も公開され、取り込みも止まらない。
+  first.save("task", { id: "task-after", title: "後の Task", state: "todo", priority: "normal" });
+  await firstSync.syncNow();
+  assert.equal(firstSync.status().state, "idle");
+  assert.equal(isRetiredFile(directory, sessionFiles[0]), false);
+  assert.equal(isRetiredFile(directory, sessionFiles[1]), true);
+  assert.equal(first.syncPendingCount(), 1);
+  // 置き換えに失敗した書きかけ（.tmp）を残さない。
+  assert.deepEqual(
+    fs.readdirSync(directory).filter((name) => name.endsWith(".tmp")),
+    [],
+  );
+  await secondSync.syncNow();
+  assert.ok(second.get("task", "task-after"));
+  // 掴みが外れれば、次の回で書き直して公開済みになる。
+  fs.chmodSync(locked, 0o666);
+  await firstSync.syncNow();
+  assert.equal(isRetiredFile(directory, sessionFiles[0]), true);
+  assert.equal(first.syncPendingCount(), 0);
+});
+
+test("共有フォルダ: 空の差分の書き直しで読めないファイル（壊れた・オンライン専用）は後へ回す。封筒の食い違いは止める", async (t) => {
+  const { first, firstSync, directory, sessionFiles } = await publishedThenFolded(t);
+  fs.writeFileSync(path.join(directory, sessionFiles[0]), "{ not json");
+  await firstSync.syncNow();
+  assert.equal(firstSync.status().state, "idle");
+  assert.equal(isRetiredFile(directory, sessionFiles[1]), true);
+  assert.equal(first.syncPendingCount(), 1);
+  // 読める形に戻った（運び終えた）ファイルが別の差分の封筒なら、今までどおり止める。
+  const other = JSON.parse(fs.readFileSync(path.join(directory, sessionFiles[1]), "utf8"));
+  fs.writeFileSync(
+    path.join(directory, sessionFiles[0]),
+    JSON.stringify({ ...other, retired: undefined, entityId: "someone-else" }),
+  );
+  await assert.rejects(firstSync.syncNow(), /一致しません/);
 });

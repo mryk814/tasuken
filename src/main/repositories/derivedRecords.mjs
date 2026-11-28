@@ -41,8 +41,11 @@ export function derivedRootRevisionId(type, entity) {
   return uuidFromHash(hash);
 }
 
-/** 写した記録になりうる種類（待ち → Task とその期限と関係）。ほかの種類はハッシュを計算しない。 */
-const DERIVED_RECORD_TYPES = new Set(["task", "schedule", "reference"]);
+/**
+ * 写した記録になりうる種類（待ち → Task とその期限と関係、古い AI の作業ログ → AI の作業。#751 PR 4）。
+ * ほかの種類はハッシュを計算しない。
+ */
+const DERIVED_RECORD_TYPES = new Set(["task", "schedule", "reference", "agent_work_record"]);
 
 /**
  * 届いた差分が、写した記録の最初の版か。版の ID が、その中身から決まる最初の版の ID と一致する物。

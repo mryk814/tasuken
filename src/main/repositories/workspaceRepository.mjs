@@ -2792,26 +2792,30 @@ export class WorkspaceDatabase {
 
   /**
    * 古い AI の作業ログを畳み、退かせる（#751 PR 4）。全部を 1 つの transaction で行う。
-   * records は services/agentSessionFold.ts が会話だけから決めた { entity, operationAt, revisionId }。
+   * records は services/agentSessionFold.ts が会話だけから決めた { entity, operationAt }。
+   * targets は控えを取る前に決めた退かせる物（agentSessionRetirementTargets の形）。控えを取る
+   * 間に届いた物は控えに無いので、ここでは退かせず、次の起動（新しい控えを取る）に回す。
+   * 省くと、今ある物を全部退かせる（試験と測る台本のため）。
    *
    * - 畳む: 同じ ID の記録が消した物も含めて既にあれば書かない。記録は同期に載せずに保存し、
-   *   版の ID を固定した差分を 1 つ出して、手元の head をその版にする。版の ID は中継と同じ渡し方
-   *   （enqueueSyncEntity の relayRevisionId）で固定する。change ID は端末ごとに別になり、受け手は
-   *   同じ版を重複として受け、手元の版が先へ進んでいれば（別の端末で本人が消した後など）競合に
-   *   しない。消した会話を畳んだ記録は、同じ版の中で消した印を持つ。
-   * - 退かせる: agentSessionRetirementTargets の行を entities・sync_entity_heads・sync_conflicts から
-   *   消す。この端末の送信済みの差分のうち、それらの物（と、会話の全部）を指す行は、行を消さずに
-   *   封筒だけの空の差分（retired）へ書き換える（連番が欠けると受け手が止まる）。書き換えた行は
-   *   未公開に戻し、次の同期で共有フォルダの同じファイルも空の差分へ書き直させる
-   *   （sharedFolderSync.mjs の publishPacket）。
+   *   版の ID を中身から決めた最初の版の差分を 1 つ出す（待ちを写した Task と同じ道。
+   *   derivedRecords.mjs）。2 台が同じ中身に畳めば同じ版として 1 件に収まり、中身が違えば
+   *   （片方にだけ削除や Theme の付け替えが届いていた）ふつうの競合として本人に見せる。
+   *   黙って片方を残さない。消した会話を畳んだ記録は、同じ版の中で消した印を持つ。
+   * - 後から届いた、消した印の付いた会話: 同じ ID の記録が消されずにあれば（先に畳んだ後に、
+   *   古い版の端末で本人が会話を消した）、その記録をふつうの道で消す（差分が他の端末へ届く）。
+   * - 退かせる: 退かせる物の行を entities・sync_entity_heads・sync_conflicts から消す。この端末の
+   *   送信済みの差分のうち、それらを指す行は、行を消さずに封筒だけの空の差分（retired）へ
+   *   書き換える（連番が欠けると受け手が止まる）。書き換えた行は未公開に戻し、次の同期で共有
+   *   フォルダの同じファイルも空の差分へ書き直させる（sharedFolderSync.mjs の publishPacket）。
    * - 何かを消したら、次の起動でファイルを縮める印を付ける（compactIfRequested）。
    */
-  foldAgentSessions(records) {
+  foldAgentSessions(records, plannedTargets) {
     return this.db.transaction(() => {
       const type = "agent_work_record";
       let folded = 0;
-      for (const { entity, operationAt, revisionId } of records || []) {
-        if (!entity?.id || !revisionId || this.get(type, entity.id, true)) continue;
+      for (const { entity, operationAt } of records || []) {
+        if (!entity?.id || this.get(type, entity.id, true)) continue;
         const { deleted_at: deletedAt, ...content } = entity;
         this.saveWithinTransaction(type, content, {
           skipSync: true,
@@ -2823,12 +2827,21 @@ export class WorkspaceDatabase {
             .prepare("UPDATE entities SET deleted_at = ? WHERE entity_type = ? AND id = ?")
             .run(String(deletedAt), type, String(entity.id));
         const saved = this.get(type, entity.id, true);
-        this.enqueueSyncEntity(type, saved, [], revisionId);
-        this.setSyncHead(type, saved.id, revisionId);
+        const revisionId = derivedRootRevisionId(type, saved);
+        this.rememberDerivedRoot(type, saved.id, revisionId);
+        this.enqueueSyncEntity(type, saved, [], "", revisionId);
         folded += 1;
       }
 
-      const targets = this.agentSessionRetirementTargets();
+      const targets = plannedTargets || this.agentSessionRetirementTargets();
+      let recordsDeleted = 0;
+      for (const id of targets.agent_session) {
+        const session = this.get("agent_session", id, true);
+        if (session?.deleted_at && this.get(type, id)) {
+          this.removeWithinTransaction(type, id);
+          recordsDeleted += 1;
+        }
+      }
       const removeEntity = this.db.prepare("DELETE FROM entities WHERE entity_type = ? AND id = ?");
       const removeHead = this.db.prepare(
         "DELETE FROM sync_entity_heads WHERE entity_type = ? AND entity_id = ?",
@@ -2845,12 +2858,17 @@ export class WorkspaceDatabase {
           removeConflict.run(entityType, id);
         }
       }
-      // 会話は全部退かせるので、行の無い会話の head と競合も残さない。
-      this.db.prepare("DELETE FROM sync_entity_heads WHERE entity_type = 'agent_session'").run();
-      this.db.prepare("DELETE FROM sync_conflicts WHERE entity_type = 'agent_session'").run();
+      // 行の無い会話の head と競合も残さない（控えの後に届いた、行のある会話の物は次の起動へ）。
+      const orphanSession = `entity_type = 'agent_session' AND NOT EXISTS (
+        SELECT 1 FROM entities WHERE entities.entity_type = 'agent_session' AND entities.id = entity_id)`;
+      this.db.prepare(`DELETE FROM sync_entity_heads WHERE ${orphanSession}`).run();
+      this.db.prepare(`DELETE FROM sync_conflicts WHERE ${orphanSession}`).run();
 
       const targetIds = Object.fromEntries(
         Object.entries(targets).map(([entityType, ids]) => [entityType, new Set(ids)]),
+      );
+      const sessionRowExists = this.db.prepare(
+        "SELECT 1 FROM entities WHERE entity_type = 'agent_session' AND id = ?",
       );
       // 中身（数百 MB）を JS で読まないよう、封筒の欄だけを SQL で取り出す。
       const candidates = this.db
@@ -2880,8 +2898,11 @@ export class WorkspaceDatabase {
       let outboxRetired = 0;
       for (const row of candidates) {
         const entityId = String(row.entity_id ?? "");
-        if (row.entity_type !== "agent_session" && !targetIds[row.entity_type]?.has(entityId))
-          continue;
+        // 会話の差分は、退かせる会話の物と、手元に行の無い会話の物（前に退かせた会話の中継など）。
+        const retire =
+          targetIds[row.entity_type]?.has(entityId) ||
+          (row.entity_type === "agent_session" && !sessionRowExists.get(entityId));
+        if (!retire) continue;
         const envelope = retiredSyncEnvelope({
           format: row.format,
           formatVersion: row.format_version,
@@ -2909,7 +2930,12 @@ export class WorkspaceDatabase {
             "INSERT INTO workspace_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
           )
           .run(COMPACTION_MARK, JSON.stringify({ reason: "agent_session_fold", attempts: 0 }));
-      return { folded, retired, outbox_retired: outboxRetired };
+      return {
+        folded,
+        records_deleted: recordsDeleted,
+        retired,
+        outbox_retired: outboxRetired,
+      };
     })();
   }
 
