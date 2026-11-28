@@ -122,11 +122,11 @@ sudo docker exec -i -e TASKEN_MCP_READ_ONLY=1 tasken-headless node mcp-dist/serv
 
 ### 投稿・提案を受け付ける（`--write-mode=proposals`）
 
-既定では読み取りだけです。`deploy/synology/.env`で`TASKEN_CORE_WRITE_MODE=proposals`にすると、CoreはテキストのFeed投稿・Feedの返信・Note案・Note編集案・Task案・Task作業報告だけを提案として受け付けます。さらにtunnel側で`TASKEN_MCP_READ_ONLY=0`にすると、外部AIからこれらの提案を送れます（**両方の設定が必要**）。
+既定では読み取りだけです。`deploy/synology/.env`で`TASKEN_CORE_WRITE_MODE=proposals`にすると、CoreはテキストのFeed投稿・Feedの返信・Note案・Note編集案・Task案だけを提案として受け付けます（AIの作業の記録も残せます）。さらにtunnel側で`TASKEN_MCP_READ_ONLY=0`にすると、外部AIからこれらの提案を送れます（**両方の設定が必要**）。
 
 - Core側が許可範囲を強制します。範囲外の種類（画像付きの提案・`sketch_create`などの未対応の種類・`repository_context`など）は`WRITE_NOT_ALLOWED`で拒否されます。
-- Task作業報告（`report_work(status=progress)`・`report_work(status=done)`・`report_work(status=blocked)`）はProposalなので、NASでも正式データはDesktopでの採用まで変わりません。委任したTaskへの報告は、採用時に開始も記録されます（AI Readyの開始`start_task_work`は #755 束10a で外しました）。
-- AIの作業の記録（`task_id`なしの`report_work`。AIが自分の1回の作業を要約した1件）は、本人の記録を作らず変えないので、案を通さずにNASでもすぐ残ります（Desktopと同じ。AGENTS.md）。取り消し（`undo_change`）は`allowTaskChange`を許したclientだけで、それ以外は本人がDesktopで消します。
+- 作業報告の案は作りません。`task_id`を付けた`report_work`も、そのTaskを結び付けたAIの作業の記録になります（#755 束10b）。AI Readyの開始`start_task_work`は #755 束10a で外しました。
+- AIの作業の記録（`report_work`。AIが自分の1回の作業を要約した1件）は、本人の記録を作らず変えないので、案を通さずにNASでもすぐ残ります（Desktopと同じ。AGENTS.md）。取り消し（`undo_change`）は`allowTaskChange`を許したclientだけで、それ以外は本人がDesktopで消します。
 - 作ったProposalは正式データではなく、DesktopのAgent Desk・Feedで人が確認して採用します。
 - 1つの`idempotency_key`は1つのnodeだけへ送ってください。DesktopとNASの両方へ同じkeyを送ると競合になります。
 - 画像付きProposalのstageはNASにはないため、種類を問わず画像付きの提案（Note案・Feed投稿の記事の画像）は受け付けられません。
@@ -137,13 +137,13 @@ sudo docker exec -i -e TASKEN_MCP_READ_ONLY=1 tasken-headless node mcp-dist/serv
 
 `TASKEN_MCP_READ_ONLY=0`のbridgeは、起動時にCoreのcapabilityを読み、この配備で使える書き込みtoolだけを一覧に出します。`proposals`配備で一覧に出るwrite toolsは次の5つです。
 
-| tool                          | Coreの判定                                                                                                                         |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `tasken.propose_feed_post`    | 受け付ける（`feed_post`）                                                                                                          |
-| `tasken.propose_note`         | 受け付ける（画像なしの`note_create`）                                                                                              |
-| `tasken.propose_note_edit`    | 受け付ける（`note_edit`。採用時にDesktopの版と照合）                                                                               |
-| `tasken.answer_feed_question` | 受け付ける（`feed_reply`。返信の表示名は検証済みのclient名）                                                                       |
-| `tasken.report_work`          | 受け付ける。`task_id`なしはAIの作業の記録（`agent_work.record`、案を通さない）、`task_id`付きは作業報告の案（`propose_task_work`） |
+| tool                          | Coreの判定                                                                                           |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `tasken.propose_feed_post`    | 受け付ける（`feed_post`）                                                                            |
+| `tasken.propose_note`         | 受け付ける（画像なしの`note_create`）                                                                |
+| `tasken.propose_note_edit`    | 受け付ける（`note_edit`。採用時にDesktopの版と照合）                                                 |
+| `tasken.answer_feed_question` | 受け付ける（`feed_reply`。返信の表示名は検証済みのclient名）                                         |
+| `tasken.report_work`          | 受け付ける。AIの作業の記録（`agent_work.record`、案を通さない）。`task_id`はそのTaskを結び付けるだけ |
 
 直接の作成・変更（`create_task`・`change_task`など）は、配備が許していなければ一覧に出ません。AIは`tasken.get_capabilities`で、使えないtoolとその理由を一度に確認できます。一覧から外すのは案内のためで、Core自身の`WRITE_NOT_ALLOWED`による拒否が引き続き最終の境界です（画像付きの提案は`propose_note`・`propose_feed_post`が一覧に残るため、Coreが拒否します）。bridgeの起動時にCoreへ接続できなかった場合もtoolsetsとreadOnlyによる制限を適用し、残りのtoolを登録して、呼び出し時にCoreが拒否します。
 
@@ -481,7 +481,7 @@ NemoriumのHome Node運用（`deploy/synology/backup.sh` / `NAS_UPDATE_RECOVERY.
 
 ## 二重writerにしない
 
-- replicaは**read-only運用が既定**。MCPは `TASKEN_MCP_READ_ONLY=1` で起動し、write toolsを公開しない。書き込みを許す配備では、Proposal（Feed投稿・Note案・Task案・Task作業報告。採用まで正式データを変えない）、AIが作る新規のTask・Note（create-only）、既存Taskの直接変更と取り消し（opt-in。HTTPでは`allowTaskChange`のクライアントだけ）を受け付ける。Noteの編集・Proposalの採否・汎用の編集は受け付けない。
+- replicaは**read-only運用が既定**。MCPは `TASKEN_MCP_READ_ONLY=1` で起動し、write toolsを公開しない。書き込みを許す配備では、Proposal（Feed投稿・Note案・Task案。採用まで正式データを変えない）、AIの作業の記録、AIが作る新規のTask・Note（create-only）、既存Taskの直接変更と取り消し（opt-in。HTTPでは`allowTaskChange`のクライアントだけ）を受け付ける。Noteの編集・Proposalの採否・汎用の編集は受け付けない。
 - DesktopとNASで**同じuserData/stateを同時に開かない**。stateは各nodeのローカルに置き、SQLite/WALをSMB/NFSや同期フォルダへ置かない。
 - 同じuserDataでCoreが稼働中なら `CORE_ALREADY_RUNNING` で拒否される。durableなwriter authorityはPhase 4のwrite有効化と合わせて設計する。
 
@@ -519,7 +519,7 @@ Get-ChildItem T:\sync\devices\<replicaのdevice id> -Force |
   Sort-Object Name | Select-Object -Last 3 | Select-Object LastWriteTime,Length,Name
 ```
 
-- 差分は`ai_proposal`のEntity 1件ごとに1ファイル（`<seq>-<changeId>.json`）。`payload_type`が`feed_posts`・`notes`・`task_work`のいずれかになる。
+- 差分は`ai_proposal`のEntity 1件ごとに1ファイル（`<seq>-<changeId>.json`）。`payload_type`が`feed_posts`・`notes`などになる（前の版のreplicaは`task_work`も作った）。
 - Desktop側はこの差分を通常の同期で取り込み、Feedの「対応待ち」へ出す。採用すると正式データ（Note・Task・Work Receipt）になる。
 - 差分が増えていなければ、Coreが受理していない（エラーは応答の`error.code`を見る）か、replicaのpollが止まっている。`shared_sync_last_error`を確認する。
 

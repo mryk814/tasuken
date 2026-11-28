@@ -1,12 +1,14 @@
 # Tasken のAI協働 contract（Agent Desk / Feed の基盤）
 
+> **今の形（#755 束10a・10b）**: AIへ委任して開始・報告・受け取り・受け入れ・差し戻し・質問への返答をする流れと、要対応の列（質問・判断・成果確認・確認待ち）は外した。AIの作業は `agent_work_record`（`tasken.report_work`、`task_id`は結び付けるだけ）に書き、Taskの `intended_executor`・`work_state` は書かない（前の版の値は残る）。前の版で届いた作業報告の案は、ほかの案と同じく採るか見送るかだけを決め、採ってもTaskは変わらない。この文書の委任・作業単位・要対応の節は、前の版の値と記録を読むために残してある。
+
 Issue #594 の成果物。Agent Desk（#593 Epic、#595–#602）と Feed（#604）を実装する前に、**新しく作るもの / 再利用するもの / 作らないもの**を固定する。
 
 本書は実装Issueではない。後続Issueが二重正本・重複surfaceを作らないための設計上の正本であり、UI実装・schema migration・MCP tool追加・agent runtime実装は含まない。
 
 調査対象は `main@acc65ab1`、アプリ版 `0.1.65`。外部事例の確認日は 2026-09-20。
 
-関連: [Product Atlas](./product-atlas.md)（製品像）／[AI collaboration E2E contract](./ai-collaboration-e2e.md)（検証の正本）／[外部AI連携](./external-ai-integration.md)（利用者向け手順）／[用語辞書](./glossary.md)／[6製品の画面比較](./research/feed-six-product-comparison.md)（§2の証拠）／[Agent work実装契約](./agent-work-contract.md)（§6の実装）。
+関連: [Product Atlas](./product-atlas.md)（製品像）／[AI collaboration E2E contract](./ai-collaboration-e2e.md)（検証の正本）／[外部AI連携](./external-ai-integration.md)（利用者向け手順）／[用語辞書](./glossary.md)／[6製品の画面比較](./research/feed-six-product-comparison.md)（§2の証拠）。
 
 ---
 
@@ -238,7 +240,7 @@ Tasken が採らない差分：
 | 操作の冪等キー（回答・採用・Handoff） | 再送で同じ結果を返す                              | 応答喪失時の再送が二重保存になる                                             | 報告は既存の `idempotency_key`。回答・採用・Handoffは#597/#598 |
 | `AttentionDisposition`                | 既読・見送り・再表示日時の保存                    | DesktopとAndroidで保留を共有できない（fixtureではメモリ内のみ）              | #596以降                                                       |
 
-**追加したfieldと状態導出の実装契約は [agent-work-contract.md](./agent-work-contract.md)。** 表示状態の導出は `src/shared/contracts/task/agentWork.ts` の `deriveAgentWorkState` が持つ。
+表示状態の導出は `src/shared/contracts/task/agentWork.ts` の `deriveAgentWorkState` が持つ（#755 束10b から保存済みの `work_state` だけを読み、要対応は導かない）。
 
 `AttentionDisposition` は**製品接続時のみ**。source参照と再表示日時だけを持ち、Feed本文や要対応状態を複製しない。**「後で見る」を `Task.today_date` へ保存しない。**
 
