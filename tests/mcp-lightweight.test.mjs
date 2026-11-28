@@ -92,7 +92,7 @@ test("toolsets filter without capabilities, report reasons and never override re
   const meta = await connect(t, { readOnly: false, toolsets: "core,meta" });
   assert.equal(
     (await meta.callTool({ name: "tasken.get_capabilities", arguments: {} })).structuredContent
-      .writes.task_work_report,
+      .writes.agent_work_record,
     false,
   );
 });
@@ -112,16 +112,17 @@ test("toolset parsing rejects invalid input instead of silently publishing all t
   }
 });
 
-// 旧名3道具と比べていた試験。旧名は外した（#755）ので、status から Core の action へ写すことだけを見る。
-test("report_work maps each status to the Core action without sending status", async (t) => {
+// 旧名3道具と比べていた試験。旧名は外した（#755）。task_id を付けても、作業報告の案ではなく
+// AI の作業の記録を書く（#755 束10b）。status の写し方と、task_id を task_ids に足すことを見る。
+test("report_work maps each status to the record status and links task_id as one of task_ids", async (t) => {
   const requests = [];
   const client = await connect(t, {
     readOnly: false,
     toolsets: "all,legacy",
     coreClient: {
-      proposeTaskWork: async (args) => {
+      recordAgentWork: async (args) => {
         requests.push(args);
-        return { status: "queued" };
+        return { status: "validated" };
       },
     },
   });
@@ -130,34 +131,33 @@ test("report_work maps each status to the Core action without sending status", a
       (await client.listTools()).tools.some(({ name }) => name === `tasken.${retired}`),
       false,
     );
-  for (const [status, action] of [
-    ["progress", "append_receipt"],
-    ["done", "report_done"],
-    ["blocked", "report_blocked"],
+  const taskId = randomUUID();
+  const otherTaskId = randomUUID();
+  for (const [status, recorded] of [
+    ["progress", "partial"],
+    ["done", "done"],
+    ["blocked", "blocked"],
   ]) {
     const args = {
-      task_id: randomUUID(),
-      expected_version: 2,
+      task_id: taskId,
+      task_ids: [otherTaskId, taskId],
       idempotency_key: `same-${status}`,
       caller: "test",
-      executor_label: "Codex",
-      work_attempt_id: randomUUID(),
-      report_sequence: 3,
-      reported_at: "2026-10-28T00:00:00.000Z",
-      completed_checklist_item_ids: ["checked-1"],
+      client_kind: "codex",
       dry_run: true,
-      ...(status === "blocked"
-        ? { blocker: "Need input", request_id: randomUUID(), needed_input: ["answer"] }
-        : { summary: "Verified", executor_kind: "ai_agent", verification: ["test passed"] }),
+      ...(status === "blocked" ? { blocker: "Need input" } : { summary: "Verified" }),
     };
     assert.equal(
       (await client.callTool({ name: "tasken.report_work", arguments: { ...args, status } }))
         .isError,
       undefined,
     );
-    assert.equal(requests.at(-1).action, action);
-    assert.equal(requests.at(-1).task_id, args.task_id);
-    assert.equal("status" in requests.at(-1), false);
+    const sent = requests.at(-1);
+    assert.equal(sent.status, recorded);
+    assert.equal(sent.summary, status === "blocked" ? "Need input" : "Verified");
+    assert.deepEqual(sent.task_ids, [taskId, otherTaskId]);
+    assert.equal("task_id" in sent, false);
+    assert.equal("action" in sent, false);
   }
 });
 
@@ -166,7 +166,7 @@ test("compact schemas retain meaning while SDK validation still returns field pa
   const client = await connect(t, {
     readOnly: false,
     coreClient: {
-      proposeTaskWork: async () => {
+      recordAgentWork: async () => {
         writes++;
         return {};
       },
@@ -175,27 +175,24 @@ test("compact schemas retain meaning while SDK validation still returns field pa
   const { tools } = await client.listTools();
   const report = tools.find(({ name }) => name === "tasken.report_work");
   assert.deepEqual(report.inputSchema.properties.status.enum, ["progress", "done", "blocked"]);
-  assert.equal(report.inputSchema.properties.work_attempt_id.format, "uuid");
-  assert.equal(report.inputSchema.properties.expected_version.minimum, undefined);
+  // 前の版の作業報告の案の欄（委任の作業単位・Taskの版）は、もう受けない。
+  for (const retired of ["work_attempt_id", "expected_version", "executor_label", "executor_kind"])
+    assert.equal(report.inputSchema.properties[retired], undefined, retired);
   assert.ok(report.inputSchema.required.includes("status"));
   const base = {
     status: "done",
     task_id: randomUUID(),
-    expected_version: 2,
     idempotency_key: "key",
     caller: "test",
-    executor_label: "Codex",
+    client_kind: "codex",
     summary: "ok",
-    executor_kind: "ai_agent",
   };
   for (const [patch, field] of [
-    [{ expected_version: -1 }, "expected_version"],
-    [{ expected_version: 1.5 }, "expected_version"],
     [{ idempotency_key: "x".repeat(201) }, "idempotency_key"],
-    [{ work_attempt_id: "bad" }, "work_attempt_id"],
     [{ summary: undefined }, "summary"],
-    [{ executor_kind: undefined }, "executor_kind"],
-    [{ status: "blocked" }, "blocker"],
+    [{ summary: "x".repeat(401) }, "summary"],
+    [{ client_kind: undefined }, "client_kind"],
+    [{ status: "blocked", summary: undefined }, "summary"],
     [{ status: "invalid" }, "status"],
   ]) {
     const result = await client.callTool({

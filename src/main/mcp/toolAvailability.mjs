@@ -15,7 +15,6 @@ import {
   TASKEN_CORE_LIST_PROPOSALS_CAPABILITY,
   TASKEN_CORE_PROPOSAL_STATUS_CAPABILITY,
   TASKEN_CORE_PROPOSE_CONTENT_CAPABILITY,
-  TASKEN_CORE_PROPOSE_TASK_WORK_CAPABILITY,
   TASKEN_CORE_RECORD_AGENT_WORK_CAPABILITY,
   TASKEN_CORE_RESOLVE_REPOSITORY_CONTEXT_CAPABILITY,
   TASKEN_CORE_SEARCH_ITEMS_CAPABILITY,
@@ -140,12 +139,11 @@ export const MCP_TOOL_REQUIREMENTS = Object.freeze({
     capability: TASKEN_CORE_LIST_PROPOSALS_CAPABILITY,
   },
   "tasken.get_capabilities": { toolset: "meta", access: "read", capability: null },
-  // AIの作業の記録（#751）と、task_idを付けた時の委任したTaskの作業報告の案。どちらかがあれば出す。
+  // AIの作業の記録（#751）。task_idを付けても、そのTaskを結び付けた記録になる（#755 束10b）。
   "tasken.report_work": {
     toolset: "write",
     access: "proposal",
     capability: TASKEN_CORE_RECORD_AGENT_WORK_CAPABILITY,
-    alternativeCapability: TASKEN_CORE_PROPOSE_TASK_WORK_CAPABILITY,
   },
   "tasken.propose_note": {
     toolset: "write",
@@ -229,8 +227,7 @@ export function mcpToolAvailability(capabilities, options = {}) {
     else if (
       Array.isArray(capabilities) &&
       requirement.capability &&
-      !advertised.has(requirement.capability) &&
-      !(requirement.alternativeCapability && advertised.has(requirement.alternativeCapability))
+      !advertised.has(requirement.capability)
     )
       reason = `missing_capability:${requirement.capability}`;
     else if (requirement.kind && !contentKindAllowed(profile, requirement.kind))
@@ -268,10 +265,7 @@ export function mcpToolAvailability(capabilities, options = {}) {
       note_images: canContent("note_create") && !["proposals", "create-only"].includes(profile),
       note_direct_images: tools["tasken.create_note"].available,
       note_edit: canContent("note_edit"),
-      task_work_report:
-        tools["tasken.report_work"].available &&
-        advertised.has(TASKEN_CORE_PROPOSE_TASK_WORK_CAPABILITY),
-      // AIの作業の記録（report_workをtask_id無しで呼ぶ）。案を通さずにすぐ残る。
+      // AIの作業の記録（report_work）。案を通さずにすぐ残る。
       agent_work_record:
         tools["tasken.report_work"].available &&
         advertised.has(TASKEN_CORE_RECORD_AGENT_WORK_CAPABILITY),

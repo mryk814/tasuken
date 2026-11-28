@@ -12,7 +12,6 @@ import { build } from "esbuild";
 
 import { ReadOnlyTaskenContext } from "./fixtures/legacyReadOnlyContext.mjs";
 import { queueMcpProposal, validateMcpProposalEnvelope } from "./fixtures/legacyProposalInbox.mjs";
-import { TaskenCoreClient, TaskenCoreClientError } from "../src/main/mcp/taskenCoreClient.mjs";
 import { taskWorkInboxGroups } from "../src/shared/contracts/task/public.ts";
 import { buildActivityEvent } from "../src/shared/activityEvent.mjs";
 
@@ -514,15 +513,40 @@ test("read-only MCP mode exposes context tools and no proposal or task-work writ
   }
 });
 
-test("task blocker workflow is callable over MCP and queues a reviewable append-only receipt proposal", async () => {
-  const root = fs.mkdtempSync(path.join(process.cwd(), ".tasken-task-blocked-stdio-"));
+// #755 束10b: task_id を付けた report_work は、そのTaskを結び付けたAIの作業の記録を1件書く。
+// 前の版の作業報告の案（task_work）は作らない。
+test("report_work with task_id writes one AI work record linked to the Task and no proposal", async () => {
+  const root = fs.mkdtempSync(path.join(process.cwd(), ".tasken-task-report-stdio-"));
   fs.chmodSync(root, 0o700);
   const inboxPath = path.join(root, "mcp-inbox");
   const database = new WorkspaceDatabase(path.join(root, "workspace.sqlite3"));
-  const host = new TaskenCoreHost({ userDataPath: root, ...createTaskenCore(database) });
+  database.loadWorkspace();
+  database.save("task", {
+    id: "task-1",
+    title: "リポジトリの資格情報を確かめる",
+    project_id: "theme-personal-default",
+    state: "todo",
+    priority: "normal",
+    requester: "self",
+  });
+  const taskBefore = database.get("task", "task-1");
+  const core = createTaskenCore(database);
+  // Desktopの配線（TaskenCoreRuntime）と同じに、AIの作業の記録の受け口を出す。
+  const host = new TaskenCoreHost({
+    userDataPath: root,
+    ...core,
+    recordAgentWork: { execute: (request) => core.recordAgentWork.record(request) },
+  });
   await host.start();
   const discovery = JSON.parse(fs.readFileSync(path.join(root, "tasken-core.json"), "utf8"));
-  const oversized = await fetch(`${discovery.origin}/v1/commands/propose-task-work`, {
+  // 案を作る受け口は無い。大きすぎる本文は、記録の受け口でも読む前に断る。
+  const removed = await fetch(`${discovery.origin}/v1/commands/propose-task-work`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${discovery.token}`, "content-type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  assert.equal(removed.status, 404);
+  const oversized = await fetch(`${discovery.origin}/v1/commands/record-agent-work`, {
     method: "POST",
     headers: { authorization: `Bearer ${discovery.token}`, "content-type": "application/json" },
     body: JSON.stringify({ padding: "x".repeat(64 * 1024) }),
@@ -535,13 +559,21 @@ test("task blocker workflow is callable over MCP and queues a reviewable append-
     env: { ...process.env, TASKEN_USER_DATA_DIR: root, TASKEN_MCP_INBOX_PATH: inboxPath },
     stderr: "pipe",
   });
-  const client = new Client({ name: "tasken-task-blocked-test", version: "1.0.0" });
+  const client = new Client({ name: "tasken-task-report-test", version: "1.0.0" });
+  const report = {
+    status: "blocked",
+    task_id: "task-1",
+    idempotency_key: "session-1-blocked-1",
+    caller: "Codex",
+    client_kind: "codex",
+    source_session: "session-1",
+    blocker: "Repository credential is unavailable.",
+    remaining: ["Provide repository access"],
+  };
   try {
     await client.connect(transport);
     const names = new Set((await client.listTools()).tools.map((tool) => tool.name));
-    for (const name of ["tasken.report_work"]) {
-      assert.equal(names.has(name), true);
-    }
+    assert.equal(names.has("tasken.report_work"), true);
     // 開始（start_task_work）は#755 束10aで外した。一覧にも、使えない道具の報告にも出ない。
     assert.equal(names.has("tasken.start_task_work"), false);
     const capabilities = await client.callTool({ name: "tasken.get_capabilities", arguments: {} });
@@ -552,112 +584,51 @@ test("task blocker workflow is callable over MCP and queues a reviewable append-
       ),
       false,
     );
-    assert.equal(capabilities.structuredContent.writes.task_work_report, true);
-    const result = await client.callTool({
-      name: "tasken.report_work",
-      arguments: {
-        status: "blocked",
-        task_id: "task-1",
-        expected_version: 4,
-        idempotency_key: "session-1-blocked-1",
-        caller: "Codex",
-        source_session: "session-1",
-        repository_context: {
-          repository_context_id: "repo-1",
-          provider: "github",
-          repository_slug: "mryk814/tasuken",
-          branch: "codex/issue-279-task-context",
-        },
-        executor_label: "Codex",
-        blocker: "Repository credential is unavailable.",
-        attempted_work: ["Inspected repository configuration"],
-        needed_input: ["Provide repository access"],
-        retained_artifacts: ["diagnostic log"],
-      },
-    });
-    assert.equal(result.isError, undefined, JSON.stringify(result));
-    assert.equal("inbox_path" in result.structuredContent, false);
-    assert.equal(fs.existsSync(inboxPath), false);
-    const proposal = database.get("ai_proposal", result.structuredContent.proposal_id);
-    assert.ok(proposal);
-    const report = proposal.payload.task_work[0];
-    assert.equal(report.action, "report_blocked");
-    assert.equal(report.summary, "Repository credential is unavailable.");
-    assert.deepEqual(report.repository_context, {
-      repository_context_id: "repo-1",
-      provider: "github",
-      repository_slug: "mryk814/tasuken",
-      branch: "codex/issue-279-task-context",
-    });
-    assert.equal(proposal.request.idempotency_key, "session-1-blocked-1");
-    assert.deepEqual(proposal.request.actor, { kind: "ai_agent" });
-    assert.equal(proposal.request.source, "mcp");
-    const persistedRow = database.db
-      .prepare(
-        "SELECT entity_type, version, data_json FROM entities WHERE entity_type = ? AND id = ?",
-      )
-      .get("ai_proposal", proposal.id);
-    assert.equal(persistedRow.entity_type, "ai_proposal");
-    assert.equal(persistedRow.version, 1);
-    assert.equal(JSON.parse(persistedRow.data_json).status, "pending");
+    assert.equal(capabilities.structuredContent.writes.agent_work_record, true);
+    assert.equal("task_work_report" in capabilities.structuredContent.writes, false);
 
-    const duplicate = await client.callTool({
-      name: "tasken.report_work",
-      arguments: {
-        status: "blocked",
-        task_id: "task-1",
-        expected_version: 4,
-        idempotency_key: "session-1-blocked-1",
-        caller: "Codex",
-        source_session: "session-1",
-        repository_context: {
-          repository_context_id: "repo-1",
-          provider: "github",
-          repository_slug: "mryk814/tasuken",
-          branch: "codex/issue-279-task-context",
-        },
-        executor_label: "Codex",
-        blocker: "Repository credential is unavailable.",
-        attempted_work: ["Inspected repository configuration"],
-        needed_input: ["Provide repository access"],
-        retained_artifacts: ["diagnostic log"],
-      },
-    });
+    const result = await client.callTool({ name: "tasken.report_work", arguments: report });
+    assert.equal(result.isError, undefined, JSON.stringify(result));
+    assert.equal(result.structuredContent.status, "recorded");
+    assert.equal(database.list("ai_proposal").length, 0, "作業報告の案を作らない");
+    assert.equal(fs.existsSync(inboxPath), false);
+    const record = database.get("agent_work_record", result.structuredContent.id);
+    assert.ok(record);
+    assert.deepEqual(record.task_ids, ["task-1"]);
+    assert.equal(record.status, "blocked");
+    assert.equal(record.summary, "Repository credential is unavailable.");
+    assert.deepEqual(record.remaining, ["Provide repository access"]);
+    assert.equal(record.written_by, "Codex");
+    assert.equal(record.basis, "ai_report");
+    // Taskそのものには触らない（work_stateも書かない）。
+    assert.deepEqual(database.get("task", "task-1"), taskBefore);
+
+    const duplicate = await client.callTool({ name: "tasken.report_work", arguments: report });
     assert.equal(duplicate.structuredContent.status, "duplicate");
-    assert.equal(duplicate.structuredContent.proposal_id, proposal.id);
-    assert.equal(database.list("ai_proposal").length, 1);
+    assert.equal(duplicate.structuredContent.id, record.id);
+    assert.equal(database.list("agent_work_record").length, 1);
 
     const conflict = await client.callTool({
       name: "tasken.report_work",
-      arguments: {
-        status: "blocked",
-        task_id: "task-1",
-        expected_version: 4,
-        idempotency_key: "session-1-blocked-1",
-        caller: "Codex",
-        executor_label: "Codex",
-        blocker: "Different content for the same key.",
-      },
+      arguments: { ...report, blocker: "Different content for the same key." },
     });
     assert.equal(conflict.isError, true);
     assert.equal(conflict.structuredContent.error.code, "IDEMPOTENCY_CONFLICT");
-    assert.equal(database.list("ai_proposal").length, 1);
-    const rejected = await client.callTool({
+
+    // task_id と task_ids は1つの結び付けにまとまる。無いTaskは書く前に断る。
+    const missing = await client.callTool({
       name: "tasken.report_work",
       arguments: {
-        status: "blocked",
-        task_id: "task-1",
-        expected_version: 4,
-        idempotency_key: "session-1-blocked-private-path",
-        caller: "Codex",
-        executor_label: "Codex",
-        blocker: "Unsafe context should be rejected.",
-        repository_context: { repository_context_id: "repo-1", cwd: "C:/private/tasuken" },
+        ...report,
+        idempotency_key: "session-1-missing-task",
+        task_id: "task-missing",
+        ended_at: new Date().toISOString(),
       },
     });
-    assert.equal(rejected.isError, true);
-    assert.equal(database.list("ai_proposal").length, 1);
-    assert.equal(fs.existsSync(inboxPath), false);
+    assert.equal(missing.isError, true);
+    assert.equal(missing.structuredContent.error.code, "INVALID_REFERENCE");
+    assert.equal(database.list("agent_work_record").length, 1);
+    assert.equal(database.list("ai_proposal").length, 0);
   } finally {
     try {
       await client.close();
@@ -954,143 +925,36 @@ test("Agent Session: 読む道具は古い会話を読み、書く道具は MCP 
   }
 });
 
-test("Core task-work idempotency binds actor/source identity and survives host restart", async () => {
-  const root = fs.mkdtempSync(path.join(process.cwd(), ".tasken-task-work-identity-"));
-  fs.chmodSync(root, 0o700);
-  const database = new WorkspaceDatabase(path.join(root, "workspace.sqlite3"));
-  let host = null;
-  const startHost = async () => {
-    host = new TaskenCoreHost({ userDataPath: root, ...createTaskenCore(database) });
-    await host.start();
-    return new TaskenCoreClient({ discoveryPath: path.join(root, "tasken-core.json") });
-  };
-  const request = {
-    action: "start",
-    task_id: "task-identity",
-    expected_version: 3,
-    idempotency_key: "identity-start-1",
-    caller: "Codex",
-    actor: { kind: "ai_agent", id: "agent-a" },
+// 案を作る道は #755 束10b で外した。前の版で届いた報告の案は、同じTaskへ1つの束として並ぶ。
+test("stored follow-up reports for the same Task stay in one group", () => {
+  const proposal = (id, action, reportedAt) => ({
+    id,
+    status: "pending",
     source: "mcp",
-    source_session: "session-a",
-    source_app: "identity-fixture",
-  };
-  try {
-    let coreClient = await startHost();
-    const first = await coreClient.proposeTaskWork(request);
-    assert.equal(first.status, "queued");
-    assert.equal((await coreClient.proposeTaskWork(request)).status, "duplicate");
-    assert.equal(database.list("ai_proposal").length, 1);
-
-    await host.stop();
-    host = null;
-    coreClient = await startHost();
-    assert.equal((await coreClient.proposeTaskWork(request)).status, "duplicate");
-
-    await assert.rejects(
-      coreClient.proposeTaskWork({ ...request, actor: { kind: "ai_agent", id: "agent-b" } }),
-      (error) => error instanceof TaskenCoreClientError && error.code === "IDEMPOTENCY_CONFLICT",
-    );
-
-    const persisted = database.get("ai_proposal", first.proposal_id);
-    database.save("ai_proposal", {
-      ...persisted,
-      request: { ...persisted.request, source: "system" },
-    });
-    await assert.rejects(
-      coreClient.proposeTaskWork(request),
-      (error) => error instanceof TaskenCoreClientError && error.code === "IDEMPOTENCY_CONFLICT",
-    );
-    assert.equal(database.list("ai_proposal").length, 1);
-    assert.equal(fs.existsSync(path.join(root, "mcp-inbox")), false);
-  } finally {
-    try {
-      await host?.stop();
-    } finally {
-      database.db.close();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  }
-});
-
-test("follow-up reports with new keys stack onto the same Task instead of conflicting", async () => {
-  const root = fs.mkdtempSync(path.join(process.cwd(), ".tasken-task-work-stack-"));
-  fs.chmodSync(root, 0o700);
-  const database = new WorkspaceDatabase(path.join(root, "workspace.sqlite3"));
-  let host = null;
-  const startHost = async () => {
-    host = new TaskenCoreHost({ userDataPath: root, ...createTaskenCore(database) });
-    await host.start();
-    return new TaskenCoreClient({ discoveryPath: path.join(root, "tasken-core.json") });
-  };
-  const base = {
-    task_id: "task-stack",
-    expected_version: 3,
-    caller: "Codex",
-    actor: { kind: "ai_agent", id: "agent-a" },
-    source: "mcp",
-    source_session: "session-a",
     source_app: "stack-fixture",
-    executor_kind: "ai_agent",
-    executor_label: "Codex",
-  };
-  try {
-    const coreClient = await startHost();
-    const done = await coreClient.proposeTaskWork({
-      ...base,
-      action: "report_done",
-      idempotency_key: "stack-done-1",
-      summary: "完了報告",
-      reported_at: "2026-09-09T02:00:00.000Z",
-    });
-    assert.equal(done.status, "queued");
-    const followUp = await coreClient.proposeTaskWork({
-      ...base,
-      action: "append_receipt",
-      idempotency_key: "stack-append-1",
-      summary: "追報告",
-      reported_at: "2026-09-09T03:00:00.000Z",
-    });
-    assert.equal(followUp.status, "queued");
-    const pending = database.list("ai_proposal").filter((item) => item.status === "pending");
-    assert.equal(pending.length, 2);
-    const groups = taskWorkInboxGroups(pending);
-    assert.equal(groups.length, 1);
-    assert.deepEqual(
-      groups[0].reports.map((item) => item.id).sort(),
-      [done.proposal_id, followUp.proposal_id].sort(),
-    );
-    assert.equal(groups[0].latest.id, done.proposal_id);
-    assert.equal(
-      (
-        await coreClient.proposeTaskWork({
-          ...base,
-          action: "report_done",
-          idempotency_key: "stack-done-1",
-          summary: "完了報告",
-          reported_at: "2026-09-09T02:00:00.000Z",
-        })
-      ).status,
-      "duplicate",
-    );
-    await assert.rejects(
-      coreClient.proposeTaskWork({
-        ...base,
-        action: "report_done",
-        idempotency_key: "stack-done-1",
-        summary: "書き換え",
-        reported_at: "2026-09-09T04:00:00.000Z",
-      }),
-      (error) => error instanceof TaskenCoreClientError && error.code === "IDEMPOTENCY_CONFLICT",
-    );
-  } finally {
-    try {
-      await host?.stop();
-    } finally {
-      database.db.close();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  }
+    payload_type: "task_work",
+    payload: {
+      task_work: [
+        {
+          action,
+          task_id: "task-stack",
+          expected_version: 3,
+          caller: "Codex",
+          summary: action === "report_done" ? "完了報告" : "追報告",
+          reported_at: reportedAt,
+        },
+      ],
+    },
+  });
+  const done = proposal("proposal-done", "report_done", "2026-09-09T02:00:00.000Z");
+  const followUp = proposal("proposal-append", "append_receipt", "2026-09-09T03:00:00.000Z");
+  const groups = taskWorkInboxGroups([followUp, done]);
+  assert.equal(groups.length, 1);
+  assert.deepEqual(
+    groups[0].reports.map((item) => item.id),
+    [done.id, followUp.id],
+  );
+  assert.equal(groups[0].latest.id, done.id);
 });
 
 test("get_task_context surfaces human replies with their question and work attempt IDs (#597)", () => {

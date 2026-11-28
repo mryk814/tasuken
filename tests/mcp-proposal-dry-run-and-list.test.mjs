@@ -42,7 +42,13 @@ async function withMcp(run) {
       { id: "note-dry", title: "Dry run note", body_markdown: "本文。", project_id: "theme-dry" },
     ],
   });
-  const host = new TaskenCoreHost({ userDataPath: root, ...createTaskenCore(database) });
+  const core = createTaskenCore(database);
+  // Desktopの配線（TaskenCoreRuntime）と同じに、AIの作業の記録の受け口を出す。
+  const host = new TaskenCoreHost({
+    userDataPath: root,
+    ...core,
+    recordAgentWork: { execute: (request) => core.recordAgentWork.record(request) },
+  });
   await host.start();
   const coreClient = new TaskenCoreClient({ discoveryPath: path.join(root, "tasken-core.json") });
   const server = createTaskenMcpServer({
@@ -65,63 +71,35 @@ async function withMcp(run) {
   }
 }
 
-test("dry_run validates proposals without saving them and reports version drift", async () => {
+test("dry_run validates writes without saving them and reports version drift", async () => {
   await withMcp(async ({ client, database }) => {
-    const taskVersion = database.get("task", "task-dry").version;
+    // task_id を付けた report_work は AI の作業の記録を書く（#755 束10b）。dry_run は保存しない。
     const report = {
       task_id: "task-dry",
-      expected_version: taskVersion + 1,
       idempotency_key: "dry-run-report",
       caller: "dry run test",
       source_app: "dry-run-test",
-      executor_kind: "ai_agent",
-      executor_label: "dry run test",
+      client_kind: "codex",
       summary: "検証だけを行う。",
     };
     const preview = await client.callTool({
       name: "tasken.report_work",
-      arguments: {
-        status: "done",
-        ...report,
-        dry_run: true,
-      },
+      arguments: { status: "done", ...report, dry_run: true },
     });
     assert.equal(preview.isError, undefined, JSON.stringify(preview));
     assert.equal(preview.structuredContent.status, "validated");
-    assert.equal(preview.structuredContent.dry_run, true);
-    assert.equal(preview.structuredContent.would_status, "queued");
-    assert.deepEqual(
-      preview.structuredContent.checks.map(({ code, ok }) => ({ code, ok })),
-      [
-        { code: "task_found", ok: true },
-        { code: "expected_version_current", ok: false },
-      ],
-    );
-    assert.equal(database.list("ai_proposal").length, 0, "dry_runは保存しない");
+    assert.deepEqual(preview.structuredContent.record.task_ids, ["task-dry"]);
+    assert.equal(database.list("agent_work_record").length, 0, "dry_runは保存しない");
 
-    // 本送信は同じkeyで同じProposal IDになり、その後のdry_runは重複と見積もる。
+    // 本送信は同じkeyで同じ記録IDになる。案は作らない。
     const sent = await client.callTool({
       name: "tasken.report_work",
-      arguments: {
-        status: "done",
-        ...report,
-        expected_version: taskVersion,
-      },
+      arguments: { status: "done", ...report },
     });
-    assert.equal(sent.structuredContent.status, "queued");
-    assert.equal(sent.structuredContent.proposal_id, preview.structuredContent.proposal_id);
-    const again = await client.callTool({
-      name: "tasken.report_work",
-      arguments: {
-        status: "done",
-        ...report,
-        expected_version: taskVersion,
-        dry_run: true,
-      },
-    });
-    assert.equal(again.structuredContent.would_status, "duplicate");
-    assert.equal(database.list("ai_proposal").length, 1);
-
+    assert.equal(sent.structuredContent.status, "recorded");
+    assert.equal(sent.structuredContent.id, preview.structuredContent.id);
+    assert.equal(database.list("agent_work_record").length, 1);
+    assert.equal(database.list("ai_proposal").length, 0);
     const noteVersion = database.get("note", "note-dry").version;
     const edit = await client.callTool({
       name: "tasken.propose_note_edit",
@@ -149,7 +127,7 @@ test("dry_run validates proposals without saving them and reports version drift"
       arguments: { topic: "insight", body: ["保存しない投稿。"], dry_run: true },
     });
     assert.equal(feed.structuredContent.status, "validated");
-    assert.equal(database.list("ai_proposal").length, 1, "dry_runの読み物もFeedへ出さない");
+    assert.equal(database.list("ai_proposal").length, 0, "dry_runの読み物もFeedへ出さない");
   });
 });
 

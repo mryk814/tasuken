@@ -23,7 +23,7 @@ const { startTaskenMcpHttpServer, parseHttpClients } = await import(
 const token = randomBytes(32).toString("base64url");
 const otherToken = randomBytes(32).toString("base64url");
 const starterToken = randomBytes(32).toString("base64url");
-const proposalCapabilities = ["propose_repository_task", "propose_content", "propose_task_work"];
+const proposalCapabilities = ["propose_repository_task", "propose_content", "agent_work.record"];
 
 async function fixture(t, options = {}) {
   const coreClient = {
@@ -88,7 +88,7 @@ test("HTTP clients have independent toolsets, with environment fallback and a re
   assert.equal((await reader.listTools()).tools.length, 6);
   assert.equal((await writer.listTools()).tools.length, 7);
   const result = await writer.callTool({ name: "tasken.get_capabilities", arguments: {} });
-  assert.equal(result.structuredContent.writes.task_work_report, false);
+  assert.equal(result.structuredContent.writes.agent_work_record, false);
   assert.deepEqual(result.structuredContent.bridge.toolsets, ["core", "meta"]);
   assert.equal(
     result.structuredContent.unavailable_tools.find(({ name }) => name === "tasken.report_work")
@@ -604,7 +604,7 @@ test("writes record the verified client as caller and http:<client> as source_ap
         requests.push(request);
         return { proposal_id: "p1" };
       },
-      proposeTaskWork: async (request) => {
+      recordAgentWork: async (request) => {
         requests.push(request);
         return { proposal_id: "p2" };
       },
@@ -626,12 +626,10 @@ test("writes record the verified client as caller and http:<client> as source_ap
   // callerが必須のtoolは、/api/v1では本文に書かなくても通る。/mcpでは何か入れて送ればbridgeが上書きする。
   const report = {
     task_id: "t",
-    expected_version: 1,
     idempotency_key: "k2",
     status: "progress",
     summary: "s",
-    executor_kind: "ai_agent",
-    executor_label: "bot",
+    client_kind: "codex",
   };
   const reported = await api(url, "report_work", report, otherToken);
   assert.equal(reported.status, 200, JSON.stringify(reported.body));

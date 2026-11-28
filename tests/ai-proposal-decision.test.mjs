@@ -9,6 +9,7 @@ import test, { after } from "node:test";
 import { build } from "esbuild";
 import { WorkspaceDatabase } from "../src/main/repositories/workspaceRepository.mjs";
 import { TaskenCoreClient } from "../src/main/mcp/taskenCoreClient.mjs";
+import { seedLegacyTaskWorkProposal } from "./helpers/legacyTaskWorkProposal.mjs";
 
 const bundles = fs.mkdtempSync(path.join(process.cwd(), ".ai-proposal-decision-test-"));
 after(() => fs.rmSync(bundles, { recursive: true, force: true }));
@@ -115,23 +116,15 @@ async function reportedTask(db, core, action = "report_done") {
     work_started_at: new Date().toISOString(),
     work_attempt_id: "6a1b8d2e-3c4f-4a5b-8c6d-7e8f9a0b1c2d",
   });
-  const report = await core.proposeTaskWork({
-    task_id: "task-report",
-    expected_version: started.version,
-    idempotency_key: "report-done",
-    caller: "Claude Code",
-    executor_kind: "ai_agent",
-    executor_label: "Claude Code",
-    ...(action === "report_blocked"
-      ? { blocker: "原本の場所が分からない" }
-      : { summary: "誤字を3か所直した" }),
-    work_attempt_id: "6a1b8d2e-3c4f-4a5b-8c6d-7e8f9a0b1c2d",
+  // 作業報告の案を作る道（report_work の task_id）は #755 束10b で外した。前の版の案として置く。
+  return seedLegacyTaskWorkProposal(db, {
+    taskId: "task-report",
+    expectedVersion: started.version,
     action,
-    actor: { kind: "ai_agent" },
-    source: "mcp",
-    source_app: "claude-code",
+    key: "report-done",
+    summary: action === "report_blocked" ? "原本の場所が分からない" : "誤字を3か所直した",
+    entry: { work_attempt_id: "6a1b8d2e-3c4f-4a5b-8c6d-7e8f9a0b1c2d" },
   });
-  return db.get("ai_proposal", report.proposal_id);
 }
 
 test("作業報告を本人の言葉で採用し、Taskも完了にする。本人の言葉が無ければ受けない", async (t) => {

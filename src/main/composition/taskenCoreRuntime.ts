@@ -271,9 +271,6 @@ export class TaskenCoreRuntime {
             proposeContent: restrictsProposals
               ? restrictContentProposals(core.proposeContent)
               : core.proposeContent,
-            // Task作業報告もProposalであり、正式データは人の採用まで変わらない。
-            // 提案受付を公開する配備では、作業報告も同じPreview/採用の境界へ合流させる。
-            proposeTaskWork: core.proposeTaskWork,
             // AIの作業（#751）は、本人の記録を作らず変えない1件だけを案を通さずに書く。
             // 案を送れる配備なら書ける（DesktopもNASも同じ。AGENTS.md）。
             recordAgentWork: { execute: (request) => core.recordAgentWork.record(request) },

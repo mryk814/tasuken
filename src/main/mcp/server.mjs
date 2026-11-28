@@ -737,43 +737,12 @@ export function createTaskenMcpServer(options = {}) {
 
   if (readOnly) return filterAvailableTools();
 
-  const workItemList = z.array(z.string().trim().min(1).max(1000)).max(100).optional();
-  const externalReferenceInput = z
-    .object({
-      kind: z.enum([
-        "issue",
-        "pull_request",
-        "merge_request",
-        "commit",
-        "branch",
-        "file",
-        "pipeline",
-        "other",
-      ]),
-      provider: z.string().trim().max(120).optional(),
-      display_label: z.string().trim().min(1).max(200),
-      url: z
-        .string()
-        .trim()
-        .url()
-        .refine((value) => {
-          try {
-            const parsed = new URL(value);
-            return parsed.protocol === "https:" && !parsed.username && !parsed.password;
-          } catch {
-            return false;
-          }
-        }, "HTTPS URL without credentialsが必要です。"),
-      external_id: z.string().trim().max(200).optional(),
-    })
-    .strict();
-  const externalReferenceList = z.array(externalReferenceInput).max(100).optional();
   const optionalTimestamp = z
     .string()
     .trim()
     .refine((value) => !Number.isNaN(Date.parse(value)), "ISO 8601 timestampが必要です。")
     .optional();
-  const taskWorkRepositoryContextSchema = z
+  const proposalRepositoryContextSchema = z
     .object({
       repository_context_id: z.string().trim().min(1).max(200).optional(),
       provider: z
@@ -796,36 +765,6 @@ export function createTaskenMcpServer(options = {}) {
     })
     .strict()
     .optional();
-  const taskWorkBase = {
-    task_id: z.string().trim().min(1).max(200),
-    expected_version: z.number().int().nonnegative(),
-    idempotency_key: z.string().trim().min(1).max(200),
-    caller: z.string().trim().min(1).max(200),
-    source_session: z.string().trim().min(1).max(200).optional(),
-    repository_context: taskWorkRepositoryContextSchema,
-    source_app: z.string().trim().min(1).max(120).optional(),
-    work_attempt_id: z
-      .string()
-      .trim()
-      .uuid()
-      .optional()
-      .describe("Delegation UUID; reuse for reports/retries; new UUID after human re-delegation."),
-    report_sequence: z
-      .number()
-      .int()
-      .nonnegative()
-      .max(100000)
-      .optional()
-      .describe("Monotonic order within work_attempt_id; protects against late delivery."),
-  };
-  const queueTaskWork = (args, action) =>
-    coreClient.proposeTaskWork({
-      ...args,
-      action,
-      actor: { kind: "ai_agent" },
-      source: "mcp",
-      source_app: sourceApp(args),
-    });
   const contentProposalIdentity = {
     idempotency_key: z
       .string()
@@ -843,7 +782,7 @@ export function createTaskenMcpServer(options = {}) {
   };
   const contentProposalBase = {
     ...contentProposalIdentity,
-    repository_context: taskWorkRepositoryContextSchema,
+    repository_context: proposalRepositoryContextSchema,
   };
   const queueContent = async (args, kind) => {
     // 画像はProposal IDから決まる保存先へ先に置く。再試行で同じ画像を指せるよう、
@@ -890,49 +829,6 @@ export function createTaskenMcpServer(options = {}) {
     });
   };
 
-  const receiptProposalSchema = {
-    ...taskWorkBase,
-    executor_kind: z.enum(["self", "human", "ai_agent", "external", "unknown"]),
-    executor_label: z.string().trim().min(1).max(200),
-    summary: z.string().trim().min(1).max(10000),
-    completed_items: workItemList,
-    completed_checklist_item_ids: z
-      .array(z.string().trim().min(1).max(200))
-      .max(100)
-      .optional()
-      .describe(
-        "Verified checklist IDs from get_task_context; adoption requires the exact expected_version.",
-      ),
-    changed_or_created_items: workItemList,
-    verification: workItemList,
-    remaining_work: workItemList,
-    external_references: externalReferenceList,
-    reported_at: optionalTimestamp,
-    provider: z.string().trim().max(120).optional(),
-    model: z.string().trim().max(200).optional(),
-    dry_run: dryRun,
-  };
-  const blockedProposalSchema = {
-    ...taskWorkBase,
-    executor_kind: z.enum(["self", "human", "ai_agent", "external", "unknown"]).optional(),
-    executor_label: z.string().trim().min(1).max(200),
-    blocker: z.string().trim().min(1).max(10000),
-    request_id: z
-      .string()
-      .trim()
-      .uuid()
-      .optional()
-      .describe("Stable UUID for this human question; new UUID for a different question."),
-    attempted_work: workItemList,
-    completed_checklist_item_ids: receiptProposalSchema.completed_checklist_item_ids,
-    needed_input: workItemList,
-    retained_artifacts: workItemList,
-    external_references: externalReferenceList,
-    reported_at: optionalTimestamp,
-    provider: z.string().trim().max(120).optional(),
-    model: z.string().trim().max(200).optional(),
-    dry_run: dryRun,
-  };
   // AIの作業（#751）の欄。上限はCoreの契約と同じ値で、超えたら切り詰めずに断る。
   const limits = AGENT_WORK_RECORD_LIMITS;
   const shortLine = (max) => z.string().trim().min(1).max(max);
@@ -958,38 +854,36 @@ export function createTaskenMcpServer(options = {}) {
     repository_context_ids: z.array(shortLine(200)).max(limits.ids).optional(),
     cwd: shortLine(2000).optional().describe("Resolved to a registered repository; never stored."),
   };
+  /**
+   * task_idは、その作業が扱ったTaskをtask_idsへ足すだけ（#755 束10b）。前の版の、委任したTaskの
+   * 作業報告の案（task_work）は作らない。どちらの形でも、AIの作業の記録を1件書く。
+   */
   const workReportSchema = z
     .object({
-      ...receiptProposalSchema,
-      ...blockedProposalSchema,
       ...agentWorkFields,
-      task_id: taskWorkBase.task_id
+      idempotency_key: shortLine(200),
+      caller: shortLine(200),
+      source_session: shortLine(200).optional(),
+      source_app: shortLine(120).optional(),
+      task_id: shortLine(200)
         .optional()
-        .describe("Only for a Task delegated to you: queues its work report for adoption."),
-      expected_version: taskWorkBase.expected_version.optional(),
-      executor_label: receiptProposalSchema.executor_label.optional(),
+        .describe("The Task this work was about; same as listing it in task_ids."),
       status: z.enum(["progress", "done", "blocked"]),
-      summary: receiptProposalSchema.summary.optional(),
-      blocker: blockedProposalSchema.blocker.optional(),
+      summary: shortLine(limits.summary).optional(),
+      blocker: shortLine(limits.summary).optional().describe("For blocked: what stopped you."),
+      dry_run: dryRun,
     })
     .superRefine((args, context) => {
-      // task_idを付けた時だけ、委任したTaskの作業報告の案（従来の形）。入口の start_task_work は束10aで外した。この形を外すのは束10b。
-      const required =
-        args.task_id === undefined
-          ? ["client_kind", ...(args.status === "blocked" && args.blocker ? [] : ["summary"])]
-          : [
-              "expected_version",
-              "executor_label",
-              ...(args.status === "blocked" ? ["blocker"] : ["summary", "executor_kind"]),
-            ];
+      const required = [
+        "client_kind",
+        ...(args.status === "blocked" && args.blocker ? [] : ["summary"]),
+      ];
       for (const field of required) {
         if (args[field] === undefined)
           context.addIssue({
             code: "custom",
             path: [field],
-            message: `${field} is required for status=${args.status}${
-              args.task_id === undefined ? "" : " with task_id"
-            }`,
+            message: `${field} is required for status=${args.status}`,
           });
       }
     });
@@ -997,15 +891,18 @@ export function createTaskenMcpServer(options = {}) {
    * AIの作業を1件書く。本人の記録（Task・Note・Theme）には触らない。書き手はcaller（HTTPは検証済みの
    * client名）で、Coreが記録に固定する。statusのprogressは「途中」（partial）として残す。
    */
-  const recordAgentWork = (args) =>
-    coreClient.recordAgentWork({
+  const recordAgentWork = (args) => {
+    const taskIds = [
+      ...new Set([...(args.task_id ? [args.task_id] : []), ...(args.task_ids || [])]),
+    ];
+    return coreClient.recordAgentWork({
       idempotency_key: args.idempotency_key,
       caller: args.caller,
       source_app: sourceApp(args),
       ...(args.source_session ? { source_session: args.source_session } : {}),
       client_kind: args.client_kind,
       ...(args.client_label ? { client_label: args.client_label } : {}),
-      ...((args.model_label ?? args.model) ? { model_label: args.model_label ?? args.model } : {}),
+      ...(args.model_label ? { model_label: args.model_label } : {}),
       ...(args.started_at ? { started_at: new Date(args.started_at).toISOString() } : {}),
       ...(args.ended_at ? { ended_at: new Date(args.ended_at).toISOString() } : {}),
       status: args.status === "progress" ? "partial" : args.status,
@@ -1016,31 +913,23 @@ export function createTaskenMcpServer(options = {}) {
       ...(args.remaining ? { remaining: args.remaining } : {}),
       ...(args.notice ? { notice: args.notice } : {}),
       ...(args.theme_ids ? { theme_ids: args.theme_ids } : {}),
-      ...(args.task_ids ? { task_ids: args.task_ids } : {}),
+      ...(taskIds.length ? { task_ids: taskIds } : {}),
       ...(args.repository_context_ids
         ? { repository_context_ids: args.repository_context_ids }
         : {}),
       ...(args.cwd ? { cwd: args.cwd } : {}),
       ...(args.dry_run ? { dry_run: true } : {}),
     });
+  };
   server.registerTool(
     "tasken.report_work",
     {
       description:
-        "Record what you did this session, once at the end: saved at once, never changes Tasks. With task_id (a Task delegated to you) it queues that Task's report for adoption; see tasken://guide/work_report.",
+        "Record what you did this session, once at the end: saved at once, never changes Tasks; task_id links the Task it was about. See tasken://guide/work_report.",
       inputSchema: workReportSchema,
       annotations: PROPOSAL_ANNOTATIONS,
     },
-    withCoreClient((args) => {
-      if (args.task_id === undefined) return recordAgentWork(args);
-      const actions = {
-        progress: "append_receipt",
-        done: "report_done",
-        blocked: "report_blocked",
-      };
-      const schema = args.status === "blocked" ? blockedProposalSchema : receiptProposalSchema;
-      return queueTaskWork(z.object(schema).parse(args), actions[args.status]);
-    }),
+    withCoreClient(recordAgentWork),
   );
 
   const creationTools = {

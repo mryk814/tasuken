@@ -8,7 +8,6 @@ import {
   FeedContextQueryService,
   ItemQueryService,
   KnowledgeQueryService,
-  ProposeTaskWorkService,
   ProposeAgentSessionService,
   ProposeRepositoryTaskService,
   ProposeContentService,
@@ -184,9 +183,6 @@ export function createTaskenCore(
     listProposals: { execute: proposalStatus.list.bind(proposalStatus) },
     exportAiContext,
     recordAgentWork,
-    proposeTaskWork: new ProposeTaskWorkService(
-      new WorkspaceAiProposalWriteAdapter(persistence, options.onProposalCommitted),
-    ),
     // 古い hooks が送ってくる終わった会話は、AI の作業 1 件に畳んで書く（#751）。
     proposeAgentSession: new ProposeAgentSessionService((session) => {
       const result = recordAgentWork.foldSession(session);

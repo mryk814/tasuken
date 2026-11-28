@@ -330,11 +330,7 @@ test("Headless replicaが受けたProposalはDesktopへ届き、採否はreplica
       // replicaのCoreへ書き込む。MCP bridgeのread-only指定を付けない場合の経路。
       client = await connectMcp(replicaUserData);
       const inspected = await new TaskenCoreClient({ userDataPath: replicaUserData }).inspect();
-      for (const capability of [
-        "propose_content",
-        "propose_repository_task",
-        "propose_task_work",
-      ]) {
+      for (const capability of ["propose_content", "propose_repository_task"]) {
         assert.ok(inspected.capabilities.includes(capability), capability);
       }
       for (const capability of ["task.command", "propose_agent_session"]) {
@@ -408,7 +404,9 @@ test("Headless replicaが受けたProposalはDesktopへ届き、採否はreplica
   }
 });
 
-test("replicaが受けたTask作業報告はDesktopの採用でWork Receiptになり、採否がreplicaへ戻る", async (t) => {
+// #755 束10b: task_id を付けた report_work は、replica でも作業報告の案を作らず、Taskを結び付けた
+// AIの作業の記録を1件書く。記録は同期でDesktopへ届き、Taskは変わらない。
+test("replicaが受けたtask_id付きの作業の記録はDesktopへ届き、案もTaskの変更も作らない", async (t) => {
   const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "tasken-headless-taskwork-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const shared = path.join(root, "shared");
@@ -422,110 +420,52 @@ test("replicaが受けたTask作業報告はDesktopの採用でWork Receiptに�
     path.join(hostUserData, "attachments", "markdown-images"),
     path.join(hostUserData, "attachments", "capture-images"),
   );
-  const application = new ApplicationCommandService(host);
   let client;
-  let proposalId;
   try {
     bootstrapWorkspace(host);
     await hostSync.configure(shared);
+    const taskBefore = host.get("task", "task-headless");
     const handle = await startTaskenHeadlessCore({
       userDataPath: replicaUserData,
       syncDirectory: shared,
       writeMode: "proposals",
     });
+    let recordId;
     try {
       client = await connectMcp(replicaUserData);
-      // replicaが同期したTaskの版を使う。直接開始は公開されないため、報告だけを送る。
-      const context = await client.callTool({
-        name: "tasken.get_task_context",
-        arguments: { task_id: "task-headless" },
-      });
-      assert.equal(context.isError, undefined, JSON.stringify(context));
-      const task = context.structuredContent.task;
-      assert.equal(task.id, "task-headless");
-
-      const queued = await client.callTool({
+      const recorded = await client.callTool({
         name: "tasken.report_work",
         arguments: {
           status: "done",
           idempotency_key: "replica-task-work",
           caller: "ChatGPT",
           source_app: "chatgpt",
-          task_id: task.id,
-          expected_version: task.version,
-          executor_kind: "ai_agent",
-          executor_label: "ChatGPT",
-          summary: "NASで受けた作業報告。",
-          completed_items: ["作業報告の往復確認"],
-          changed_or_created_items: [],
-          verification: [],
-          remaining_work: [],
-          reported_at: "2026-09-27T00:00:00.000Z",
+          client_kind: "chatgpt",
+          task_id: "task-headless",
+          summary: "NASで受けた作業の記録。",
+          verified: ["作業の記録の往復確認"],
+          ended_at: "2026-09-27T00:00:00.000Z",
         },
       });
-      assert.equal(queued.isError, undefined, JSON.stringify(queued));
-      proposalId = String(queued.structuredContent.proposal_id);
-      assert.equal(queued.structuredContent.payload_type, "task_work");
-      // 受領はreplicaに残り、Desktopへはまだ届いていない。採用前のTaskは変わらない。
-      assert.equal(host.get("ai_proposal", proposalId), null);
-      assert.equal(host.get("task", "task-headless").work_state || "", "");
+      assert.equal(recorded.isError, undefined, JSON.stringify(recorded));
+      assert.equal(recorded.structuredContent.status, "recorded");
+      recordId = String(recorded.structuredContent.id);
+      assert.deepEqual(recorded.structuredContent.record.task_ids, ["task-headless"]);
 
       await handle.syncNow();
       await hostSync.syncNow();
-      const received = host.get("ai_proposal", proposalId);
-      assert.ok(received, "Desktopがreplicaの作業報告を受け取る");
-      assert.equal(received.payload_type, "task_work");
-      assert.equal(received.status, "pending");
-      assert.equal(host.list("work_receipt").length, 0, "採用までWork Receiptは作られない");
-
-      // 人がDesktopで採用すると、報告がWork Receiptになり、採否がreplicaへ戻る。
-      application.execute({
-        commandId: `${proposalId}:accept`,
-        name: "ApplyTaskWorkProposal",
-        payload: { proposalId, decision: "accept" },
-        actor: { kind: "user", id: "desktop-test" },
-        source: "main_ui",
-        issuedAt: "2026-09-27T00:00:00.000Z",
-        expectedVersions: [
-          { type: "ai_proposal", id: proposalId, version: received.version },
-          {
-            type: "task",
-            id: "task-headless",
-            version: host.get("task", "task-headless").version,
-          },
-        ],
-      });
-      const receipt = host.get("work_receipt", proposalId);
-      assert.ok(receipt, JSON.stringify(host.list("work_receipt")));
-      assert.equal(receipt.summary, "NASで受けた作業報告。");
-      assert.equal(receipt.provenance.reported_via, "mcp");
-      assert.equal(host.get("ai_proposal", proposalId).status, "accepted");
-      assert.equal(host.get("task", "task-headless").state, "todo", "報告の採用はTask完了ではない");
-
-      await hostSync.syncNow();
-      await handle.syncNow();
+      const received = host.get("agent_work_record", recordId);
+      assert.ok(received, "Desktopがreplicaの記録を受け取る");
+      assert.deepEqual(received.task_ids, ["task-headless"]);
+      assert.equal(received.summary, "NASで受けた作業の記録。");
+      assert.equal(host.list("ai_proposal").length, 0, "作業報告の案は作らない");
+      assert.equal(host.list("work_receipt").length, 0);
+      assert.deepEqual(host.get("task", "task-headless"), taskBefore, "Taskは変わらない");
       assert.equal(host.listSyncConflicts().length, 0, JSON.stringify(host.listSyncConflicts()));
-      const status = await client.callTool({
-        name: "tasken.get_proposal_status",
-        arguments: { proposal_id: proposalId },
-      });
-      assert.equal(status.isError, undefined, JSON.stringify(status));
-      assert.equal(status.structuredContent.status, "accepted");
-      assert.equal(status.structuredContent.view.canonical_node, "this_node");
-      assert.equal(status.structuredContent.view.delivery_confirmed, false);
     } finally {
       await client?.close().catch(() => {});
       client = undefined;
       await handle.stop();
-    }
-
-    const replica = new WorkspaceDatabase(path.join(replicaUserData, "research-desk.sqlite"));
-    try {
-      assert.equal(replica.get("ai_proposal", proposalId).status, "accepted");
-      assert.equal(replica.syncPendingCount(), 0, "replicaは受信を再公開しない");
-      assert.equal(replica.listSyncConflicts().length, 0);
-    } finally {
-      replica.db.close();
     }
   } finally {
     await hostSync.stop();
@@ -774,15 +714,10 @@ test("proposalsモードのHeadless Coreは許可した種類だけを受け付�
           idempotency_key: "restricted-report",
           caller: "gate test",
           source_app: "gate-test",
+          client_kind: "codex",
           task_id: "task-headless",
-          expected_version: 1,
-          executor_kind: "ai_agent",
-          executor_label: "gate test",
-          summary: "許可された作業報告。",
-          completed_items: ["proposalsの許可範囲を確認した"],
-          changed_or_created_items: [],
-          verification: [],
-          remaining_work: [],
+          summary: "許可された作業の記録。",
+          verified: ["proposalsの許可範囲を確認した"],
         },
       ],
     ]) {
@@ -814,7 +749,6 @@ test("proposalsモードのHeadless Coreは許可した種類だけを受け付�
       note_create: true,
       note_images: false,
       note_edit: true,
-      task_work_report: true,
       // AIの作業の記録（#751）は、案を受ける配備で書ける。
       agent_work_record: true,
     });
@@ -934,13 +868,18 @@ test("proposalsモードのHeadless Coreは許可した種類だけを受け付�
         "note_create",
         "note_edit",
       ]);
-      assert.equal(refused.structuredContent.error.details.task_work_allowed, true);
+      assert.equal(refused.structuredContent.error.details.work_record_allowed, true);
     }
   } finally {
     await client?.close().catch(() => {});
     await stopAndInspect(handle, userDataPath, (database) => {
-      // 拒否された要求はProposalもTask変更も残さない。作業報告はProposalとしてだけ残る。
-      assert.equal(database.list("ai_proposal").length, 5);
+      // 拒否された要求はProposalもTask変更も残さない。task_id付きのreport_workは案を作らず、
+      // AIの作業の記録を1件だけ書く（#755 束10b）。
+      assert.equal(database.list("ai_proposal").length, 4);
+      assert.deepEqual(
+        database.list("agent_work_record").map((record) => record.task_ids),
+        [["task-headless"]],
+      );
       assert.equal(database.list("work_receipt").length, 0);
       assert.notEqual(database.get("task", "task-headless")?.work_state, "in_progress");
     });

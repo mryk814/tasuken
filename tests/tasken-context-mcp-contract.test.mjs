@@ -178,8 +178,7 @@ test("start_task_work, list_agent_ready_tasks and get_task_assignment are gone a
 });
 
 // 応答の next_tools や AI への説明が、外した道具を勧めていない（#755 束10a。activity の next_tools に
-// get_task_assignment が残っていた）。保存済みの Proposal を読むための tool 識別子（proposeTaskWorkService の
-// TOOL_BY_ACTION）は、勧める文ではないので対象外。
+// get_task_assignment が残っていた）。
 test("no next_tools locator or AI-facing guide recommends the removed AI Ready tools", async () => {
   const { readdirSync, readFileSync, statSync } = await import("node:fs");
   const { join } = await import("node:path");

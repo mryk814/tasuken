@@ -13,7 +13,7 @@ import {
 } from "./fixtures/legacyProposalInbox.mjs";
 import {
   TASKEN_CORE_API_VERSION,
-  TASKEN_CORE_PROPOSE_TASK_WORK_CAPABILITY,
+  TASKEN_CORE_RECORD_AGENT_WORK_CAPABILITY,
 } from "../src/shared/contracts/core/public.mjs";
 
 function tempRoot(name) {
@@ -616,27 +616,22 @@ test("all proposal tools use their authenticated Core command owner", () => {
     const next = source.indexOf("server.registerTool(", start + registrations[0][0].length);
     const block = source.slice(start, next === -1 ? source.length : next);
     assert.match(block, /annotations: PROPOSAL_ANNOTATIONS/);
-    assert.match(block, index < 1 ? /queueTaskWork/ : /queueContent/);
+    assert.match(block, index < 1 ? /withCoreClient\(recordAgentWork\)/ : /queueContent/);
     assert.match(block, /withCoreClient/);
     assert.doesNotMatch(block, /queueMcpProposal/);
   }
-  assert.match(source, /coreClient\.proposeTaskWork/);
+  assert.match(source, /coreClient\.recordAgentWork/);
   assert.match(source, /coreClient\.proposeContent/);
-  assert.match(source, /expected_version: z\.number\(\)\.int\(\)\.nonnegative\(\)/);
-  assert.match(source, /idempotency_key: z\.string\(\)\.trim\(\)\.min\(1\)\.max\(200\)/);
+  assert.match(source, /idempotency_key: shortLine\(200\),/);
   assert.match(
     source,
     /source_session: z\.string\(\)\.trim\(\)\.min\(1\)\.max\(200\)\.optional\(\)/,
-  );
-  assert.match(
-    source,
-    /externalReferenceList = z\.array\(externalReferenceInput\)\.max\(100\)\.optional\(\)/,
   );
   assert.match(source, /body: z\.string\(\)\.min\(1\)\.max\(200000\)/);
   assert.match(source, /base_version: z\.number\(\)\.int\(\)\.positive\(\)/);
 });
 
-test("Task-work Core client requires its named capability and rejects additive response fields", async () => {
+test("AI work record Core client requires its named capability and rejects additive response fields", async () => {
   const root = fs.mkdtempSync(path.join(process.cwd(), ".tasken-proposal-client-contract-"));
   fs.chmodSync(root, 0o700);
   const discoveryPath = path.join(root, "tasken-core.json");
@@ -655,13 +650,38 @@ test("Task-work Core client requires its named capability and rejects additive r
       { mode: 0o600 },
     );
   const request = {
-    action: "start",
-    task_id: "task-1",
-    expected_version: 1,
-    idempotency_key: "start-1",
+    idempotency_key: "record-1",
     caller: "Codex",
-    actor: { kind: "ai_agent" },
-    source: "mcp",
+    source_app: "codex",
+    client_kind: "codex",
+    status: "done",
+    summary: "直した",
+    task_ids: ["task-1"],
+  };
+  const id = crypto.randomUUID();
+  const record = {
+    id,
+    created_at: "2026-08-21T00:00:00.000Z",
+    deleted_at: null,
+    started_at: null,
+    ended_at: "2026-08-21T00:00:00.000Z",
+    client_kind: "codex",
+    client_label: null,
+    model_label: null,
+    source_session_id: null,
+    theme_ids: [],
+    task_ids: ["task-1"],
+    repository_context_ids: [],
+    intent: null,
+    summary: "直した",
+    changed: [],
+    changed_more: 0,
+    verified: [],
+    remaining: [],
+    status: "done",
+    notice: null,
+    basis: "ai_report",
+    written_by: "Codex",
   };
   try {
     writeDiscovery([]);
@@ -674,21 +694,21 @@ test("Task-work Core client requires its named capability and rejects additive r
       },
     });
     await assert.rejects(
-      unavailable.proposeTaskWork(request),
+      unavailable.recordAgentWork(request),
       (error) => error instanceof TaskenCoreClientError && error.code === "CAPABILITY_UNAVAILABLE",
     );
     assert.equal(fetchCalls, 0);
 
-    writeDiscovery([TASKEN_CORE_PROPOSE_TASK_WORK_CAPABILITY]);
+    writeDiscovery([TASKEN_CORE_RECORD_AGENT_WORK_CAPABILITY]);
     const malformed = new TaskenCoreClient({
       discoveryPath,
       fetch: async () =>
         new Response(
           JSON.stringify({
-            proposal_id: crypto.randomUUID(),
-            status: "queued",
-            payload_type: "task_work",
-            message: "queued",
+            schema: "tasken-agent-work-record/v1",
+            status: "recorded",
+            id,
+            record,
             inbox_path: "C:/private/Tasken/mcp-inbox",
           }),
           {
@@ -701,7 +721,7 @@ test("Task-work Core client requires its named capability and rejects additive r
         ),
     });
     await assert.rejects(
-      malformed.proposeTaskWork(request),
+      malformed.recordAgentWork(request),
       (error) => error instanceof TaskenCoreClientError && error.code === "INVALID_RESPONSE",
     );
   } finally {

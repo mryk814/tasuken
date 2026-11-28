@@ -337,13 +337,6 @@ export {
   taskWorkInboxGroups,
   taskWorkPeriods,
   type TaskWorkPeriod,
-  proposeTaskWorkRequestSchema,
-  proposeTaskWorkResponseSchema,
-  taskWorkExternalReferenceSchema,
-  taskWorkProposalActorSchema,
-  taskWorkRepositoryContextSchema,
-  type ProposeTaskWorkRequest,
-  type ProposeTaskWorkResponse,
 } from "./taskWorkProposal.ts";
 export {
   proposeAgentSessionRequestSchema,
