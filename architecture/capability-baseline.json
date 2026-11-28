@@ -42,6 +42,7 @@
         "exports",
         "feedLinkPreview",
         "files",
+        "gitWorklog",
         "mediaCapture",
         "mobileGateway",
         "openTaskCapture",

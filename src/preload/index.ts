@@ -261,6 +261,21 @@ const api: ResearchDeskApi = {
     takeOver: () => ipcRenderer.invoke(IPC.taskenViewTakeOver),
     rebuild: () => ipcRenderer.invoke(IPC.taskenViewRebuild),
   },
+  gitWorklog: {
+    read: () => ipcRenderer.invoke(IPC.gitWorklogRead),
+    status: () => ipcRenderer.invoke(IPC.gitWorklogStatus),
+    update: (options) => ipcRenderer.invoke(IPC.gitWorklogUpdate, options),
+    readConfig: () => ipcRenderer.invoke(IPC.gitWorklogReadConfig),
+    writeConfig: (config) => ipcRenderer.invoke(IPC.gitWorklogWriteConfig, config),
+    onChanged: (callback) => {
+      const listener = (
+        _event: Electron.IpcRendererEvent,
+        status: Parameters<typeof callback>[0],
+      ) => callback(status);
+      ipcRenderer.on(IPC.gitWorklogChanged, listener);
+      return () => ipcRenderer.removeListener(IPC.gitWorklogChanged, listener);
+    },
+  },
   sharedSync: {
     status: () => ipcRenderer.invoke(IPC.sharedSyncStatus),
     configure: (directory) => ipcRenderer.invoke(IPC.sharedSyncConfigure, directory),

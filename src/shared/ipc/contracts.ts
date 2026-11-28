@@ -175,6 +175,12 @@ export const IPC = {
   taskenViewStatus: "tasken-view:status",
   taskenViewTakeOver: "tasken-view:take-over",
   taskenViewRebuild: "tasken-view:rebuild",
+  gitWorklogRead: "git-worklog:read",
+  gitWorklogStatus: "git-worklog:status",
+  gitWorklogUpdate: "git-worklog:update",
+  gitWorklogReadConfig: "git-worklog:read-config",
+  gitWorklogWriteConfig: "git-worklog:write-config",
+  gitWorklogChanged: "git-worklog:changed",
   sharedSyncStatus: "shared-sync:status",
   sharedSyncConfigure: "shared-sync:configure",
   sharedSyncDisable: "shared-sync:disable",
@@ -508,6 +514,147 @@ export interface TaskenViewRunResult {
   written: string[];
   deleted: string[];
   error?: string;
+}
+
+/**
+ * git 作業ログの対象リポ 1 件（#835）。プロファイルごとの設定ファイルに書く。
+ * hostKind と baseUrl は空なら remote の URL から推定する（読み取り器の決まり）。
+ */
+export interface GitWorklogRepoEntry {
+  /** clone の場所（絶対パス）。 */
+  path: string;
+  name: string | null;
+  /** unknown はリンクを作らない指定。 */
+  hostKind: "github" | "gitlab" | "unknown" | null;
+  baseUrl: string | null;
+}
+
+export interface GitWorklogConfig {
+  /** 対象期間（日）。空なら既定の 90 日。 */
+  windowDays: number | null;
+  repos: GitWorklogRepoEntry[];
+}
+
+export interface GitWorklogConfigState {
+  configPath: string;
+  /** 設定ファイルがまだ無い（登録していない）なら false。 */
+  exists: boolean;
+  config: GitWorklogConfig;
+  /** 設定ファイルを読めないときの理由。config は空になる。 */
+  error: string | null;
+}
+
+/** manifest のリポ 1 件。status=error のリポはコミットを持たず、error に理由がある（git が無い、パスが無い等）。 */
+export interface GitWorklogManifestRepo {
+  id: string;
+  name: string;
+  path: string;
+  remoteUrl: string | null;
+  hostKind: string;
+  baseUrl: string | null;
+  defaultBranch: string | null;
+  status: "ok" | "error";
+  error: string | null;
+  commitCount: number;
+}
+
+export interface GitWorklogManifest {
+  schemaVersion: number;
+  generatedAt: string;
+  windowStart: string;
+  repos: GitWorklogManifestRepo[];
+  /** 同じリポを別の場所に clone して登録したもの。代表 1 つに畳んだ残り。 */
+  duplicates: Array<{ id: string; path: string; duplicateOf: string }>;
+}
+
+export interface GitWorklogReference {
+  /** number: #12、merge_request: !12、url: 生の URL。 */
+  kind: string;
+  raw: string;
+  id: number | string | null;
+}
+
+/** コミット 1 件。読み取り器の行（1 行 1 コミット）のうち、本体が知っている項目だけ（未知の項目は捨てる）。 */
+export interface GitWorklogCommit {
+  repo: string;
+  hash: string;
+  parents: string[];
+  authorDate: string;
+  commitDate: string;
+  authorName: string;
+  authorEmail: string;
+  branchHint: string | null;
+  branches: string[];
+  hintSource: string | null;
+  decorations: string[];
+  subject: string;
+  body: string;
+  bodyTruncated: boolean;
+  isMerge: boolean;
+  isRevert: boolean;
+  revertedHash: string | null;
+  cherryPickedFrom: string | null;
+  /** マージは null（個別コミットと二重に数えない）。 */
+  changes: { files: number; added: number; deleted: number; binary: number } | null;
+  refs: GitWorklogReference[];
+}
+
+/**
+ * View が読む射影（#835）。更新の最中に読むと、更新の前の射影が返る（updating=true）。
+ * empty: まだ作っていない／キャッシュを消した。unsupported-schema: 本体の知らない版の射影。
+ * invalid: manifest を読めない。どれも例外にせず、ここに出す。
+ */
+export interface GitWorklogProjection {
+  state: "empty" | "ready" | "unsupported-schema" | "invalid";
+  updating: boolean;
+  manifest: GitWorklogManifest | null;
+  /** 全リポのコミット。作者日時の新しい順。 */
+  commits: GitWorklogCommit[];
+  /** 読めなかった行の数（壊れた行は飛ばして残りを返す）。 */
+  skippedLines: number;
+}
+
+/** 全部を作り直した理由。manual: 本人の強制、schema: 版数の不一致、window: 対象期間を広げた。 */
+export type GitWorklogFullRegeneration = "manual" | "schema" | "window";
+
+export interface GitWorklogTargetRun {
+  targetId: string;
+  outcome: "ok" | "failed" | "skipped";
+  fullRegeneration: GitWorklogFullRegeneration | null;
+  /** 読み取り器の要約（CLI が標準出力に出す 1 行）。 */
+  summary: {
+    repos: number;
+    ok: number;
+    failed: number;
+    generated: number;
+    skipped: number;
+    duplicates: number;
+    commits: number;
+  } | null;
+  /**
+   * not-configured: 設定ファイルが無い。reader-unavailable: 読み取り器を起動できない。
+   * config-invalid: 設定ファイルが不正。timeout: 時間の上限を超えた。
+   * schema-unsupported: 本体の知らない版を書いた。failed: その他。
+   */
+  errorCode: string | null;
+  error: string | null;
+}
+
+export interface GitWorklogRun {
+  reason: string;
+  startedAt: string;
+  finishedAt: string;
+  targets: GitWorklogTargetRun[];
+}
+
+export interface GitWorklogStatus {
+  /** 設定ファイルがあり、リポが 1 件以上ある。 */
+  configured: boolean;
+  running: boolean;
+  configPath: string;
+  /** View が読む置き場。 */
+  viewTarget: { id: string; outDir: string };
+  lastRun: GitWorklogRun | null;
 }
 
 /** Settings の保存先の節に出す、ルート 1 つと、ルートの外にある場所の一覧（#809）。 */
@@ -868,6 +1015,17 @@ export interface ResearchDeskApi {
     status(): Promise<TaskenViewStatus>;
     takeOver(): Promise<TaskenViewRunResult>;
     rebuild(): Promise<TaskenViewRunResult>;
+  };
+  /** git 作業ログ（#835）。読むのは今ある射影、更新は裏で走り、終わると onChanged が呼ばれる。 */
+  gitWorklog: {
+    read(): Promise<GitWorklogProjection>;
+    status(): Promise<GitWorklogStatus>;
+    /** 更新する（変わったリポだけ）。force は全部を作り直す。走っている最中なら同じ更新に相乗りする。 */
+    update(options?: { force?: boolean }): Promise<GitWorklogStatus>;
+    readConfig(): Promise<GitWorklogConfigState>;
+    /** 対象リポの設定を書き、裏で更新を始める。 */
+    writeConfig(config: GitWorklogConfig): Promise<GitWorklogConfigState>;
+    onChanged(callback: (status: GitWorklogStatus) => void): () => void;
   };
   sharedSync: {
     status(): Promise<SharedSyncStatus>;
