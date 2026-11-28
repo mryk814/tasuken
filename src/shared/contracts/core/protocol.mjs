@@ -29,7 +29,6 @@ export const TASKEN_CORE_GET_FEED_CONTEXT_CAPABILITY = "get_feed_context";
 // NAS replicaだけが公開する、同期の状態と鮮度の読み取り。Desktopは公開しない。
 export const TASKEN_CORE_SOURCE_STATUS_CAPABILITY = "source_status";
 export const TASKEN_CORE_EXPORT_AI_CONTEXT_CAPABILITY = "export_ai_context";
-export const TASKEN_CORE_PROPOSE_TASK_WORK_CAPABILITY = "propose_task_work";
 // AIの作業（#751）。AIが自分の1回の作業を要約した1件を、案を通さずに書く。本人の記録を作らず変えないので、
 // 案を送れる配備（Desktop・NASのproposals以上）なら公開する。新規作成のような本人の設定は要らない。
 export const TASKEN_CORE_RECORD_AGENT_WORK_CAPABILITY = "agent_work.record";

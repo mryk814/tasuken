@@ -12,7 +12,7 @@ import {
  *
  * - `full`: Desktopと同じ。すべてのProposalを作れる。
  * - `proposals`: 常時稼働node向け。テキストの読み物投稿・Feedの返信・Note案・Note編集案・Task案だけを種類単位で絞る。
- *   Task作業報告は種類を絞らず`propose_task_work`として公開する（正式データの変更は人の採用後）。
+ *   AIの作業の記録（report_work）は案ではないので、ここでは絞らない。
  * - `read-only`: 書き込みcapabilityを公開しない。
  *
  * 既定は`full`とし、Headless Coreは明示的に選ばれた場合だけ`proposals`を使う。
@@ -42,7 +42,7 @@ const RESTRICTED_TASK_KINDS = new Set<string>(PROPOSALS_PROFILE_REPOSITORY_TASK_
 
 /**
  * 拒否の詳細。`allowed_kinds`はこの経路（kind）で送れる種類だけを示し、
- * Task作業報告は別の経路で送れることを`task_work_allowed`で示す。
+ * AIの作業は別の経路（report_work）で記録できることを`work_record_allowed`で示す。
  * 文言と詳細を同じ一覧から作り、両者が食い違わないようにする。
  */
 function refusedContentDetails(kind: string) {
@@ -50,7 +50,7 @@ function refusedContentDetails(kind: string) {
     kind,
     allowed_kinds: [...RESTRICTED_CONTENT_KINDS],
     images_allowed: false,
-    task_work_allowed: true,
+    work_record_allowed: true,
   };
 }
 
@@ -69,7 +69,7 @@ function refusedContentMessage(request: ProposeContentRequest): string {
   if (RESTRICTED_CONTENT_KINDS.has(request.kind) && hasImages(request)) {
     return "この接続では画像付きの提案を受け付けません。画像のない提案を送ってください。";
   }
-  return `この接続では${request.kind}のProposalを受け付けません。この経路で送れるのは${[...RESTRICTED_CONTENT_KINDS].join("・")}（画像なし）だけです。Task作業報告はtasken.report_workへstatus=progress・done・blockedを指定して送れます。`;
+  return `この接続では${request.kind}のProposalを受け付けません。この経路で送れるのは${[...RESTRICTED_CONTENT_KINDS].join("・")}（画像なし）だけです。AIの作業はtasken.report_workで記録できます（案を通さずに残ります）。`;
 }
 
 function refusedTaskMessage(request: ProposeRepositoryTaskRequest): string {

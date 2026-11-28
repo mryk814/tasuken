@@ -79,8 +79,6 @@ import type {
   ResolveRepositoryContextResponse,
   SearchItemsRequest,
   SearchItemsResponse,
-  ProposeTaskWorkRequest,
-  ProposeTaskWorkResponse,
   ProposeAgentSessionRequest,
   ProposeAgentSessionResponse,
   ProposeRepositoryTaskRequest,
@@ -116,7 +114,6 @@ import {
   listOpenItemsRequestSchema,
   repositoryLookupRequestSchema,
   searchItemsRequestSchema,
-  proposeTaskWorkRequestSchema,
   proposeAgentSessionRequestSchema,
   proposeRepositoryTaskRequestSchema,
   proposeContentRequestSchema,
@@ -154,7 +151,6 @@ import {
   TASKEN_CORE_LIST_PROPOSALS_CAPABILITY,
   TASKEN_CORE_EXPORT_AI_CONTEXT_CAPABILITY,
   TASKEN_CORE_SOURCE_STATUS_CAPABILITY,
-  TASKEN_CORE_PROPOSE_TASK_WORK_CAPABILITY,
   TASKEN_CORE_RECORD_AGENT_WORK_CAPABILITY,
   TASKEN_CORE_PROPOSE_AGENT_SESSION_CAPABILITY,
   TASKEN_CORE_PROPOSE_REPOSITORY_TASK_CAPABILITY,
@@ -234,7 +230,6 @@ export interface TaskenCoreHostOptions {
   getProposalStatus?: QueryProvider<ProposalStatusRequest, ProposalStatusResponse>;
   listProposals?: QueryProvider<ListProposalsRequest, ListProposalsResponse>;
   exportAiContext?: QueryProvider<ExportAiContextRequest, ExportAiContextResponse>;
-  proposeTaskWork?: QueryProvider<ProposeTaskWorkRequest, ProposeTaskWorkResponse>;
   recordAgentWork?: QueryProvider<RecordAgentWorkRequest, RecordAgentWorkResponse>;
   proposeAgentSession?: QueryProvider<ProposeAgentSessionRequest, ProposeAgentSessionResponse>;
   proposeRepositoryTask?: QueryProvider<
@@ -566,13 +561,6 @@ const ROUTES: readonly RouteDefinition[] = [
     schema: exportAiContextRequestSchema,
   },
   {
-    path: "/v1/commands/propose-task-work",
-    kind: "command",
-    provider: "proposeTaskWork",
-    capability: TASKEN_CORE_PROPOSE_TASK_WORK_CAPABILITY,
-    schema: proposeTaskWorkRequestSchema,
-  },
-  {
     // AIの作業（#751）。actor・書き手・経路はCoreが決め、新しい1件を足すだけ。
     path: "/v1/commands/record-agent-work",
     kind: "command",
@@ -736,7 +724,6 @@ function publicRequestError(error: unknown) {
     [
       "AiItemCreationError",
       "AiDocumentCreationError",
-      "ProposeTaskWorkError",
       "ProposeRepositoryTaskError",
       "ProposeContentError",
       "ProposeAgentSessionError",

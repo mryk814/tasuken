@@ -804,7 +804,7 @@ test("MCP: report_work（Task 無し）は Desktop の stdio と NAS の HTTP �
     (await api("get_capabilities", {})).body,
   ]) {
     assert.equal(capabilities.writes.agent_work_record, true);
-    assert.equal(capabilities.writes.task_work_report, true);
+    assert.equal("task_work_report" in capabilities.writes, false);
   }
   // 上限は MCP の入口でも同じに断る。
   const tooLong = await api("report_work", {

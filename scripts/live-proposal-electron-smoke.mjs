@@ -26,8 +26,7 @@ if (!fs.existsSync(serverPath)) throw new Error("Tasken MCP server was not found
 
 const title = "MCP live Proposalを確認する";
 const rejectedTitle = "拒否するlive Proposal";
-const staleWorkSummary = "古いversionのチェック項目報告は採用しない";
-const recoveredWorkSummary = "最新versionで再提案したWork Receipt";
+const recordedWorkSummary = "Taskを結び付けたAIの作業の記録";
 const proposalArguments = {
   idempotency_key: "electron-live-proposal-v1",
   caller: "Electron live Proposal smoke",
@@ -102,29 +101,6 @@ async function openFirstNeedsRow(page) {
   await open.click();
 }
 
-async function captureWorkReport(page, name) {
-  const directory = path.resolve("artifacts", "mcp-lightweight");
-  fs.mkdirSync(directory, { recursive: true });
-  await page.screenshot({ path: path.join(directory, `${name}.png`), fullPage: true });
-}
-
-/**
- * 選択中の1件を採用する。
- * 成果確認は #599 の読み順を持つ面（`feed-review`）、変更案と作業報告は提案のプレビューで決める。
- */
-async function acceptSelectedNeedsItem(page) {
-  const detail = page.locator(".feed-needs-detail");
-  const review = detail.locator(".feed-review");
-  if (await review.count()) {
-    await review.getByRole("button", { name: "採って続ける", exact: true }).click();
-    return;
-  }
-  await detail
-    .locator(".proposal-inline-preview")
-    .getByRole("button", { name: "採る", exact: true })
-    .click();
-}
-
 /**
  * 採る・見送るは押してから 5 秒端末に持たれ、その後に Core へ届く（#774）。
  * 端末の列が空になる（送り終えた）まで待つ。
@@ -135,19 +111,6 @@ async function waitForDecisionsSent(page) {
     undefined,
     { timeout: 30_000 },
   );
-}
-
-async function waitForWorkProposalDecision(page) {
-  await waitForDecisionsSent(page);
-  const message = await page.evaluate(
-    // 断られた理由は帯とは別の知らせに積む（#774）。帯と知らせの両方を読む。
-    () =>
-      [...document.querySelectorAll(".toast-message")]
-        .map((node) => node.textContent?.trim() || "")
-        .join("\n"),
-  );
-  assert.doesNotMatch(message, /Work proposalを採れませんでした/);
-  await waitForPendingCount(page, 0);
 }
 
 async function bodyText(page) {
@@ -173,25 +136,6 @@ async function getTaskContext(taskId) {
   assert.equal(context.task?.id, taskId);
   assert.ok(Array.isArray(context.related?.work_receipts));
   return context;
-}
-
-function workReceiptArguments({ taskId, expectedVersion, idempotencyKey, summary }) {
-  return {
-    task_id: taskId,
-    expected_version: expectedVersion,
-    idempotency_key: idempotencyKey,
-    caller: "Electron live Proposal smoke",
-    source_session: "electron-live-proposal-task-work",
-    source_app: "electron-live-smoke",
-    executor_kind: "ai_agent",
-    executor_label: "Electron live smoke",
-    summary,
-    completed_items: ["Agent DeskのTask Work Proposalを確認"],
-    changed_or_created_items: ["Work Receipt"],
-    verification: ["実Electronとstdio MCPの縦断確認"],
-    remaining_work: [],
-    reported_at: new Date().toISOString(),
-  };
 }
 
 async function closeElectron() {
@@ -340,135 +284,39 @@ try {
   );
   assert.notEqual(readyTaskContext.assignment.intended_executor, "ai_agent");
 
-  const staleWorkArguments = workReceiptArguments({
-    taskId,
-    expectedVersion: readyTaskVersion - 1,
-    idempotencyKey: "electron-live-task-work-stale-v1",
-    summary: staleWorkSummary,
-  });
-  staleWorkArguments.completed_checklist_item_ids = ["stale-checklist-item"];
-  const staleWork = await callMcp("tasken.report_work", {
-    ...staleWorkArguments,
-    status: "progress",
-  });
-  assert.equal(staleWork.status, "queued");
-  await openProposalConfirmation(page);
-  await waitForPendingCount(page, 1);
-  await openFirstNeedsRow(page);
-  await acceptSelectedNeedsItem(page);
-
-  await page.waitForFunction(
-    () => {
-      const text = document.body.innerText;
-      return (
-        text.includes("Taskが更新されています") &&
-        text.includes("tasken.get_task_context") &&
-        text.includes("最新version") &&
-        text.includes("新しいidempotency_key")
-      );
-    },
-    undefined,
-    { timeout: 15_000 },
-  );
-  await captureWorkReport(page, "report-conflict");
-  // 採れなかった知らせは本人が閉じるまで残る（#774）。読んだので閉じ、後の確かめに混ぜない。
-  for (const close of await page.locator(".decision-notices button").all()) await close.click();
-  await page.locator(".decision-notices").waitFor({ state: "detached" });
-  await page.evaluate(async (summary) => {
-    const proposals = await window.api.entities.list("ai_proposal");
-    const proposal = proposals.find(
-      (entry) => entry.status === "pending" && entry.payload?.task_work?.[0]?.summary === summary,
-    );
-    if (!proposal) throw new Error("Stale Work proposal was not available for cleanup.");
-    await window.api.commands.execute({
-      commandId: `${proposal.id}:smoke-reject`,
-      name: "ApplyTaskWorkProposal",
-      payload: { proposalId: proposal.id, decision: "reject" },
-      actor: { kind: "user" },
-      source: "main_ui",
-      expectedVersions: [
-        { type: "ai_proposal", id: proposal.id, version: Number(proposal.version || 0) },
-      ],
-      issuedAt: new Date().toISOString(),
-    });
-  }, staleWorkSummary);
-  // 対応待ちの「更新」は廃止した。Feedはwindowのfocusで読み直す。
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await waitForPendingCount(page, 0);
-
-  const refreshedTaskContext = await getTaskContext(taskId);
-  const refreshedTaskVersion = Number(refreshedTaskContext.task.version);
-  assert.ok(Number.isInteger(refreshedTaskVersion) && refreshedTaskVersion >= readyTaskVersion);
-  const completedWorkArguments = workReceiptArguments({
-    taskId,
-    expectedVersion: refreshedTaskVersion,
-    idempotencyKey: "electron-live-task-work-recovered-v1",
-    summary: recoveredWorkSummary,
-  });
-  const completedWork = await callMcp("tasken.report_work", {
-    ...completedWorkArguments,
+  // task_id を付けた report_work は、作業報告の案を作らず、そのTaskを結び付けたAIの作業の記録を
+  // 1件書く（#755 束10b）。Feedの採用待ちは増えず、Taskも変わらない。
+  const workArguments = {
+    task_id: taskId,
+    idempotency_key: "electron-live-task-work-record-v1",
+    caller: "Electron live Proposal smoke",
+    source_session: "electron-live-proposal-task-work",
+    source_app: "electron-live-smoke",
+    client_kind: "codex",
     status: "done",
-  });
-  assert.equal(completedWork.status, "queued");
-  await waitForPendingCount(page, 1);
-  await openFirstNeedsRow(page);
-  await captureWorkReport(page, "report-pending");
-  await acceptSelectedNeedsItem(page);
-
-  await waitForWorkProposalDecision(page);
-  await captureWorkReport(page, "report-adopted");
-
-  const duplicateCompletedWork = await callMcp("tasken.report_work", {
-    ...completedWorkArguments,
-    status: "done",
-  });
-  assert.equal(duplicateCompletedWork.status, "duplicate");
-  assert.equal(duplicateCompletedWork.proposal_id, completedWork.proposal_id);
-  await waitForPendingCount(page, 0);
-
-  const adoptedTaskContext = await getTaskContext(taskId);
-  assert.equal(adoptedTaskContext.task.state, "todo");
-  assert.equal(adoptedTaskContext.assignment.work_state, "accepted");
-  await openNavigation(page, "やること");
-  await page
-    .locator(".table-row", { hasText: title })
-    .first()
-    .getByText(title, { exact: true })
-    .click();
-  // 委任していない（本人の担当の）Taskなので、作業履歴の「承認して完了」で本人が完了する（#755 束10a）。
-  await page.getByRole("button", { name: "承認して完了", exact: true }).click();
-  await page.getByText("Work Receiptを承認し、Taskを完了しました。", { exact: true }).waitFor();
-  const completedTaskContext = await getTaskContext(taskId);
-  assert.equal(completedTaskContext.task.state, "done");
-  assert.equal(completedTaskContext.assignment.work_state, "accepted");
-  assert.equal(await page.getByRole("button", { name: "承認して完了", exact: true }).count(), 0);
-  await page.keyboard.press("Escape");
-  const followUp = await callMcp("tasken.report_work", {
-    ...workReceiptArguments({
-      taskId,
-      expectedVersion: refreshedTaskVersion,
-      idempotencyKey: "electron-live-task-work-follow-up",
-      summary: "完了後の追加検証",
-    }),
-    status: "progress",
-  });
-  assert.equal(followUp.status, "queued");
+    summary: recordedWorkSummary,
+    verified: ["実Electronとstdio MCPの縦断確認"],
+  };
+  const recorded = await callMcp("tasken.report_work", workArguments);
+  assert.equal(recorded.status, "recorded");
+  assert.deepEqual(recorded.record.task_ids, [taskId]);
+  const duplicateRecord = await callMcp("tasken.report_work", workArguments);
+  assert.equal(duplicateRecord.status, "duplicate");
+  assert.equal(duplicateRecord.id, recorded.id);
   await openProposalConfirmation(page);
-  await waitForPendingCount(page, 1);
-  await openFirstNeedsRow(page);
-  await acceptSelectedNeedsItem(page);
-
-  await waitForWorkProposalDecision(page);
-  const finalTaskContext = await getTaskContext(taskId);
-  assert.equal(finalTaskContext.task.state, "done");
-  assert.deepEqual(finalTaskContext.task, completedTaskContext.task);
-  const recoveredReceipts = finalTaskContext.related.work_receipts.filter(
-    (receipt) => receipt.summary === recoveredWorkSummary,
+  await waitForPendingCount(page, 0);
+  const recordedTaskContext = await getTaskContext(taskId);
+  assert.deepEqual(
+    recordedTaskContext.task,
+    readyTaskContext.task,
+    "The record must not change the Task.",
   );
-  assert.equal(recoveredReceipts.length, 1);
-  assert.equal(
-    finalTaskContext.related.work_receipts.some((receipt) => receipt.summary === staleWorkSummary),
-    false,
+  const savedRecords = await page.evaluate(() => window.api.entities.list("agent_work_record"));
+  assert.ok(
+    savedRecords.some(
+      (record) => record.id === recorded.id && record.summary === recordedWorkSummary,
+    ),
+    "The AI work record must reach the app.",
   );
 
   const rejected = await mcpClient.callTool({
@@ -506,13 +354,8 @@ try {
       acceptedNoteVisible: true,
       taskCreatedViaUi: true,
       delegationRefused: true,
-      taskWorkImplicitlyStarted: true,
-      taskWorkAdoptedWithoutCompletion: true,
-      taskWorkExplicitlyCompleted: true,
-      completedTaskFollowUpPreserved: true,
-      staleTaskWorkGuidance: true,
-      staleTaskWorkRecovered: true,
-      taskWorkAppliedOnce: true,
+      taskWorkRecordedWithoutProposal: true,
+      taskWorkRecordedOnce: true,
       rejectedNoteAbsent: true,
       embeddedProviderSurfaceAbsent: true,
     }),
