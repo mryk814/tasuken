@@ -1,19 +1,9 @@
 import {
   buildAttentionQueue,
-  buildConfirmationQueue,
   countAttention,
   type AttentionItem,
-  type ConfirmationItem,
 } from "../../../../../shared/contracts/task/public.ts";
-import {
-  FEED_ACTORS,
-  type FeedAction,
-  type FeedActorId,
-  type FeedGroup,
-  type FeedItem,
-  type FeedItemKind,
-  type FeedItemState,
-} from "./feedFixtures.ts";
+import { FEED_ACTORS, type FeedAction, type FeedActorId, type FeedItem } from "./feedFixtures.ts";
 
 /**
  * Feedの実データ接続（#604後半 / L単位）。
@@ -30,7 +20,6 @@ type Row = { id: string; [key: string]: unknown };
 export interface LiveFeedInput {
   tasks?: readonly unknown[];
   proposals?: readonly unknown[];
-  receipts?: readonly unknown[];
   themes?: readonly unknown[];
   schedules?: readonly unknown[];
   /** 今日の日付（YYYY-MM-DD）。呼び出し側が決める。 */
@@ -81,133 +70,25 @@ function pathLabel(themeName: string | null, taskTitle: string | null): string {
   return themeName || taskTitle || "";
 }
 
-const DEFER: FeedAction = { id: "defer_attention", label: "後で見る", role: "secondary" };
 const OPEN_TASK: FeedAction = { id: "open_task", label: "Taskを開く", role: "secondary" };
 const DISMISS: FeedAction = { id: "dismiss", label: "今回は見送る", role: "secondary" };
-/** 確認待ちは行では決めず、詳細で採用/却下する（読み順と版の確認を飛ばさない）。 */
-const REVIEW_WORK: FeedAction = { id: "view_proposal", label: "報告を確認", role: "primary" };
 
-interface KindShape {
-  kind: FeedItemKind;
-  group: FeedGroup;
-  state: FeedItemState;
-  stateLabel: string;
-  actions: FeedAction[];
-  reasonShown: string;
-}
-
-function shapeFor(item: AttentionItem): KindShape {
-  if (item.kind === "answer_request") {
-    return {
-      kind: "human_question",
-      group: "needs_you",
-      state: "blocked",
-      stateLabel: "回答待ち",
-      actions: [{ id: "answer_request", label: "回答する", role: "primary" }, DEFER],
-      reasonShown: "agentが回答を待っています。回答が保存されるまで要対応に残ります。",
-    };
-  }
-  if (item.kind === "decision_request") {
-    return {
-      kind: "human_question",
-      group: "needs_you",
-      state: "blocked",
-      stateLabel: "判断待ち",
-      actions: [{ id: "answer_request", label: "回答する", role: "primary" }, DEFER],
-      reasonShown: "agentが判断を待っています。回答が保存されるまで要対応に残ります。",
-    };
-  }
-  if (item.kind === "review_report") {
-    return {
-      kind: "review_ready",
-      group: "review",
-      state: "review",
-      stateLabel: "成果確認",
-      actions: [{ id: "review_report", label: "成果を確認", role: "primary" }, DEFER],
-      reasonShown: "agentの成果報告が未処理です。採るかどうかは人が決めます。",
-    };
-  }
-  return {
-    kind: "proposal_pending",
-    group: "review",
-    state: "info",
-    // 生成ラベル（AI提案）と重ねない。DesktopのAgent Deskと同じ「変更案」を使う。
-    stateLabel: "変更案",
-    actions: [{ id: "view_proposal", label: "提案を見る", role: "primary" }, DISMISS],
-    reasonShown: "AIからの変更案が未処理です。採るまで正式データは変わりません。",
-  };
-}
-
-/** 要対応1件をFeedの1行へ写す。文言は出所にある事実だけを使う。 */
+/**
+ * 採否を待つ案1件をFeedの1行へ写す。文言は出所にある事実だけを使う。
+ * AIの質問・判断・成果確認・確認待ちの行は #755 束10b で外した（委任の流れが無くなったため）。
+ */
 function attentionRow(
   item: AttentionItem,
   themeName: string | null,
   dueAt: string | null,
 ): FeedItem {
-  const shape = shapeFor(item);
   const agentLabel = item.agentLabel ?? null;
   return {
     id: `feed:${item.attentionId}`,
-    kind: shape.kind,
-    group: shape.group,
+    kind: "proposal_pending",
+    group: "review",
     actor: actorIdFor(agentLabel),
     actorLabel: agentLabel,
-    taskId: item.taskId,
-    requestId:
-      item.kind === "answer_request" || item.kind === "decision_request" ? item.requestId : null,
-    receivedAt: item.createdAt ?? item.updatedAt ?? "",
-    dueAt,
-    headline: item.headline || item.summary,
-    summary: item.summary,
-    state: shape.state,
-    stateLabel: shape.stateLabel,
-    // AIの変更案だけに生成ラベルを付ける。質問と報告は作業の事実なので付けない。
-    generated: item.kind === "proposal_pending" ? "ai_suggestion" : null,
-    reasonShown: shape.reasonShown,
-    pathLabel: pathLabel(item.themeName ?? themeName, item.taskTitle),
-    sourceLabel: null,
-    sourceId: item.sourceId,
-    actions: shape.actions,
-    detail: {
-      title: item.headline || item.summary,
-      rows: [
-        { label: "求めること", value: item.questionOrAction },
-        { label: "対象Task", value: item.taskTitle ?? item.taskId ?? "Taskに紐づかない提案" },
-        { label: "出所", value: agentLabel ?? "不明" },
-        ...(item.workAttemptId
-          ? [{ label: "作業単位", value: item.workAttemptId.slice(0, 8) }]
-          : []),
-        ...(item.createdAt
-          ? [
-              {
-                label: "受信",
-                value: `${item.createdAt.slice(0, 10)} ${item.createdAt.slice(11, 16)}`,
-              },
-            ]
-          : []),
-      ],
-    },
-  };
-}
-
-/**
- * 確認待ち1件をFeedの1行へ写す。
- *
- * 判断ではないので `group` は `confirmation` にし、要対応の件数へは数えない。
- * 採用/却下は提案ID（`sourceId`）で送る。Taskに紐づかない報告は作らない。
- */
-function confirmationRow(
-  item: ConfirmationItem,
-  themeName: string | null,
-  dueAt: string | null,
-): FeedItem {
-  const isProgress = item.kind === "progress_report";
-  return {
-    id: `feed:${item.confirmationId}`,
-    kind: isProgress ? "progress_report" : "answered_report",
-    group: "confirmation",
-    actor: actorIdFor(item.agentLabel),
-    actorLabel: item.agentLabel,
     taskId: item.taskId,
     requestId: null,
     receivedAt: item.createdAt ?? item.updatedAt ?? "",
@@ -215,24 +96,20 @@ function confirmationRow(
     headline: item.headline || item.summary,
     summary: item.summary,
     state: "info",
-    stateLabel: isProgress ? "進捗追記" : "回答済み",
-    // 事実の記録であってAIの提案ではない。生成ラベルは付けない。
-    generated: null,
-    reasonShown: isProgress
-      ? "進捗の追記です。採るか見送るかはまだ決まっていません。"
-      : "回答済みです。報告を採るかはまだ決まっていません。",
+    // 生成ラベル（AI提案）と重ねない。DesktopのAgent Deskと同じ「変更案」を使う。
+    stateLabel: "変更案",
+    generated: "ai_suggestion",
+    reasonShown: "AIからの変更案が未処理です。採るまで正式データは変わりません。",
     pathLabel: pathLabel(item.themeName ?? themeName, item.taskTitle),
     sourceLabel: null,
     sourceId: item.sourceId,
-    actions: [REVIEW_WORK, OPEN_TASK],
+    actions: [{ id: "view_proposal", label: "提案を見る", role: "primary" }, DISMISS],
     detail: {
       title: item.headline || item.summary,
       rows: [
-        { label: "対象Task", value: item.taskTitle ?? item.taskId },
-        { label: "出所", value: item.agentLabel ?? "不明" },
-        ...(item.workAttemptId
-          ? [{ label: "作業単位", value: item.workAttemptId.slice(0, 8) }]
-          : []),
+        { label: "求めること", value: item.questionOrAction },
+        { label: "対象Task", value: item.taskTitle ?? item.taskId ?? "Taskに紐づかない提案" },
+        { label: "出所", value: agentLabel ?? "不明" },
         ...(item.createdAt
           ? [
               {
@@ -307,16 +184,8 @@ export function buildLiveFeed(input: LiveFeedInput): LiveFeed {
   const attention = buildAttentionQueue({
     tasks,
     proposals: input.proposals,
-    receipts: input.receipts,
     themes,
   });
-  const confirmations = buildConfirmationQueue({
-    tasks,
-    proposals: input.proposals,
-    receipts: input.receipts,
-    themes,
-  });
-
   const items: FeedItem[] = attention.map((item) =>
     attentionRow(
       item,
@@ -324,17 +193,6 @@ export function buildLiveFeed(input: LiveFeedInput): LiveFeed {
       item.taskId ? deadlineOf(schedules, item.taskId) : null,
     ),
   );
-
-  // 判断ではないが未決着の報告（確認待ち）。**要対応の件数へは数えない。**
-  for (const confirmation of confirmations) {
-    items.push(
-      confirmationRow(
-        confirmation,
-        confirmation.themeId ? (themeNames.get(confirmation.themeId) ?? null) : null,
-        deadlineOf(schedules, confirmation.taskId),
-      ),
-    );
-  }
 
   for (const task of tasks) {
     if (task.deleted_at) continue;

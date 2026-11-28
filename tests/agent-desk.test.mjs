@@ -14,9 +14,11 @@ const agentActivity = readFileSync(
 );
 
 test("AIの動きは右レールへ縦に並べ、4列Kanbanにしない（#599）", () => {
-  for (const heading of ["対応キュー", "AI活動", "今見るもの", "再発見"]) {
+  for (const heading of ["AI活動", "今見るもの", "再発見"]) {
     assert.ok(rail.includes(`<h2>${heading}</h2>`), `見出し ${heading} がない`);
   }
+  // 対応キュー（要対応の列）は #755 束10b で外した。
+  assert.equal(rail.includes("<h2>対応キュー</h2>"), false);
   assert.doesNotMatch(rail, /kanban/i);
 });
 
@@ -28,51 +30,24 @@ test("開始を偽装せず、取得済みとも表示しない（#599）", () =
   assert.ok(agentActivity.includes("deriveAgentWorkState"));
 });
 
-test("成果確認の読み順と操作名が設計どおり（#599）", () => {
-  const order = ["成果", "確認できたこと", "未確認事項", "Taskenへ反映する内容"];
-  let cursor = -1;
-  for (const label of order) {
-    const index = feedPage.indexOf(`<dt>${label}</dt>`);
-    assert.ok(index > cursor, `${label} の順序が違う`);
-    cursor = index;
-  }
-  assert.ok(feedPage.includes("採って続ける"));
-  assert.ok(feedPage.includes("採って完了"));
-  assert.ok(feedPage.includes("修正を依頼"));
-  assert.ok(feedPage.includes("Taskも完了する"));
-});
-
-test("Task完了は選ばれていない明示オプションにする（#599）", () => {
-  // 既定の主操作は「採って続ける」（報告だけを採る）。チェックで初めて完了へ変わる（処理中は送信中の文言）。
-  assert.match(feedPage, /completeTask\s*\n?\s*\?\s*"採って完了"\s*\n?\s*:\s*"採って続ける"/);
-  assert.ok(feedPage.includes("useState(false)"));
-});
-
-test("送信中は操作名を状態へ変え、二重送信を防ぐ（design-guide §5）", () => {
-  assert.match(feedPage, /\{busy\s*\n?\s*\?\s*"処理中"/);
-  assert.match(feedPage, /\{busy \? "送信中" : "修正を依頼"\}/);
-});
-
-test("回答は既存Commandへ渡し、Task完了とは別操作にする（#599）", () => {
-  assert.ok(feedPage.includes('name: "ReplyToAgentRequest"'));
-  assert.ok(feedPage.includes('name: "ApplyTaskWorkProposal"'));
-  assert.ok(feedPage.includes('name: "AcceptTaskWork"'));
-  assert.ok(feedPage.includes('name: "ReturnTaskWork"'));
-  // 採用と完了は二つのCommand。前半だけ成功した場合を全体の失敗にしない。
-  assert.ok(feedPage.includes("Task完了だけを再試行できます"));
-});
-
 test("採用はTaskの完了と混同しない文言にする（#602 報告だけ採用）", () => {
   // 採用しただけの報告を「Taskは継続」として読ませる。
   assert.ok(rail.includes('"受入れ済み／Taskは継続"'));
   assert.ok(rail.includes('"受入れ済み／Task完了"'));
-  assert.ok(feedPage.includes("報告を採りました。Taskは継続します。"));
-  assert.ok(feedPage.includes("修正を依頼しました。Taskは継続します。"));
+});
+
+// #755 束10b: Feedの、AIの質問への回答・成果確認（採って続ける・採って完了）・修正依頼は外した。
+// 前の版の作業報告の案は、ほかの案と同じ提案の面（ProposalDetail）で採るか見送るかだけを決める。
+test("Feedは委任の流れのCommandを送らず、作業報告の案も提案の面で決める（#755 束10b）", () => {
+  for (const name of ["ReplyToAgentRequest", "AcceptTaskWork", "ReturnTaskWork"])
+    assert.equal(feedPage.includes(`name: "${name}"`), false, name);
+  for (const label of ["採って続ける", "採って完了", "修正を依頼", "回答を送る"])
+    assert.equal(feedPage.includes(label), false, label);
+  assert.match(feedPage, /function usesProposalDetail[\s\S]*?item\.kind === "proposal_pending"/);
 });
 
 test("独自の状態管理を持たず、共通projectionを使う（#599）", () => {
   // レールはread modelだけを描く。選択や入力の正本も持たない。
   assert.doesNotMatch(rail, /localStorage/);
   assert.ok(agentActivity.includes("buildAttentionQueue") || rail.includes("buildAgentActivity"));
-  assert.ok(feedPage.includes("taskWorkEntry"));
 });

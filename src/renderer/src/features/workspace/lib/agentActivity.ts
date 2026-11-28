@@ -127,7 +127,7 @@ export function buildAgentActivity(input: AgentActivityInput): AgentActivity[] {
   const receipts = asRows(input.receipts);
   const themes = asRows(input.themes);
 
-  const attention = buildAttentionQueue({ tasks, proposals, receipts, themes });
+  const attention = buildAttentionQueue({ tasks, proposals, themes });
   const posts = buildPostsFromProposals({ proposals, themes, tasks });
 
   /**

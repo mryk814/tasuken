@@ -133,17 +133,14 @@ import "./TaskBoard.css";
 function TaskConversationPanel({
   task,
   data,
-  executeCommand,
   saveEntities,
   setToast,
 }: {
   task: Task;
   data: WorkspaceData;
-  executeCommand?: ExecuteCommand;
   saveEntities?: SaveEntities;
   setToast: PageProps["setToast"];
 }) {
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [comment, setComment] = useState("");
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
@@ -167,15 +164,7 @@ function TaskConversationPanel({
     proposals: data.ai_proposals,
   }).filter((post) => post.replyTo && rootIds.has(post.replyTo));
   const progress = model.reports.filter((report) => report.action === "append_receipt");
-  const attentionSources = new Set(model.attention.map((item) => item.sourceRef.id));
-  const reports = model.reports.filter(
-    (report) =>
-      report.action !== "append_receipt" &&
-      !attentionSources.has(report.receiptId || report.proposalId || ""),
-  );
-  const draft = (id: string) => drafts[id] || "";
-  const setDraft = (id: string, value: string) =>
-    setDrafts((current) => ({ ...current, [id]: value }));
+  const reports = model.reports.filter((report) => report.action !== "append_receipt");
   async function perform(action: () => Promise<unknown>, message: string, clear?: () => void) {
     if (lock.current) return;
     lock.current = true;
@@ -193,39 +182,6 @@ function TaskConversationPanel({
       lock.current = false;
       setBusy(false);
     }
-  }
-  function command(
-    name: Parameters<ExecuteCommand>[0]["name"],
-    payload: unknown,
-    proposalId?: string,
-  ) {
-    if (!executeCommand)
-      return Promise.reject(new Error("操作できません。画面を開き直してください。"));
-    const proposal = data.ai_proposals.find((row) => row.id === proposalId);
-    return executeCommand({
-      commandId: crypto.randomUUID(),
-      name,
-      payload,
-      actor: { kind: "user" },
-      source: "main_ui",
-      issuedAt: new Date().toISOString(),
-      expectedVersions: [
-        {
-          type: "task",
-          id: task.id,
-          version: Number(data.tasks.find((row) => row.id === task.id)?.version || 0),
-        },
-        ...(proposal
-          ? [
-              {
-                type: "ai_proposal" as const,
-                id: proposal.id,
-                version: Number(proposal.version || 0),
-              },
-            ]
-          : []),
-      ],
-    } as Parameters<ExecuteCommand>[0]);
   }
   async function addComment() {
     if (!saveEntities || !comment.trim()) return;
@@ -273,7 +229,7 @@ function TaskConversationPanel({
       <h3>課題のやり取り</h3>
       <strong>{taskNextTurn(task, model)}</strong>
       <p className="field-help">
-        Task状態とAI報告の確認は別です。報告を採った後もTaskは継続します。
+        AIの報告を採ってもTaskは変わりません。完了・再開はTaskからそのまま行えます。
       </p>
       {(task.handoff_instruction || task.handoff_expected_result) && (
         <article>
@@ -282,140 +238,6 @@ function TaskConversationPanel({
           <p>{task.handoff_expected_result}</p>
         </article>
       )}
-      {model.attention.map((item) => {
-        const proposal = data.ai_proposals.find((row) => row.id === item.sourceRef.id);
-        const entry = proposal
-          ? taskWorkEntry(proposal)
-          : data.work_receipts.find((row) => row.id === item.sourceRef.id);
-        const lines = (value: unknown) =>
-          Array.isArray(value)
-            ? value.map(String).join("\n")
-            : typeof value === "string"
-              ? value
-              : "";
-        const answer = item.kind !== "review_report";
-        return (
-          <article key={item.attentionId}>
-            <h4>{answer ? "質問・判断" : "成果確認"}</h4>
-            <p>{item.summary || item.headline}</p>
-            {answer ? (
-              <>
-                <p>{lines(entry?.needed_input)}</p>
-              </>
-            ) : (
-              <>
-                <strong>確認できたこと</strong>
-                <p>{lines(entry?.verification) || "記録なし"}</p>
-                <strong>未確認事項</strong>
-                <p>{lines(entry?.remaining_work) || "記録なし"}</p>
-                <p>Taskenへ反映する内容: 報告を作業記録へ保存。Taskは継続。</p>
-              </>
-            )}
-            <label>
-              {answer ? "返答" : "修正してほしい内容"}
-              <textarea
-                aria-label={answer ? "質問への返答" : "修正してほしい内容"}
-                value={draft(item.attentionId)}
-                onChange={(event) => setDraft(item.attentionId, event.target.value)}
-                maxLength={answer ? 4000 : 2000}
-              />
-            </label>
-            <div className="task-conversation-actions">
-              {answer ? (
-                <button
-                  type="button"
-                  className="primary-button"
-                  disabled={
-                    busy || !executeCommand || !item.requestId || !draft(item.attentionId).trim()
-                  }
-                  onClick={() =>
-                    void perform(
-                      () =>
-                        command("ReplyToAgentRequest", {
-                          taskId: task.id,
-                          requestId: item.requestId,
-                          body: draft(item.attentionId).trim(),
-                        }),
-                      "回答を保存しました。AIの再開待ちです。",
-                      () => setDraft(item.attentionId, ""),
-                    )
-                  }
-                >
-                  回答を送る
-                </button>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="primary-button"
-                    disabled={busy || !executeCommand}
-                    onClick={() =>
-                      void perform(
-                        () =>
-                          proposal
-                            ? command(
-                                "ApplyTaskWorkProposal",
-                                { proposalId: proposal.id, decision: "accept" },
-                                proposal.id,
-                              )
-                            : command("AcceptTaskWork", {
-                                taskId: task.id,
-                                receiptId: item.sourceRef.id,
-                                completeTask: false,
-                              }),
-                        "報告を採りました。Taskは継続します。",
-                      )
-                    }
-                  >
-                    採って続ける
-                  </button>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    disabled={busy || !executeCommand || !draft(item.attentionId).trim()}
-                    onClick={() =>
-                      void perform(
-                        () =>
-                          command("ReturnTaskWork", {
-                            taskId: task.id,
-                            receiptId: item.sourceRef.id,
-                            reviewNote: draft(item.attentionId).trim(),
-                          }),
-                        "修正を依頼しました。Taskは継続します。",
-                        () => setDraft(item.attentionId, ""),
-                      )
-                    }
-                  >
-                    修正を依頼
-                  </button>
-                </>
-              )}
-            </div>
-            {answer && !item.requestId && (
-              <p className="field-help">
-                質問IDのない旧報告です。返答はAIとの会話で直接伝えてください。
-              </p>
-            )}
-          </article>
-        );
-      })}
-      {task.intended_executor === "ai_agent" &&
-        task.work_state === "accepted" &&
-        !["done", "cancelled"].includes(task.state) && (
-          <button
-            type="button"
-            className="primary-button"
-            disabled={busy || !executeCommand}
-            onClick={() =>
-              void perform(
-                () => command("AcceptTaskWork", { taskId: task.id, completeTask: true }),
-                "Work Receiptを承認し、Taskを完了しました。",
-              )
-            }
-          >
-            Taskを完了
-          </button>
-        )}
       {task.work_review_note && (
         <article>
           <strong>修正依頼</strong>
@@ -625,113 +447,16 @@ function receiptExternalReferences(receipt: WorkReceipt) {
   }
 }
 
-function TaskWorkSection({
-  task,
-  receipts,
-  executeCommand,
-  setToast,
-}: {
-  task: Task;
-  receipts: WorkReceipt[];
-  executeCommand?: ExecuteCommand;
-  setToast: (message: string, tone?: "info" | "success" | "warning" | "danger") => void;
-}) {
-  const [summary, setSummary] = useState("");
-  const [completedItems, setCompletedItems] = useState("");
-  const [changedItems, setChangedItems] = useState("");
-  const [verification, setVerification] = useState("");
-  const [remainingWork, setRemainingWork] = useState("");
-  const [reviewNote, setReviewNote] = useState("");
-  const [busy, setBusy] = useState(false);
-  const workState =
-    task.work_state ||
-    (task.intended_executor === "ai_agent" ? "ready_for_agent" : "not_delegated");
+/**
+ * 前の版で残った作業報告（work_receipt）を読むだけの履歴。報告の追加・承認・差し戻しは
+ * #755 束10b で外した（AIの作業は記録として日誌に入り、Taskは本人がそのまま完了・再開できる）。
+ */
+function TaskWorkSection({ task, receipts }: { task: Task; receipts: WorkReceipt[] }) {
   const sortedReceipts = [...receipts]
     .filter((receipt) => receipt.task_id === task.id)
     .sort((a, b) => b.reported_at.localeCompare(a.reported_at));
-  const expectedVersion = Number((task as unknown as Record<string, unknown>).version || 0);
-  const executorKind =
-    task.intended_executor === "ai_agent"
-      ? "ai_agent"
-      : task.intended_executor === "human"
-        ? "human"
-        : "self";
-  const executorLabel =
-    task.executor_identity ||
-    (executorKind === "ai_agent" ? "AI agent" : executorKind === "human" ? "人" : "自分");
-  const hasWorkHistory = sortedReceipts.length > 0;
-  const hasDelegatedWork =
-    (task.requester || "self") !== "self" ||
-    (task.intended_executor || "self") !== "self" ||
-    workState !== "not_delegated" ||
-    hasWorkHistory;
-  const [workOpen, setWorkOpen] = useState(hasWorkHistory || workState !== "not_delegated");
-  const run = async (
-    name: CommandEnvelope["name"],
-    payload: CommandEnvelope["payload"],
-    message: string,
-  ) => {
-    if (!executeCommand || busy) return;
-    setBusy(true);
-    try {
-      await executeCommand({
-        commandId: uuid(),
-        name,
-        payload,
-        actor: { kind: "user" },
-        source: "main_ui",
-        expectedVersions: [{ type: "task", id: task.id, version: expectedVersion }],
-        issuedAt: new Date().toISOString(),
-      } as CommandEnvelope);
-      setToast(message, "success");
-      setSummary("");
-      setCompletedItems("");
-      setChangedItems("");
-      setVerification("");
-      setRemainingWork("");
-      setReviewNote("");
-    } catch (error) {
-      setToast(
-        `Work stateを更新できませんでした。${error instanceof Error ? error.message : String(error)}`,
-        "danger",
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-  const report = (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const trimmed = summary.trim();
-    if (!trimmed) {
-      setToast("報告の概要を入力してください。", "warning");
-      return;
-    }
-    const reportedAt = new Date().toISOString();
-    void run(
-      "ReportTaskDone",
-      {
-        taskId: task.id,
-        receipt: {
-          id: uuid(),
-          task_id: task.id,
-          executor_kind: executorKind,
-          executor_label: executorLabel,
-          started_at: task.work_started_at || reportedAt,
-          reported_at: reportedAt,
-          summary: trimmed,
-          completed_items: splitWorkLines(completedItems),
-          changed_or_created_items: splitWorkLines(changedItems),
-          verification: splitWorkLines(verification),
-          remaining_work: splitWorkLines(remainingWork),
-          source_session: null,
-        },
-      },
-      "Work Receiptを追加しました。人間の確認待ちです。",
-    );
-  };
-  if (!hasDelegatedWork || !executeCommand) {
-    return null;
-  }
+  const [workOpen, setWorkOpen] = useState(true);
+  if (sortedReceipts.length === 0) return null;
   return (
     <details
       className="drawer-subsection drawer-disclosure task-work-disclosure"
@@ -744,144 +469,52 @@ function TaskWorkSection({
         </span>
       </summary>
       <div className="drawer-disclosure-body">
-        {hasDelegatedWork &&
-          (sortedReceipts.length > 0 ? (
-            <div className="task-learning-list" aria-label="Work Receipt一覧">
-              {sortedReceipts.map((receipt) => (
-                <article className="task-learning-item" key={receipt.id}>
-                  <div className="section-heading">
-                    <strong>{receipt.executor_label}</strong>
-                    <small>{formatDate(receipt.reported_at)}</small>
-                  </div>
-                  <p>{receipt.summary}</p>
-                  {receipt.completed_items?.length > 0 && (
-                    <p>
-                      <strong>完了:</strong> {receipt.completed_items.join("、")}
-                    </p>
-                  )}
-                  {receipt.changed_or_created_items?.length > 0 && (
-                    <p>
-                      <strong>変更・作成:</strong> {receipt.changed_or_created_items.join("、")}
-                    </p>
-                  )}
-                  {receipt.verification?.length ? (
-                    <p>
-                      <strong>検証:</strong> {receipt.verification.join("、")}
-                    </p>
-                  ) : null}
-                  {receipt.remaining_work?.length ? (
-                    <p>
-                      <strong>残り:</strong> {receipt.remaining_work.join("、")}
-                    </p>
-                  ) : null}
-                  {receiptExternalReferences(receipt).length > 0 && (
-                    <div className="task-work-external-references" aria-label="External references">
-                      {receiptExternalReferences(receipt).map((reference) => (
-                        <a
-                          key={`${reference.kind}:${reference.url}`}
-                          href={reference.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          title={EXTERNAL_REFERENCE_KIND_LABELS[reference.kind]}
-                        >
-                          {reference.display_label}
-                        </a>
-                      ))}
-                    </div>
-                  )}
-                </article>
-              ))}
-            </div>
-          ) : (
-            <p className="field-help">まだ作業報告はありません。</p>
-          ))}
-        {hasDelegatedWork && workState === "in_progress" && (
-          <form className="form-grid" onSubmit={report}>
-            <Field label="報告の概要">
-              <textarea
-                value={summary}
-                onChange={(event) => setSummary(event.target.value)}
-                required
-              />
-            </Field>
-            <Field label="完了した項目">
-              <textarea
-                value={completedItems}
-                onChange={(event) => setCompletedItems(event.target.value)}
-                placeholder="1行1項目"
-              />
-            </Field>
-            <Field label="変更・作成した項目">
-              <textarea
-                value={changedItems}
-                onChange={(event) => setChangedItems(event.target.value)}
-                placeholder="1行1項目"
-              />
-            </Field>
-            <Field label="検証">
-              <textarea
-                value={verification}
-                onChange={(event) => setVerification(event.target.value)}
-                placeholder="1行1項目"
-              />
-            </Field>
-            <Field label="残りの作業">
-              <textarea
-                value={remainingWork}
-                onChange={(event) => setRemainingWork(event.target.value)}
-                placeholder="1行1項目"
-              />
-            </Field>
-            <button className="primary-button" type="submit" disabled={busy}>
-              報告を追加する
-            </button>
-          </form>
-        )}
-        {["reported_done", "needs_human_review", "accepted"].includes(workState) &&
-          !["done", "cancelled"].includes(task.state) &&
-          sortedReceipts[0] && (
-            <div className="drawer-actions">
-              <button
-                className="primary-button"
-                type="button"
-                disabled={busy}
-                onClick={() =>
-                  void run(
-                    "AcceptTaskWork",
-                    { taskId: task.id, completeTask: true },
-                    "Work Receiptを承認し、Taskを完了しました。",
-                  )
-                }
-              >
-                承認して完了
-              </button>
-              {workState !== "accepted" && (
-                <>
-                  <Field label="差戻し理由">
-                    <textarea
-                      value={reviewNote}
-                      onChange={(event) => setReviewNote(event.target.value)}
-                      required
-                    />
-                  </Field>
-                  <button
-                    className="secondary-button"
-                    type="button"
-                    disabled={busy || !reviewNote.trim()}
-                    onClick={() =>
-                      void run(
-                        "ReturnTaskWork",
-                        { taskId: task.id, reviewNote },
-                        "Work Receiptを差し戻しました。",
-                      )
-                    }
-                  >
-                    差し戻す
-                  </button>
-                </>
+        <div className="task-learning-list" aria-label="Work Receipt一覧">
+          {sortedReceipts.map((receipt) => (
+            <article className="task-learning-item" key={receipt.id}>
+              <div className="section-heading">
+                <strong>{receipt.executor_label}</strong>
+                <small>{formatDate(receipt.reported_at)}</small>
+              </div>
+              <p>{receipt.summary}</p>
+              {receipt.completed_items?.length > 0 && (
+                <p>
+                  <strong>完了:</strong> {receipt.completed_items.join("、")}
+                </p>
               )}
-            </div>
-          )}
+              {receipt.changed_or_created_items?.length > 0 && (
+                <p>
+                  <strong>変更・作成:</strong> {receipt.changed_or_created_items.join("、")}
+                </p>
+              )}
+              {receipt.verification?.length ? (
+                <p>
+                  <strong>検証:</strong> {receipt.verification.join("、")}
+                </p>
+              ) : null}
+              {receipt.remaining_work?.length ? (
+                <p>
+                  <strong>残り:</strong> {receipt.remaining_work.join("、")}
+                </p>
+              ) : null}
+              {receiptExternalReferences(receipt).length > 0 && (
+                <div className="task-work-external-references" aria-label="External references">
+                  {receiptExternalReferences(receipt).map((reference) => (
+                    <a
+                      key={`${reference.kind}:${reference.url}`}
+                      href={reference.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      title={EXTERNAL_REFERENCE_KIND_LABELS[reference.kind]}
+                    >
+                      {reference.display_label}
+                    </a>
+                  ))}
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
       </div>
     </details>
   );
@@ -1314,20 +947,17 @@ export function EntityDrawer({
             key={`conversation:${task.id}`}
             task={task}
             data={data}
-            executeCommand={executeCommand}
             saveEntities={saveEntities}
             setToast={setToast}
           />
           {task.intended_executor !== "ai_agent" && (
             <TaskWorkSection
-              key={`${task.id}:${task.work_state || task.intended_executor || "not_delegated"}`}
+              key={task.id}
               task={task}
               receipts={
                 (data.work_receipts ||
                   []) as unknown as import("../domain-model/types").WorkReceipt[]
               }
-              executeCommand={executeCommand}
-              setToast={setToast}
             />
           )}
           <details className="drawer-subsection drawer-disclosure task-related-disclosure">
@@ -1827,18 +1457,15 @@ function EditDrawer({
             key={`conversation:${taskForWorkSection.id}`}
             task={taskForWorkSection}
             data={data}
-            executeCommand={_executeCommand}
             saveEntities={saveEntities}
             setToast={setToast}
           />
         )}
         {taskForWorkSection && taskForWorkSection.intended_executor !== "ai_agent" && (
           <TaskWorkSection
-            key={`${taskForWorkSection.id}:${taskForWorkSection.work_state || taskForWorkSection.intended_executor || "not_delegated"}`}
+            key={taskForWorkSection.id}
             task={taskForWorkSection}
             receipts={(data.work_receipts || []) as unknown as WorkReceipt[]}
-            executeCommand={_executeCommand}
-            setToast={setToast}
           />
         )}
       </div>

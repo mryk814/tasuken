@@ -27,7 +27,6 @@
       "$.entity.description: string",
       "$.entity.device_id: string",
       "$.entity.id: string",
-      "$.entity.intended_executor: string=\"self\"",
       "$.entity.primary_repository_context_id: null",
       "$.entity.priority: string=\"normal\"",
       "$.entity.project_id: string=\"theme-personal-default\"",
@@ -41,10 +40,6 @@
       "$.entity.title: string",
       "$.entity.updated_at: string",
       "$.entity.version: number",
-      "$.entity.work_reported_at: null",
-      "$.entity.work_review_note: null",
-      "$.entity.work_started_at: null",
-      "$.entity.work_state: string=\"not_delegated\"",
       "$.entity: object",
       "$.entityId: string",
       "$.entityType: string",
@@ -193,7 +188,6 @@
       "$.entity.description: string",
       "$.entity.device_id: string",
       "$.entity.id: string",
-      "$.entity.intended_executor: string=\"self\"",
       "$.entity.place_reminder.days: array",
       "$.entity.place_reminder.latitude: number",
       "$.entity.place_reminder.longitude: number",
@@ -215,10 +209,6 @@
       "$.entity.title: string",
       "$.entity.updated_at: string",
       "$.entity.version: number",
-      "$.entity.work_reported_at: null",
-      "$.entity.work_review_note: null",
-      "$.entity.work_started_at: null",
-      "$.entity.work_state: string=\"not_delegated\"",
       "$.entity: object",
       "$.entityId: string",
       "$.entityType: string",
@@ -443,6 +433,12 @@
       "shape_sha256": "30ea9b993a6e6690679afd80c1ddf532122e1c51a8ecd7a2b7a00cf043cdb9b1",
       "desktop_first": false,
       "note": "Note の正本 Markdown の結び付けに storage_root_id / relative_path を追加（#814 ルート相対化）。キーの追加のみで、旧い Desktop もそのまま取り込める。"
+    },
+    {
+      "date": "2026-11-29",
+      "shape_sha256": "4d39fdfc66dd871ee2fdfbb1ac6ddb80156eccc734a9e2e147cd254249c6c031",
+      "desktop_first": false,
+      "note": "AI が作る Task に担当と作業の状態（intended_executor・work_state・work_started_at・work_reported_at・work_review_note）を書かなくなった（#755 束10b）。キーが減っただけで、古い Desktop も欄の無い Task を自分の担当として取り込める。"
     }
   ]
 }

@@ -137,13 +137,6 @@ export const ACTION_DEFINITIONS = {
     role: "secondary",
     availability: "when-selection",
   },
-  aiProposalAcceptAndComplete: {
-    id: "aiProposalAcceptAndComplete",
-    label: "採って完了",
-    icon: IconCheck,
-    role: "primary",
-    availability: "when-selection",
-  },
   actionCancel: {
     id: "actionCancel",
     label: "キャンセル",

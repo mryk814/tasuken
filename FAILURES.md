@@ -10,6 +10,14 @@
 - 直し方: その試験に await を付けた。
 - 再発防止: 記録だけ（`npm run ci` の全体の試験が機械的に見つける）。関数の同期・非同期や返り値の形を変えた枝は、載せ直した後に `rg "<関数名>\("` で呼び手を探し直す。
 
+## 2026-11-29 作業報告の案の採否を中の Command に任せたら、同じ決定の再送が競合になった（#755 束10b）
+
+- しようとしたこと: ApplyTaskWorkProposal の採否を、案の状態を変える ApplyAiProposal（同じ commandId）を呼ぶだけの形にした。
+- 起きたこと: mobile-gateway-phase4a の「同じ決定の再送は 200」が 409 で落ちた。スマホの送信待ちと Desktop の預かった決定は、同じ commandId で送り直す。
+- 原因: 保存した答え（change_event の receipt_json と command_fingerprint）が、中の Command の payload（proposal と candidates）の指紋で残り、外から届いた payload（proposalId と decision）の再送と指紋が合わなかった（COMMAND_ID_REUSED）。前の版は mergeCommandReceipts が外側の Command の指紋で書き直していた。
+- 直し方: 中の Command の答えを、外側の Command の名前と指紋で書き直して残した（applyTaskWorkProposal の終わり）。同じ envelope の再送が保存済みの答えを返し、Event を増やさないことを task-work-receipts の試験に足した。
+- 再発防止: 試験（再送の試験が二つの層で見る）。別の Command に処理を任せる Command を作る時は、答えを外側の指紋で残す（コードの横に書いた）。
+
 ## 2026-11-22 画面の文を変えて試験を通してから commit したら、文の照合の試験が落ちた（#810）
 
 - しようとしたこと: 日誌の欄（ActivityLogPanel.tsx）の説明の文を変え、today-ia の文の照合を新しい文に書き換えて、試験を通してから commit した。

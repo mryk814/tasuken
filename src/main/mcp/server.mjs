@@ -1003,7 +1003,7 @@ export function createTaskenMcpServer(options = {}) {
     "tasken.decide_proposal",
     {
       description:
-        "Accept or reject a pending work report or Note Proposal on the user's words (said is required). complete_task also completes the Task. Other kinds: ask the user to decide in Tasken.",
+        "Accept or reject a pending work report or Note Proposal on the user's words (said is required); adopting a report never changes the Task. Other kinds: ask the user to decide in Tasken.",
       inputSchema: aiProposalDecisionRequestSchema,
       annotations: DESTRUCTIVE_WRITE_ANNOTATIONS,
     },

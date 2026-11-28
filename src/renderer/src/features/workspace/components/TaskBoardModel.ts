@@ -79,7 +79,6 @@ export const AGENT_TURN_LABELS: Record<AgentWorkReadModel["state"], string> = {
   not_delegated: "次: 自分",
   start_waiting: "次: AI · 開始は未確認",
   working: "次: AI · 作業中",
-  answer_waiting: "次: 自分 · 回答",
   decision_waiting: "次: 自分 · 判断",
   answered_resume_waiting: "次: AI · 再開待ち",
   review_waiting: "次: 自分 · 成果確認",

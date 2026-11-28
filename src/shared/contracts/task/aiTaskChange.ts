@@ -61,7 +61,7 @@ export const aiChecklistItemInputSchema = z
   .strict();
 
 /**
- * AIが直接変えてよいTaskの欄（許可リスト）。完了・再開・削除は`action`で、委任は`intended_executor`で行う。
+ * AIが直接変えてよいTaskの欄（許可リスト）。完了・再開・削除は`action`で行う。委任の欄（intended_executor・依頼文）は\n * 理由を伝えて断るためだけに残す（#755 束10b から書かない。DELEGATION_RETIRED）。
  * 状態・AIの出所・作業の記録・繰り返し・画像・リポジトリの紐付けは受けない。
  */
 export const aiTaskEditSchema = z
@@ -103,20 +103,20 @@ export const aiTaskEditSchema = z
       .enum(["self", "ai_agent"])
       .optional()
       .describe(
-        "self = take back a Task delegated earlier. New delegation (ai_agent) is refused: change the Task directly instead.",
+        "Refused: delegation was removed and is no longer written; change the Task directly instead.",
       ),
     handoff_expected_result: z
       .string()
       .max(2_000)
       .nullable()
       .optional()
-      .describe("Only null (clear); delegation was removed."),
+      .describe("Refused: delegation was removed."),
     handoff_instruction: z
       .string()
       .max(4_000)
       .nullable()
       .optional()
-      .describe("Only null (clear); delegation was removed."),
+      .describe("Refused: delegation was removed."),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, {

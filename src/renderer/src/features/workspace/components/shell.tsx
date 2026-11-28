@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { buildAttentionQueue, countAttention } from "../../../../../shared/contracts/task/public";
 import {
   IconArrowLeft,
   IconArrowRight,
@@ -441,24 +440,11 @@ export function Sidebar({
       return Boolean(due && (due < today || isScheduleOverdueAt(s, nowMinute)));
     }).length;
   }, [domain, today, nowMinute]);
-  // Feedのbadgeは、AIが答えを待っている質問・判断の数だけ（2026-10-06に対応待ちタブを廃止）。
-  // 成果の確認や変更案はホームの投稿として並び、AI印で見分ける。
-  const proposalCount = useMemo(
-    () =>
-      countAttention(
-        buildAttentionQueue({
-          tasks: domain.tasks,
-          proposals: domain.ai_proposals,
-          receipts: domain.work_receipts,
-          themes,
-        }).filter((item) => item.kind === "answer_request" || item.kind === "decision_request"),
-      ),
-    [domain.tasks, domain.ai_proposals, domain.work_receipts, themes],
-  );
+  // Feedのbadgeは出さない。AIが答えを待つ質問・判断（委任の流れ）は #755 束10b で外した。
+  // 変更案はホームの投稿として並び、AI印で見分ける（2026-10-06に対応待ちタブを廃止）。
   const countByRoute: Record<string, number> = {
     today: todayCount,
     todo: overdueTasks,
-    feed: proposalCount,
     debrief: debriefCount,
   };
   // 時刻を過ぎたリマインダー。Todayに今日やることの数とは別のベル付きバッジで出す。

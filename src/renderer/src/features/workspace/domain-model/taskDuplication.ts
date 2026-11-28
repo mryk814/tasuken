@@ -6,21 +6,22 @@ export interface DuplicatedTaskBundle {
 }
 
 /**
- * 複製・繰り返しの次の回は、AIへの委任を引き継がない（#755 束10a）。AIへの新しい委任の入口は外したので、
- * 写しで委任を作らない。元のTaskの委任の値は書き換えない（委任の欄を書かなくするのは束10b）。
+ * 複製・繰り返しの次の回は、AIへの委任を引き継がない（#755 束10a）。委任の欄は書かない（#755 束10b）
+ * ので、写しには欄そのものを持たせない（undefined は保存で落ちる。無い欄は自分の担当と同じに読む）。
+ * 元のTaskの委任の値は書き換えない。
  */
 export const UNDELEGATED_COPY = {
-  intended_executor: "self",
-  executor_identity: null,
-  work_state: "not_delegated",
-  work_attempt_id: null,
-  work_started_at: null,
-  work_reported_at: null,
-  work_review_note: null,
-  handoff_expected_result: null,
-  handoff_instruction: null,
-  handoff_context_ref: null,
-  handoff_requested_at: null,
+  intended_executor: undefined,
+  executor_identity: undefined,
+  work_state: undefined,
+  work_attempt_id: undefined,
+  work_started_at: undefined,
+  work_reported_at: undefined,
+  work_review_note: undefined,
+  handoff_expected_result: undefined,
+  handoff_instruction: undefined,
+  handoff_context_ref: undefined,
+  handoff_requested_at: undefined,
 } as const satisfies Partial<Task>;
 
 function cloneRepeatRule(rule?: TaskRepeatRule | null): TaskRepeatRule | null {

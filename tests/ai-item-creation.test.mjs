@@ -176,8 +176,8 @@ test("explicit creation-only headless and actual stdio MCP: scope, persistence, 
     try {
       const task = db.get("task", result[0].entity.id);
       assert.equal(task.requester, "self");
-      assert.equal(task.intended_executor, "self");
-      assert.equal(task.work_state, "not_delegated");
+      assert.equal(task.intended_executor, undefined);
+      assert.equal(task.work_state, undefined);
       assert.equal(task.ai_authority, "ai_generated");
       assert.equal(db.list("schedule").length, 0);
       assert.equal(db.list("task").length, 1);
@@ -458,7 +458,7 @@ test("Desktop: 直接の書き込みは設定をその場で読み、Theme・期
       ],
     );
     assert.equal(task.ai_authority, "ai_generated");
-    assert.equal(task.intended_executor, "self");
+    assert.equal(task.intended_executor, undefined);
     const schedule = db.list("schedule").find((entry) => entry.owner_id === task.id);
     assert.equal(schedule.end_date, "2026-11-20");
     assert.equal(schedule.start_date, null);
@@ -594,7 +594,7 @@ test("creation-only replica joins while empty and publishes personal Task/Note t
     assert.equal(task.workspace_id, host.workspaceId);
     await core.syncNow();
     await sync.syncNow();
-    assert.equal(host.get("task", task.entity.id).intended_executor, "self");
+    assert.equal(host.get("task", task.entity.id).intended_executor, undefined);
     assert.equal(host.get("note", note.entity.id).body_markdown, request("note").body);
     assert.deepEqual(host.get("task", task.entity.id).ai_creation, task.entity.ai_creation);
     assert.equal(host.get("note", note.entity.id).ai_seen_at, null);

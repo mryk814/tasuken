@@ -60,7 +60,8 @@ test("sidebar count badges are limited to action-driving counts", () => {
   assert.doesNotMatch(shellSource, /dueWaitings/);
   assert.doesNotMatch(shellSource, /knowledgeHealthIssueCount/);
   assert.doesNotMatch(shellSource, /knowledge:\s*knowledgeHealthIssueCount/);
-  assert.match(shellSource, /feed: proposalCount/);
+  // Feedの数字（AIの質問・判断の数）は #755 束10b で外した。
+  assert.doesNotMatch(shellSource, /feed: proposalCount|buildAttentionQueue/);
 });
 
 test("shortcut dialog lists capture window and tray-oriented entries", () => {

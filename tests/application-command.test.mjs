@@ -287,24 +287,27 @@ test("Mobile operation clock values require an offset but are never corrected in
   assert.equal(store.get("capture_entry", "future-capture").captured_at, command.issuedAt);
 });
 
-test("Task delegation rejects malformed Unicode IDs at the Application Command boundary", () => {
+// 委任（DelegateTaskToAgent）は #755 束10b で外し、知らないCommandとして断る。版の検査の
+// 不正なUnicodeは、残るCommandでも同じ境界で断る。
+test("Application Command boundary rejects malformed Unicode IDs and the retired delegation", () => {
   const taskEntityType = "task";
   const base = {
-    commandId: "delegate-invalid-unicode",
-    name: "DelegateTaskToAgent",
+    commandId: "complete-invalid-unicode",
+    name: "CompleteTask",
     actor: { kind: "user", id: "mobile-user" },
     source: "mobile",
-    issuedAt: "2026-08-30T01:00:00.000Z",
-    payload: {
-      taskId: "task-valid",
-      agent: "hermes",
-      contextFingerprint: `sha256:${"a".repeat(64)}`,
-    },
+    issuedAt: "2026-08-30T01:00:00.000+09:00",
+    payload: { taskId: "task-valid" },
     expectedVersions: [{ type: taskEntityType, id: "task-valid", version: 1 }],
   };
   assert.throws(
-    () => parseCommandEnvelope({ ...base, payload: { ...base.payload, taskId: "\ud800" } }),
-    /payload/u,
+    () =>
+      parseCommandEnvelope({
+        ...base,
+        name: "DelegateTaskToAgent",
+        payload: { taskId: "task-valid", agent: "hermes" },
+      }),
+    /Command名が不正です/u,
   );
   assert.throws(
     () =>

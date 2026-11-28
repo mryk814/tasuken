@@ -127,31 +127,32 @@ async function reportedTask(db, core, action = "report_done") {
   });
 }
 
-test("作業報告を本人の言葉で採用し、Taskも完了にする。本人の言葉が無ければ受けない", async (t) => {
+// #755 束10b: 前の版の作業報告の案を採っても、Taskも作業報告（Receipt）も変わらない。
+// 採用と完了を続ける complete_task は、何も保存する前に断る（完了は change_task で行う）。
+test("前の版の作業報告の案を本人の言葉で採る。Taskは変えず、complete_taskと本人の言葉が無いのは断る", async (t) => {
   const { db, core } = await desktop(t);
   const proposal = await reportedTask(db, core);
+  const taskBefore = db.get("task", "task-report");
   const request = {
     proposal_id: proposal.id,
     expected_version: proposal.version,
     decision: "accept",
-    complete_task: true,
-    said: "OK、それで完了にして",
+    said: "OK、それで採って",
     ...who,
   };
   await refused(core.decideProposal({ ...request, said: undefined }), "VALIDATION_FAILED");
+  await refused(core.decideProposal({ ...request, complete_task: true }), "INVALID_TRANSITION");
+  assert.equal(db.get("ai_proposal", proposal.id).status, "pending");
   const decided = await core.decideProposal(request);
   assert.equal(decided.status, "applied");
   assert.equal(decided.proposal_status, "accepted");
-  assert.equal(decided.task.state, "done");
-  assert(db.get("work_receipt", proposal.id), "報告がWork Receiptになる");
-  // 採用の内側で続けて実行した記録（作業の記録・受領）にも、同じ根拠が付く。
-  const inner = [...db.changeEventCommandIdsWithPrefix(`${decided.change_id}:`)];
-  assert(inner.length > 0);
-  const events = [decided.change_id, ...inner].flatMap((id) => db.listChangeEventsByCommandId(id));
-  assert(events.length > 1);
+  assert.deepEqual(db.get("task", "task-report"), taskBefore);
+  assert.equal(db.get("work_receipt", proposal.id), null, "Work Receiptは作らない");
+  const events = db.listChangeEventsByCommandId(decided.change_id);
+  assert(events.length > 0);
   for (const event of events) {
     assert.equal(event.actor_kind, "ai_agent");
-    assert.equal(event.metadata.ai_direct.said, "OK、それで完了にして");
+    assert.equal(event.metadata.ai_direct.said, "OK、それで採って");
   }
   // 再送は同じ結果。決め直しはできない。
   assert.equal((await core.decideProposal(request)).status, "duplicate");

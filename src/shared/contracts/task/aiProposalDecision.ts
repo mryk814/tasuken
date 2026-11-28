@@ -27,7 +27,7 @@ export const aiProposalDecisionRequestSchema = z
     complete_task: z
       .boolean()
       .optional()
-      .describe("Work reports only: also complete the Task. Only when the user said so."),
+      .describe("Refused: adopting a work report never completes a Task; use change_task."),
     said: z
       .string()
       .trim()

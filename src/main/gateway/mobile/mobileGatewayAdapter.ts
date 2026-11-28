@@ -838,11 +838,6 @@ function taskUpdatePatch(patch: MobileTaskFieldPatch) {
   if ("reminderAt" in patch) return { reminder_at: patch.reminderAt };
   if ("todayDate" in patch) return { today_date: patch.todayDate };
   if ("themeId" in patch) return { project_id: patch.themeId };
-  if ("aiReady" in patch) {
-    return patch.aiReady
-      ? { intended_executor: "ai_agent", work_state: "ready_for_agent" }
-      : { intended_executor: "self", work_state: "not_delegated" };
-  }
   if ("checklistItems" in patch) {
     return {
       checklist_items: patch.checklistItems.map((item) => ({
@@ -888,14 +883,6 @@ function taskUpdatePayload(
     changes: taskUpdatePatch(changes),
     base: taskUpdatePatch(command.base as MobileTaskFieldPatch),
   };
-}
-
-function canApplyMobileAiReady(task: TaskReadModel, aiReady: boolean): boolean {
-  if (task.state === "done" || task.state === "cancelled") return false;
-  const workState = canonicalTaskWorkState(task);
-  const isReady = task.intended_executor === "ai_agent" && workState === "ready_for_agent";
-  if (aiReady) return isReady || workState === "not_delegated";
-  return isReady || (task.intended_executor === "self" && workState === "not_delegated");
 }
 
 function compareText(left: string, right: string): number {
@@ -1696,23 +1683,6 @@ export class MobileGatewayAdapter {
           }),
         );
       }
-      if (command.name === "UpdateTask" && "aiReady" in command.changes) {
-        const current = await this.options.core.executeTaskQuery({
-          schemaVersion: TASK_CONTRACT_SCHEMA_VERSION,
-          query_id: `${parsed.data.requestId}:ai-ready-task`,
-          name: "GetTask",
-          parameters: { task_id: command.taskId },
-        });
-        if (!current.ok) return this.taskError(meta, current.error);
-        if (current.value.name !== "GetTask") throw new Error("Unexpected Task query outcome");
-        if (!current.value.task) return this.error(meta, "not_found");
-        if (
-          current.value.task.version === command.expectedVersion &&
-          !canApplyMobileAiReady(current.value.task, command.changes.aiReady)
-        ) {
-          return this.error(meta, "task_state_conflict");
-        }
-      }
       const payload =
         command.name === "CreateTask"
           ? {
@@ -1723,7 +1693,6 @@ export class MobileGatewayAdapter {
                 state: command.task.state,
                 priority: command.task.priority,
                 requester: command.task.requester,
-                intended_executor: command.task.intendedExecutor,
                 today_date: command.task.todayDate ?? null,
                 ...(command.task.plannedStartTime !== undefined
                   ? { planned_start_time: command.task.plannedStartTime }
@@ -2045,8 +2014,7 @@ export class MobileGatewayAdapter {
     retryable = false,
     conflict?: {
       currentTask: ReturnType<typeof projectTask>;
-      intendedAction:
-        "UpdateTask" | "CompleteTask" | "ReopenTask" | "DeleteTask" | "DelegateTaskToAgent";
+      intendedAction: "UpdateTask" | "CompleteTask" | "ReopenTask" | "DeleteTask";
       expectedVersion: number;
       conflictField: "task" | "schedule";
       expectedScheduleVersion: number | null;
@@ -2083,9 +2051,6 @@ export class MobileGatewayAdapter {
       if (error.conflict_reason === "entity_already_exists")
         return this.error(meta, "entity_conflict");
       if (error.conflict_reason === "version_conflict") {
-        if (command?.name === "AcceptTaskWork" || command?.name === "ReturnTaskWork") {
-          return this.error(meta, "work_review_task_conflict");
-        }
         const currentTask = taskReadModelSchema.safeParse(error.details?.current_task);
         if (
           !currentTask.success ||
@@ -2112,13 +2077,6 @@ export class MobileGatewayAdapter {
             ? (command.expectedScheduleVersion ?? null)
             : null,
         });
-      }
-      if (
-        (command?.name === "AcceptTaskWork" || command?.name === "ReturnTaskWork") &&
-        typeof error.details?.expected_receipt_id === "string" &&
-        typeof error.details?.current_receipt_id === "string"
-      ) {
-        return this.error(meta, "work_review_receipt_conflict");
       }
       throw new Error("Unclassified Task conflict");
     }

@@ -62,10 +62,3 @@ export function createTaskModule(
     queries: new TaskQueryHandler(repository),
   };
 }
-
-export function saveTaskAssignmentForWorkStart(
-  persistence: WorkspaceTaskPersistence,
-  task: Entity,
-) {
-  return new SqliteTaskRepository(persistence).saveTaskAssignmentForWorkStart(task);
-}

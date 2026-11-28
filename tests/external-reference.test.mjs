@@ -121,11 +121,8 @@ test("Receipt UI keeps external references compact and delegates task_work appli
   assert.match(drawer, /target="_blank" rel="noreferrer"/);
   assert.doesNotMatch(panel, /external_references: normalizeExternalReferences/);
   assert.match(panel, /name: "ApplyTaskWorkProposal"/);
-  // 採用は詳細（ProposalDetail）から既存Commandへ渡す。対象は選択中の1件。
-  assert.match(
-    panel,
-    /payload:\s*\{\s*proposalId: active\.id,\s*decision: "accept",\s*coveredProposalIds:/,
-  );
-  assert.match(command, /normalizeExternalReferences\(entry\.external_references\)/);
-  assert.match(command, /normalizeExternalReferences\(payload\.receipt\.external_references\)/);
+  // 採用は詳細（ProposalDetail）から既存Commandへ渡す。対象は選択中の1件。過去の報告の集約は
+  // #755 束10b で外した（採ってもReceiptを作らないので、外部参照はRendererもMainも組み立てない）。
+  assert.match(panel, /payload:\s*\{\s*proposalId: active\.id,\s*decision: "accept"\s*\}/);
+  assert.doesNotMatch(command, /normalizeExternalReferences/);
 });

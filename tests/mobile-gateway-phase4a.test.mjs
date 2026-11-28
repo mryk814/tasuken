@@ -849,7 +849,8 @@ test("Phase 4A Mobile contract rejects unknown fields, forged actor/source, vers
         base: { aiReady: false },
       },
     }).success,
-    true,
+    // スマホのAI Readyは #755 束10b で外した。知らない欄として受けない。
+    false,
   );
   assert.equal(
     mobileTaskCommandRequestSchema.safeParse({
@@ -998,8 +999,10 @@ test("Mobile UpdateTask maps Today schedule to the canonical task field", async 
   assert.equal(unscheduled.body.data.task.todayDate, null);
 });
 
-test("Mobile AI Ready atomically updates canonical assignment and rejects active work", async () => {
-  const { repository, service, application } = capability();
+// #755 束10b: スマホのAI Readyの受け口は外した（束9aの版のスマホは送らない）。前の版の送信待ちに
+// 残っていても、知らない欄として何も保存せずに断る。スマホの新しいTaskにも委任の欄は書かない。
+test("Mobile AI Ready patches are refused without saving and new mobile Tasks carry no delegation fields", async () => {
+  const { repository, service } = capability();
   const canonicalCommands = [];
   const adapter = gateway(service, {
     executeTaskCommand: (input) => {
@@ -1018,122 +1021,33 @@ test("Mobile AI Ready atomically updates canonical assignment and rejects active
     ).status,
     200,
   );
-  const update = (commandId, expectedVersion, aiReady, base, taskId = "task-mobile-create") =>
-    adapter.handle({
-      method: "POST",
-      path: TASKEN_MOBILE_ENDPOINTS.commands,
-      principal,
-      body: {
-        ...createRequest(),
-        requestId: `request-${commandId}`,
-        commandId,
-        idempotencyKey: commandId,
-        command: {
-          name: "UpdateTask",
-          taskId,
-          expectedVersion,
-          expectedScheduleVersion: null,
-          changes: { aiReady },
-          base: { aiReady: base },
-        },
-      },
-    });
-
-  const enabled = await update("command-ai-ready-on", 1, true, false);
-  assert.equal(enabled.status, 200);
-  assert.deepEqual(canonicalCommands.at(-1).payload, {
-    task_id: "task-mobile-create",
-    expected_version: 1,
-    changes: { intended_executor: "ai_agent", work_state: "ready_for_agent" },
-    base: { intended_executor: "self", work_state: "not_delegated" },
-  });
-  assert.deepEqual(
-    {
-      intendedExecutor: repository.get("task", "task-mobile-create").intended_executor,
-      workState: repository.get("task", "task-mobile-create").work_state,
-    },
-    { intendedExecutor: "ai_agent", workState: "ready_for_agent" },
-  );
-
-  const disabled = await update("command-ai-ready-off", 2, false, true);
-  assert.equal(disabled.status, 200);
-  assert.deepEqual(canonicalCommands.at(-1).payload, {
-    task_id: "task-mobile-create",
-    expected_version: 2,
-    changes: { intended_executor: "self", work_state: "not_delegated" },
-    base: { intended_executor: "ai_agent", work_state: "ready_for_agent" },
-  });
-  assert.deepEqual(
-    {
-      intendedExecutor: repository.get("task", "task-mobile-create").intended_executor,
-      workState: repository.get("task", "task-mobile-create").work_state,
-    },
-    { intendedExecutor: "self", workState: "not_delegated" },
-  );
-
-  const reenabled = await update("command-ai-ready-on-again", 3, true, false);
-  assert.equal(reenabled.status, 200);
-  application.execute({
-    commandId: "command-start-ai-ready",
-    name: "StartTaskWork",
-    actor: { kind: "user", id: "desktop-user" },
-    source: "main_ui",
-    issuedAt: now,
-    payload: {
-      taskId: "task-mobile-create",
-      executorKind: "ai_agent",
-      executorIdentity: "Codex",
-    },
-    expectedVersions: [{ type: "task", id: "task-mobile-create", version: 4 }],
-  });
-  const active = repository.get("task", "task-mobile-create");
+  const created = repository.get("task", "task-mobile-create");
+  assert.equal("intended_executor" in created, false);
+  assert.equal("work_state" in created, false);
   const commandCount = canonicalCommands.length;
-  const conflict = await update("command-ai-ready-active-off", active.version, false, true);
-  assert.equal(conflict.status, 409);
-  assert.equal(conflict.body.error.code, "task_state_conflict");
-  assert.equal(canonicalCommands.length, commandCount);
-  assert.equal(repository.get("task", "task-mobile-create").work_state, "in_progress");
-
-  application.execute({
-    commandId: "command-create-terminal-task",
-    name: "CreateTask",
-    actor: { kind: "user", id: "desktop-user" },
-    source: "main_ui",
-    issuedAt: now,
-    payload: {
-      task: {
-        id: "task-mobile-terminal",
-        title: "Terminal Task",
-        state: "todo",
-        project_id: "theme-personal-default",
-        priority: "normal",
-        requester: "self",
-        intended_executor: "self",
-        work_state: "not_delegated",
+  const refused = await adapter.handle({
+    method: "POST",
+    path: TASKEN_MOBILE_ENDPOINTS.commands,
+    principal,
+    body: {
+      ...createRequest(),
+      requestId: "request-command-ai-ready-on",
+      commandId: "command-ai-ready-on",
+      idempotencyKey: "command-ai-ready-on",
+      command: {
+        name: "UpdateTask",
+        taskId: "task-mobile-create",
+        expectedVersion: created.version,
+        expectedScheduleVersion: null,
+        changes: { aiReady: true },
+        base: { aiReady: false },
       },
     },
-    expectedVersions: [],
   });
-  application.execute({
-    commandId: "command-complete-terminal-task",
-    name: "CompleteTask",
-    actor: { kind: "user", id: "desktop-user" },
-    source: "main_ui",
-    issuedAt: now,
-    payload: { taskId: "task-mobile-terminal" },
-    expectedVersions: [{ type: "task", id: "task-mobile-terminal", version: 1 }],
-  });
-  const terminal = repository.get("task", "task-mobile-terminal");
-  const terminalConflict = await update(
-    "command-ai-ready-terminal-on",
-    terminal.version,
-    true,
-    false,
-    terminal.id,
-  );
-  assert.equal(terminalConflict.status, 409);
-  assert.equal(terminalConflict.body.error.code, "task_state_conflict");
+  assert.equal(refused.status, 400);
+  assert.equal(refused.body.ok, false);
   assert.equal(canonicalCommands.length, commandCount);
+  assert.deepEqual(repository.get("task", "task-mobile-create"), created);
 });
 
 test("Mobile projection derives canonical AI Ready for legacy Tasks without work_state", async () => {
@@ -2081,6 +1995,7 @@ test("Mobile Task Work Proposal uses the canonical human decision boundary and r
     decision: "accept",
   };
   assert.equal(mobileTaskWorkProposalDecisionRequestSchema.safeParse(decisionBody).success, true);
+  const taskBeforeDecision = repository.get("task", "task-proposal-review");
   const forbidden = await adapter.handle({
     method: "POST",
     path: TASKEN_MOBILE_ENDPOINTS.proposalDecisions,
@@ -2108,7 +2023,8 @@ test("Mobile Task Work Proposal uses the canonical human decision boundary and r
   assert.equal(mobileTaskWorkProposalDecisionResponseSchema.safeParse(accepted.body).success, true);
   assert.equal(accepted.body.data.proposalStatus, "accepted");
   assert.equal(repository.get("ai_proposal", proposalId, true).status, "accepted");
-  assert.equal(repository.get("task", "task-proposal-review").work_state, "in_progress");
+  // 前の版の作業報告の案を採っても、Taskは変わらない（#755 束10b）。
+  assert.deepEqual(repository.get("task", "task-proposal-review"), taskBeforeDecision);
   const acceptedTaskVersion = repository.get("task", "task-proposal-review").version;
 
   const replayed = await adapter.handle({
@@ -2131,7 +2047,8 @@ test("Mobile Task Work Proposal uses the canonical human decision boundary and r
         {
           action: "start",
           task_id: "task-proposal-review",
-          expected_version: 1,
+          // 採ってもTaskは変わらない（#755 束10b）ので、Taskより古い版の案として置く。
+          expected_version: 0,
           caller: "Codex",
         },
       ],
@@ -2152,22 +2069,6 @@ test("Mobile Task Work Proposal uses the canonical human decision boundary and r
     },
   });
   assert.equal(staleList.body.data.proposals[0].stale, true);
-  const staleAccept = await adapter.handle({
-    method: "POST",
-    path: TASKEN_MOBILE_ENDPOINTS.proposalDecisions,
-    principal,
-    body: {
-      ...decisionBody,
-      requestId: "request-stale-accept",
-      commandId: "command-stale-accept",
-      idempotencyKey: "command-stale-accept",
-      proposalId: staleProposalId,
-      expectedTaskVersion: acceptedTaskVersion,
-    },
-  });
-  assert.equal(staleAccept.status, 409);
-  assert.equal(staleAccept.body.error.code, "proposal_conflict");
-  assert.equal(repository.get("ai_proposal", staleProposalId, true).status, "pending");
   const rejected = await adapter.handle({
     method: "POST",
     path: TASKEN_MOBILE_ENDPOINTS.proposalDecisions,
@@ -3217,7 +3118,7 @@ test("Phase 4A CreateTask derives actor/source, matches Desktop semantics, and u
         state: "todo",
         priority: "normal",
         requester: "self",
-        intended_executor: "self",
+        // 担当の欄は #755 束10b から書かない。Desktopの画面もスマホも送らない（欄の無いTaskになる）。
         today_date: "2026-08-21",
       },
     },
@@ -3371,7 +3272,7 @@ test("Phase 4A CreateTask derives actor/source, matches Desktop semantics, and u
         state: brokenRequest.command.task.state,
         priority: brokenRequest.command.task.priority,
         requester: brokenRequest.command.task.requester,
-        intended_executor: brokenRequest.command.task.intendedExecutor,
+        // Gatewayは担当の欄を写さない（#755 束10b）。同じ中身の再送として送る。
         today_date: brokenRequest.command.task.todayDate,
       },
     },
@@ -4261,109 +4162,4 @@ test("Phase 4A production Runtime shares one Task service across Desktop, Core H
     await runtime.stop();
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-function workReceiptRecords(repository) {
-  return repository.list("work_receipt").map((receipt) => ({
-    id: receipt.id,
-    taskId: receipt.task_id,
-    version: receipt.version,
-    reportedAt: receipt.reported_at,
-    executorLabel: receipt.executor_label,
-    summary: receipt.summary,
-  }));
-}
-
-async function reportedTaskFixture(outcome = "review") {
-  const fixture = capability();
-  const adapter = gateway(fixture.service, {
-    listWorkReceipts: () => workReceiptRecords(fixture.repository),
-  });
-  const taskId = `task-human-${outcome}`;
-  const baseCreate = createRequest();
-  const created = await adapter.handle({
-    method: "POST",
-    path: TASKEN_MOBILE_ENDPOINTS.commands,
-    principal,
-    body: createRequest({
-      requestId: `request-${taskId}`,
-      commandId: `create-${taskId}`,
-      idempotencyKey: `create-${taskId}`,
-      command: {
-        ...baseCreate.command,
-        task: {
-          ...baseCreate.command.task,
-          id: taskId,
-          title: `Human review ${outcome}`,
-          intendedExecutor: "ai_agent",
-        },
-      },
-    }),
-  });
-  assert.equal(created.status, 200);
-  fixture.application.execute({
-    commandId: `start-${taskId}`,
-    name: "StartTaskWork",
-    actor: { kind: "user", id: "desktop-user" },
-    source: "main_ui",
-    issuedAt: "2026-08-21T01:01:00.000Z",
-    payload: { taskId, executorKind: "ai_agent", executorIdentity: "Codex" },
-    expectedVersions: [
-      { type: "task", id: taskId, version: fixture.repository.get("task", taskId).version },
-    ],
-  });
-  const receiptId = `receipt-${taskId}`;
-  fixture.application.execute({
-    commandId: `report-${taskId}`,
-    name: outcome === "blocked" ? "ReportTaskBlocked" : "ReportTaskDone",
-    actor: { kind: "ai_agent", id: "codex" },
-    source: "mcp",
-    issuedAt: "2026-08-21T01:02:00.000Z",
-    payload: {
-      taskId,
-      receipt: {
-        id: receiptId,
-        task_id: taskId,
-        executor_kind: "ai_agent",
-        executor_label: "Codex",
-        reported_at: "2026-08-21T01:02:00.000Z",
-        summary: outcome === "blocked" ? "入力が必要です" : "実装を確認してください",
-        completed_items: [],
-        changed_or_created_items: [],
-        remaining_work: outcome === "blocked" ? ["人間の回答"] : [],
-      },
-    },
-    expectedVersions: [
-      { type: "task", id: taskId, version: fixture.repository.get("task", taskId).version },
-    ],
-  });
-  return { ...fixture, adapter, taskId, receiptId };
-}
-
-test("Core Accept without Task completion retains the work-accept Activity kind", async () => {
-  const fixture = await reportedTaskFixture("review");
-  fixture.application.execute({
-    commandId: "accept-work-without-completion",
-    name: "AcceptTaskWork",
-    actor: { kind: "user", id: "desktop-user" },
-    source: "main_ui",
-    issuedAt: "2026-08-21T01:03:00.000Z",
-    payload: { taskId: fixture.taskId, receiptId: fixture.receiptId, completeTask: false },
-    expectedVersions: [
-      {
-        type: "task",
-        id: fixture.taskId,
-        version: fixture.repository.get("task", fixture.taskId).version,
-      },
-    ],
-  });
-  const task = fixture.repository.get("task", fixture.taskId);
-  const event = fixture.repository
-    .list("change_event")
-    .find((candidate) => candidate.command_id === "accept-work-without-completion");
-  assert.equal(task.state, "todo");
-  assert.equal(task.work_state, "accepted");
-  assert.equal(event.event_kind, "task_ai_accepted");
-  assert.equal(event.metadata.work_action, "accepted");
-  assert.equal(event.metadata.task_completed, false);
 });

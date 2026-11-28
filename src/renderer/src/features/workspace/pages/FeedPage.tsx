@@ -24,8 +24,6 @@ import {
   type FeedItem,
 } from "../lib/feedFixtures";
 import { buildLiveFeed } from "../lib/feedProjection";
-import { taskWorkEntry } from "../../../../../shared/contracts/task/public";
-import { buildSaveTaskOperations } from "../domain-model/persistence";
 import { listAgentWorkCards } from "../../../../../shared/agentWorkCard.ts";
 import {
   FEED_AUTHORS,
@@ -140,13 +138,6 @@ function optionalFeedId(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-/** 配列フィールドを表示用の1行へまとめる。無ければ空文字（呼び出し側で「—」を出す）。 */
-function listJoined(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "")
-    : [];
-}
-
 function normalizeFeedLimit(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < FEED_PAGE_SIZE) {
     return FEED_PAGE_SIZE;
@@ -187,25 +178,12 @@ function feedTimeLabel(value: string): string {
     : date.toLocaleString("ja-JP", { dateStyle: "short", timeStyle: "short" });
 }
 
-/** 詳細ペインの見出し。種類ごとに、そこで何をするかを書く。 */
-function needsDetailHeading(item: FeedItem): string {
-  if (item.requestId) return item.stateLabel === "判断待ち" ? "判断する" : "回答する";
-  if (item.kind === "review_ready") return "成果を確認";
-  return "対応する";
-}
+/** 詳細ペインの見出し。AIの質問・成果確認の面は #755 束10b で外し、残るのは変更案の採否だけ。 */
+const NEEDS_DETAIL_HEADING = "対応する";
 
-/**
- * 詳細を提案の面（`ProposalDetail`）で描く行か。
- *
- * 成果確認は #599 の読み順を持つ独自の面で出すので、ここには含めない。
- * 判断（回答待ち・成果確認）は判断の面、変更案と確認待ちは提案の面で扱う。
- */
+/** 詳細を提案の面（`ProposalDetail`）で描く行か。 */
 function usesProposalDetail(item: FeedItem): boolean {
-  return (
-    item.kind === "proposal_pending" ||
-    item.kind === "progress_report" ||
-    item.kind === "answered_report"
-  );
+  return item.kind === "proposal_pending";
 }
 
 export function FeedPage(props: PageProps) {
@@ -271,11 +249,6 @@ export function FeedPage(props: PageProps) {
     [domain.capture_entries],
   );
   const [copyBusy, setCopyBusy] = useState(false);
-  const [draftAnswer, setDraftAnswer] = useState("");
-  /** 報告の差し戻しメモ。失敗しても入力を消さない（design-guide §5）。 */
-  const [draftReviewNote, setDraftReviewNote] = useState("");
-  /** Task完了は選ばれていない明示オプション（#599）。既定の主操作は「報告を採用」。 */
-  const [completeTask, setCompleteTask] = useState(false);
   /** 自分の投稿欄の下書き。投稿しても消さず、成功時だけ空にする。 */
   const [compose, setCompose] = useState(() =>
     typeof storedView.compose === "string" ? storedView.compose : "",
@@ -355,12 +328,11 @@ export function FeedPage(props: PageProps) {
       buildLiveFeed({
         tasks: domain.tasks as unknown[],
         proposals: domain.ai_proposals as unknown[],
-        receipts: data.work_receipts as unknown[],
         themes: data.themes as unknown[],
         schedules: data.schedules as unknown[],
         today: new Date(now).toISOString().slice(0, 10),
       }),
-    [domain.tasks, domain.ai_proposals, data.work_receipts, data.themes, data.schedules, now],
+    [domain.tasks, domain.ai_proposals, data.themes, data.schedules, now],
   );
 
   /**
@@ -1488,33 +1460,6 @@ export function FeedPage(props: PageProps) {
     [domain.tasks],
   );
 
-  /**
-   * 成果確認の詳細（#599の読み順）。
-   * 報告はProposal経由とReceipt単体の両方がありうるので、両方から確認事項を引く。
-   */
-  const reviewDetailOf = useCallback(
-    (
-      sourceId: string | null | undefined,
-    ): { verification: string; remainingWork: string; completedItems: string } => {
-      if (!sourceId) return { verification: "", remainingWork: "", completedItems: "" };
-      const receipt = (data.work_receipts as Array<Record<string, unknown>>).find(
-        (entry) => String(entry.id) === sourceId,
-      );
-      const proposal = (domain.ai_proposals as Array<Record<string, unknown>>).find(
-        (entry) => String(entry.id) === sourceId,
-      );
-      const entry =
-        receipt ||
-        (proposal ? taskWorkEntry(proposal as { id: string } & Record<string, unknown>) : null);
-      return {
-        verification: listJoined(entry?.verification).join("／"),
-        remainingWork: listJoined(entry?.remaining_work).join("／"),
-        completedItems: listJoined(entry?.completed_checklist_item_ids).join("／"),
-      };
-    },
-    [data.work_receipts, domain.ai_proposals],
-  );
-
   const openTaskDrawer = useCallback(
     (item: FeedItem) => {
       const task = taskOf(item);
@@ -1556,111 +1501,6 @@ export function FeedPage(props: PageProps) {
     [openTaskDrawer],
   );
 
-  const submitAnswer = useCallback(
-    async (item: FeedItem) => {
-      const body = draftAnswer.trim();
-      if (!body) {
-        setToast("回答を入力してください。", "warning");
-        return;
-      }
-      const task = taskOf(item) as { id: string; version?: number } | null;
-      if (!task || !item.requestId) {
-        setToast("この質問のIDを確認できません。画面を再読み込みしてください。", "danger");
-        return;
-      }
-      setBusy(true);
-      try {
-        await executeCommand({
-          commandId: `${item.id}:reply:${Date.now()}`,
-          name: "ReplyToAgentRequest",
-          payload: { taskId: task.id, requestId: item.requestId, body },
-          actor: { kind: "user" },
-          source: "main_ui",
-          expectedVersions: [{ type: "task", id: task.id, version: Number(task.version ?? 0) }],
-          issuedAt: new Date().toISOString(),
-        } as never);
-        setNotice("回答を送りました。agentの再開を待ちます。");
-        setDraftAnswer("");
-        setToast("回答を送りました。agentの再開を待ちます。", "success");
-      } catch (error) {
-        setToast(
-          `回答を送れませんでした。${error instanceof Error ? error.message : String(error)}`,
-          "danger",
-        );
-      } finally {
-        setBusy(false);
-      }
-    },
-    [draftAnswer, executeCommand, setToast, taskOf],
-  );
-
-  /**
-   * 報告の採用（Agent Desk集約）。`ApplyTaskWorkProposal` で提案を採用し、
-   * Task完了まで進める場合は続けて `AcceptTaskWork` を送る。Command経路は既存のまま。
-   */
-  const acceptReport = useCallback(
-    async (item: FeedItem, withCompletion: boolean) => {
-      if (busy || !item.taskId || !item.sourceId) return;
-      const task = taskOf(item) as { id: string; version?: number } | null;
-      if (!task) return;
-      // Proposal側の版も渡す。Task Work Proposalはexpected versionが無いと採用できない（#599）。
-      const proposal = (domain.ai_proposals as Array<Record<string, unknown>>).find(
-        (entry) => String(entry.id) === item.sourceId,
-      );
-      if (!proposal) return;
-      setBusy(true);
-      try {
-        const receipt = (await executeCommand({
-          commandId: `${item.sourceId}:accept`,
-          name: "ApplyTaskWorkProposal",
-          payload: { proposalId: item.sourceId, decision: "accept" },
-          actor: { kind: "user" },
-          source: "main_ui",
-          expectedVersions: [
-            { type: "task", id: item.taskId, version: Number(task.version ?? 0) },
-            { type: "ai_proposal", id: item.sourceId, version: Number(proposal.version ?? 0) },
-          ],
-          issuedAt: new Date().toISOString(),
-        } as never)) as {
-          changes?: Array<{ type?: string; entity?: { id?: string; version?: number } }>;
-        } | null;
-        if (!withCompletion) {
-          setToast("報告を採りました。Taskは継続します。", "success");
-          setSelectedNeedsId(null);
-          return;
-        }
-        // 採用でTaskの版が進む。完了は採用後に返った版で送る（前半だけ成功した場合を壊さない）。
-        const accepted = receipt?.changes?.find(
-          (entry) => entry.type === "task" && entry.entity?.id === item.taskId,
-        );
-        const nextVersion = Number(accepted?.entity?.version || task.version || 0);
-        await executeCommand({
-          commandId: `${item.sourceId}:accept:complete`,
-          name: "AcceptTaskWork",
-          payload: {
-            taskId: item.taskId,
-            receiptId: item.sourceId,
-            completeTask: true,
-          },
-          actor: { kind: "user" },
-          source: "main_ui",
-          expectedVersions: [{ type: "task", id: item.taskId, version: nextVersion }],
-          issuedAt: new Date().toISOString(),
-        } as never);
-        setToast("報告を採り、Taskを完了しました。", "success");
-        setSelectedNeedsId(null);
-      } catch (error) {
-        setToast(
-          `報告を採れませんでした。${error instanceof Error ? error.message : String(error)} 既に採っている場合は、Task完了だけを再試行できます。`,
-          "danger",
-        );
-      } finally {
-        setBusy(false);
-      }
-    },
-    [busy, domain.ai_proposals, executeCommand, setToast, taskOf],
-  );
-
   /**
    * 一覧の行から詳細へ渡す提案。作業報告・変更案は同じ `ai_proposals` を引く。
    * 見つからない場合は詳細の代わりに再読み込みを案内する（成功扱いにしない）。
@@ -1682,7 +1522,7 @@ export function FeedPage(props: PageProps) {
     <fieldset className="feed-needs-detail" aria-label={`${item.headline}への対応`}>
       {usesProposalDetail(item) && proposalOf(item) ? null : (
         <div className="section-heading">
-          <h3>{needsDetailHeading(item)}</h3>
+          <h3>{NEEDS_DETAIL_HEADING}</h3>
           <span className={`feed-state feed-state-${item.state}`}>{item.stateLabel}</span>
         </div>
       )}
@@ -1705,102 +1545,6 @@ export function FeedPage(props: PageProps) {
         ) : (
           <p className="feed-post-meta">この提案を読み込めませんでした。画面を更新してください。</p>
         )
-      ) : item.requestId ? (
-        <form
-          className="feed-reply"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void submitAnswer(item);
-          }}
-        >
-          <label htmlFor="feed-answer-body">回答</label>
-          <textarea
-            id="feed-answer-body"
-            value={draftAnswer}
-            onChange={(event) => setDraftAnswer(event.target.value)}
-            rows={3}
-            disabled={busy}
-          />
-          <div className="feed-detail-actions">
-            <Button variant="primary" type="submit" disabled={busy}>
-              {busy ? "送信中" : "回答を送る"}
-            </Button>
-            <Button
-              variant="ghost"
-              type="button"
-              disabled={busy}
-              onClick={() => void changeTodayDate(item, null)}
-            >
-              今日の選択を外す
-            </Button>
-          </div>
-        </form>
-      ) : item.kind === "review_ready" ? (
-        <div className="feed-review">
-          {/* 読み順は #599 の契約どおり。生成文で順序を変えない。 */}
-          <dl className="feed-detail-rows">
-            <div>
-              <dt>成果</dt>
-              <dd>{item.summary}</dd>
-            </div>
-            <div>
-              <dt>確認できたこと</dt>
-              <dd>{reviewDetailOf(item.sourceId).verification || "—"}</dd>
-            </div>
-            <div>
-              <dt>未確認事項</dt>
-              <dd>{reviewDetailOf(item.sourceId).remainingWork || "—"}</dd>
-            </div>
-            <div>
-              <dt>Taskenへ反映する内容</dt>
-              <dd>
-                {reviewDetailOf(item.sourceId).completedItems || "チェック項目の変更はありません"}
-              </dd>
-            </div>
-          </dl>
-          {/* 既定の主操作は「報告を採用」。Task完了は選ばれていない明示オプション（#599）。 */}
-          <label className="feed-review-check">
-            <input
-              type="checkbox"
-              checked={completeTask}
-              onChange={(event) => setCompleteTask(event.target.checked)}
-            />
-            Taskも完了する
-          </label>
-          <div className="feed-detail-actions">
-            <Button
-              variant="primary"
-              disabled={busy}
-              onClick={() => void acceptReport(item, completeTask)}
-            >
-              {busy ? "処理中" : completeTask ? "採って完了" : "採って続ける"}
-            </Button>
-            <Button variant="ghost" disabled={busy} onClick={() => openTaskDrawer(item)}>
-              Taskを開く
-            </Button>
-          </div>
-          <form
-            className="feed-reply"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void returnReport(item);
-            }}
-          >
-            <label htmlFor="feed-review-note">修正してほしい点</label>
-            <textarea
-              id="feed-review-note"
-              value={draftReviewNote}
-              onChange={(event) => setDraftReviewNote(event.target.value)}
-              rows={2}
-              disabled={busy}
-            />
-            <div className="feed-detail-actions">
-              <Button variant="secondary" type="submit" disabled={busy}>
-                {busy ? "送信中" : "修正を依頼"}
-              </Button>
-            </div>
-          </form>
-        </div>
       ) : (
         <div className="feed-detail-actions">
           <Button variant="secondary" compact onClick={() => openTaskDrawer(item)}>
@@ -1890,10 +1634,9 @@ export function FeedPage(props: PageProps) {
                 aria-expanded={open}
                 onClick={() => {
                   setSelectedNeedsId(open ? null : item.id);
-                  setDraftAnswer("");
                 }}
               >
-                {open ? "閉じる" : needsDetailHeading(item)}
+                {open ? "閉じる" : NEEDS_DETAIL_HEADING}
               </Button>
             </div>
             {open ? renderNeedsDetail(item) : null}
@@ -1902,72 +1645,6 @@ export function FeedPage(props: PageProps) {
       </li>
     );
   };
-  /** 報告の差し戻し。修正してほしい点を `ReturnTaskWork` で返す。 */
-  const returnReport = useCallback(
-    async (item: FeedItem) => {
-      const note = draftReviewNote.trim();
-      if (!note) {
-        setToast("修正してほしい点を入力してください。", "warning");
-        return;
-      }
-      if (busy || !item.taskId || !item.sourceId) return;
-      const task = taskOf(item) as { id: string; version?: number } | null;
-      if (!task) return;
-      setBusy(true);
-      try {
-        await executeCommand({
-          commandId: `${item.sourceId}:return`,
-          name: "ReturnTaskWork",
-          payload: { taskId: item.taskId, receiptId: item.sourceId, reviewNote: note },
-          actor: { kind: "user" },
-          source: "main_ui",
-          expectedVersions: [{ type: "task", id: item.taskId, version: Number(task.version ?? 0) }],
-          issuedAt: new Date().toISOString(),
-        } as never);
-        setToast("修正を依頼しました。Taskは継続します。", "success");
-        setDraftReviewNote("");
-        setSelectedNeedsId(null);
-      } catch (error) {
-        setToast(
-          `修正を依頼できませんでした。${error instanceof Error ? error.message : String(error)}`,
-          "danger",
-        );
-      } finally {
-        setBusy(false);
-      }
-    },
-    [busy, draftReviewNote, executeCommand, setToast, taskOf],
-  );
-
-  const changeTodayDate = useCallback(
-    async (item: FeedItem, target: string | null) => {
-      const task = taskOf(item) as {
-        id: string;
-        today_date?: string | null;
-        version?: number;
-      } | null;
-      if (!task) return;
-      const message = target === null ? "今日の選択を外しました。" : "今日扱います。";
-      setBusy(true);
-      try {
-        await saveEntities(
-          buildSaveTaskOperations({ ...task, today_date: target } as never),
-          message,
-          "main_ui",
-        );
-        setToast(`${message} 締切は変わりません。`, "success");
-      } catch (error) {
-        setToast(
-          `扱う日を変更できませんでした。${error instanceof Error ? error.message : String(error)}`,
-          "danger",
-        );
-      } finally {
-        setBusy(false);
-      }
-    },
-    [saveEntities, setToast, taskOf],
-  );
-
   return (
     <div className="page feed-page">
       <PageHeader route="feed" />
@@ -2178,10 +1855,8 @@ export function FeedPage(props: PageProps) {
             data={data}
             domain={domain}
             activeTheme={activeTheme}
-            attention={[]}
             openDrawer={openDrawer}
             navigate={navigate}
-            onOpenAttention={() => {}}
             onFilterAuthor={(authorId) => setAuthorFilter(authorId as FeedAuthorId | null)}
           />
         ) : null}

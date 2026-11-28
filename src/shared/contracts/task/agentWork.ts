@@ -11,7 +11,6 @@ export const agentWorkDisplayStateSchema = z.enum([
   "not_delegated",
   "start_waiting",
   "working",
-  "answer_waiting",
   "decision_waiting",
   "answered_resume_waiting",
   "review_waiting",
@@ -25,96 +24,9 @@ export const agentWorkDisplayStateSchema = z.enum([
 export type AgentWorkDisplayState = z.output<typeof agentWorkDisplayStateSchema>;
 
 /**
- * 画面が選べる操作。UIは文言ではなくこのIDでCommandを決める。
- * 実行できない理由は `unavailableReason` に持たせ、文言から挙動を推測させない。
+ * 前の版で委任したTaskに残った報告（作業報告の案と work_receipt）の一件。
+ * 要対応（質問・判断・成果確認）と確認待ちの導出は #755 束10b で外し、読むだけにした。
  */
-export const agentWorkActionIdSchema = z.enum([
-  "open_task",
-  "open_record",
-  "view_proposal",
-  "answer_request",
-  "review_report",
-  "accept_report",
-  "accept_and_complete",
-  "request_revision",
-  "reject_proposal",
-  "defer_attention",
-  "change_today_date",
-  "change_deadline",
-  "release_delegation",
-]);
-
-export type AgentWorkActionId = z.output<typeof agentWorkActionIdSchema>;
-
-/** 要対応の種類。同じTaskに独立した判断が2つあれば2件として数える。 */
-export const agentWorkAttentionKindSchema = z.enum([
-  "answer_request",
-  "decision_request",
-  "review_report",
-]);
-
-export type AgentWorkAttentionKind = z.output<typeof agentWorkAttentionKindSchema>;
-
-export interface AgentWorkSourceRef {
-  type: "ai_proposal" | "work_receipt" | "task";
-  id: string;
-}
-
-export interface AgentWorkAttentionItem {
-  /** source参照から導出する安定ID。同じ内容の再送では変わらない。 */
-  attentionId: string;
-  kind: AgentWorkAttentionKind;
-  displayState: AgentWorkDisplayState;
-  sourceRef: AgentWorkSourceRef;
-  sourceVersion: number | null;
-  taskId: string | null;
-  workAttemptId: string | null;
-  /** 人間が回答すべき一回の質問のID。未採番の旧データでは null。 */
-  requestId: string | null;
-  headline: string;
-  summary: string;
-  /** agent側の発信時刻。時計のずれを含みうる。 */
-  reportedAt: string | null;
-  /** Taskenが受け取った時刻。並び順の基準はこちらを優先する。 */
-  receivedAt: string | null;
-  sequence: number | null;
-  /** 見出し・要旨がAI生成か。事実と提案を色だけで判定させないために返す。 */
-  generated: boolean;
-  availableActions: AgentWorkActionId[];
-}
-
-/**
- * 判断ではないが未決着の報告の種類。
- *
- * どちらも「人が採用も却下もしていない」だけで、回答や確認を待っているわけではない。
- * 要対応の件数（badge）には数えない。表示は Desktop と Android で同じ意味にする。
- */
-export const agentWorkConfirmationKindSchema = z.enum([
-  /** 進捗の追記。判断を作らないので要対応には現れない。 */
-  "progress_report",
-  /** 質問へ回答済みだが、報告の採用はまだ決まっていない。 */
-  "answered_report",
-]);
-
-export type AgentWorkConfirmationKind = z.output<typeof agentWorkConfirmationKindSchema>;
-
-export interface AgentWorkConfirmationItem {
-  /** source参照から導出する安定ID。同じ内容の再送では変わらない。 */
-  confirmationId: string;
-  kind: AgentWorkConfirmationKind;
-  sourceRef: AgentWorkSourceRef;
-  sourceVersion: number | null;
-  taskId: string;
-  workAttemptId: string | null;
-  requestId: string | null;
-  headline: string;
-  summary: string;
-  reportedAt: string | null;
-  receivedAt: string | null;
-  sequence: number | null;
-  generated: boolean;
-}
-
 export interface AgentWorkReportView {
   proposalId: string | null;
   receiptId: string | null;
@@ -145,9 +57,6 @@ export interface AgentWorkReadModel {
     lastExecutorLabel: string | null;
   };
   currentReceiptId: string | null;
-  attention: AgentWorkAttentionItem[];
-  /** 判断ではないが採用/却下がまだ決まっていない報告（確認待ち）。 */
-  confirmations: AgentWorkConfirmationItem[];
   reports: AgentWorkReportView[];
   /** この状態を導出した根拠。UIやテストが表示理由を説明できるようにする。 */
   evidence: string[];
@@ -197,11 +106,6 @@ function compareReports(a: AgentWorkReportView, b: AgentWorkReportView): number 
   return aRank - bRank || aValue - bValue || aId.localeCompare(bId);
 }
 
-function needsInput(entry: Record<string, unknown>): boolean {
-  const value = entry.needed_input;
-  return Array.isArray(value) && value.some((item) => typeof item === "string" && item.trim());
-}
-
 /**
  * Task一件のAI作業状態を、既存データだけから導出する。
  *
@@ -234,8 +138,6 @@ export function deriveAgentWorkState(input: {
         lastExecutorLabel: null,
       },
       currentReceiptId: null,
-      attention: [],
-      confirmations: [],
       reports: [],
       evidence: ["source_unavailable"],
     };
@@ -256,7 +158,8 @@ export function deriveAgentWorkState(input: {
     const attemptId = attemptIdOf(entry) ?? attemptIdOf(receipt);
     reports.push({
       proposalId: String(proposal.id),
-      receiptId: proposal.status === "accepted" ? String(proposal.id) : null,
+      // 採った報告がReceiptになったのは前の版だけ（#755 束10b から採っても Receipt は作らない）。
+      receiptId: receipt ? String(proposal.id) : null,
       taskId,
       workAttemptId: attemptId,
       isCurrentAttempt: legacyAttemptTracking || attemptId === currentAttemptId,
@@ -309,160 +212,15 @@ export function deriveAgentWorkState(input: {
   if (legacyAttemptTracking) evidence.push("legacy_attempt_tracking");
   else evidence.push(`work_attempt:${currentAttemptId}`);
 
-  const answeredRequests = new Set(
-    receipts
-      .map((receipt) => {
-        const metadata = receipt.runtime_metadata as Record<string, unknown> | undefined;
-        const isHumanReply =
-          text(receipt.receipt_kind) === "human_reply" ||
-          text(metadata?.report_kind) === "human_reply";
-        // 質問の識別は型付きの request_id を優先し、旧データだけ metadata を読む。
-        return isHumanReply ? text(receipt.request_id) || text(metadata?.request_id) : "";
-      })
-      .filter(Boolean),
-  );
-
-  const workStateForAttention = text(task.work_state);
-  const reviewStillNeeded =
-    workStateForAttention === "reported_done" || workStateForAttention === "needs_human_review";
-
-  const attention: AgentWorkAttentionItem[] = [];
-  const confirmations: AgentWorkConfirmationItem[] = [];
-
-  /**
-   * 判断にならなかった報告も、採用/却下がまだ決まっていなければ確認待ちとして残す。
-   * 人が採用して初めて正式なReceiptになるため、未決着のまま消さない。
-   */
-  const pushConfirmation = (
-    report: AgentWorkReportView,
-    kind: AgentWorkConfirmationKind,
-    requestId: string | null,
-    entry: Record<string, unknown> | null,
-    proposal: WorkRecord | null | undefined,
-  ) => {
-    if (!report.proposalId || report.proposalStatus !== "pending") return;
-    confirmations.push({
-      confirmationId: `confirmation:${report.proposalId}`,
-      kind,
-      sourceRef: { type: "ai_proposal", id: report.proposalId },
-      sourceVersion: typeof proposal?.version === "number" ? proposal.version : null,
-      taskId,
-      workAttemptId: report.workAttemptId,
-      requestId,
-      headline: text(entry?.headline) || "",
-      summary: report.summary,
-      reportedAt: report.reportedAt,
-      receivedAt: report.receivedAt,
-      sequence: report.sequence,
-      generated: true,
-    });
-  };
-
-  for (const report of reports) {
-    if (!report.isCurrentAttempt) continue;
-    const proposal = report.proposalId
-      ? proposals.find((item) => String(item.id) === report.proposalId)
-      : null;
-    const entry = proposal ? taskWorkEntry(proposal) : null;
-    const requestId =
-      typeof entry?.request_id === "string" && entry.request_id.trim() ? entry.request_id : null;
-
-    if (report.action === "report_blocked") {
-      // 質問は報告を採用しただけでは解決しない。人が回答を保存するまで未解決として残す。
-      const resolved = requestId
-        ? answeredRequests.has(requestId)
-        : workStateForAttention !== "blocked";
-      if (resolved) {
-        // 回答済みでも、報告そのものの採用はまだ決まっていない。
-        pushConfirmation(report, "answered_report", requestId, entry, proposal);
-        continue;
-      }
-      const kind: AgentWorkAttentionKind =
-        entry && needsInput(entry) ? "answer_request" : "decision_request";
-      attention.push({
-        attentionId: requestId
-          ? `request:${requestId}`
-          : `receipt:${report.receiptId || report.proposalId}`,
-        kind,
-        displayState: kind === "answer_request" ? "answer_waiting" : "decision_waiting",
-        sourceRef: report.proposalId
-          ? { type: "ai_proposal", id: report.proposalId }
-          : { type: "work_receipt", id: String(report.receiptId) },
-        sourceVersion: typeof proposal?.version === "number" ? proposal.version : null,
-        taskId,
-        workAttemptId: report.workAttemptId,
-        requestId,
-        headline: text(entry?.headline) || "",
-        summary: report.summary,
-        reportedAt: report.reportedAt,
-        receivedAt: report.receivedAt,
-        sequence: report.sequence,
-        generated: true,
-        availableActions: ["answer_request", "open_task", "defer_attention"],
-      });
-      continue;
-    }
-
-    if (
-      report.action === "report_done" &&
-      (report.proposalStatus === "pending" || reviewStillNeeded)
-    ) {
-      const reviewId = report.proposalId || String(report.receiptId);
-      attention.push({
-        attentionId: `review:${reviewId}`,
-        kind: "review_report",
-        displayState: "review_waiting",
-        sourceRef: report.proposalId
-          ? { type: "ai_proposal", id: report.proposalId }
-          : { type: "work_receipt", id: String(report.receiptId) },
-        sourceVersion: typeof proposal?.version === "number" ? proposal.version : null,
-        taskId,
-        workAttemptId: report.workAttemptId,
-        requestId: null,
-        headline: text(entry?.headline) || "",
-        summary: report.summary,
-        reportedAt: report.reportedAt,
-        receivedAt: report.receivedAt,
-        sequence: report.sequence,
-        generated: true,
-        availableActions: [
-          "review_report",
-          "accept_report",
-          "accept_and_complete",
-          "request_revision",
-        ],
-      });
-      continue;
-    }
-
-    // 進捗の追記は判断を作らない。人が採用/却下を決めるまで確認待ちへ出す。
-    if (report.action === "append_receipt") {
-      pushConfirmation(report, "progress_report", null, entry, proposal);
-    }
-  }
-
-  // 同じ質問の再送は、経過時刻が変わっても一つの判断として数える。
-  const deduped = new Map<string, AgentWorkAttentionItem>();
-  for (const item of attention) {
-    const previous = deduped.get(item.attentionId);
-    if (!previous) {
-      deduped.set(item.attentionId, item);
-      continue;
-    }
-    const previousAt = Date.parse(previous.receivedAt || previous.reportedAt || "") || 0;
-    const currentAt = Date.parse(item.receivedAt || item.reportedAt || "") || 0;
-    if (currentAt >= previousAt) deduped.set(item.attentionId, item);
-  }
-
-  const openAttention = [...deduped.values()].filter(
-    (item) => !(item.requestId && answeredRequests.has(item.requestId)),
-  );
-
+  const answered = receipts.some((receipt) => {
+    const metadata = receipt.runtime_metadata as Record<string, unknown> | undefined;
+    return (
+      String(receipt.task_id) === taskId &&
+      (text(receipt.receipt_kind) === "human_reply" ||
+        text(metadata?.report_kind) === "human_reply")
+    );
+  });
   const currentReports = reports.filter((report) => report.isCurrentAttempt);
-  const terminalCurrent = currentReports.filter(
-    (report) => report.action === "report_done" || report.action === "report_blocked",
-  );
-  const latestTerminal = terminalCurrent.at(-1) || null;
   const latestReceipt = currentReports.filter((report) => report.receiptId !== null).at(-1) || null;
   const workState = text(task.work_state);
   const taskState = text(task.state);
@@ -472,30 +230,20 @@ export function deriveAgentWorkState(input: {
     report.displayState = "past_attempt_report";
   }
 
+  // 表示の状態は、保存済みの work_state（#755 束10b からは書かない）だけから読む。
   let state: AgentWorkDisplayState = "not_delegated";
   if (taskState === "done" && workState === "accepted") state = "accepted_completed";
   else if (workState === "accepted") state = "accepted_continuing";
-  else if (openAttention.some((item) => item.kind === "answer_request")) state = "answer_waiting";
-  else if (openAttention.some((item) => item.kind === "decision_request"))
-    state = "decision_waiting";
-  else if (openAttention.some((item) => item.kind === "review_report")) state = "review_waiting";
   else if (workState === "in_progress") state = "working";
   else if (workState === "ready_for_agent") state = "start_waiting";
   else if (workState === "reported_done" || workState === "needs_human_review")
     state = "review_waiting";
   else if (workState === "blocked")
-    // 質問は解決したが agent の再開をまだ観測していない状態。
-    state = answeredRequests.size > 0 ? "answered_resume_waiting" : "decision_waiting";
+    state = answered ? "answered_resume_waiting" : "decision_waiting";
   else if (workState === "failed" || text(task.work_review_note)) state = "revision_requested";
 
-  if (!legacyAttemptTracking && terminalCurrent.length === 0 && currentReports.length === 0) {
+  if (!legacyAttemptTracking && currentReports.length === 0) {
     evidence.push("no_report_in_current_attempt");
-  }
-  if (state === "answer_waiting" || state === "decision_waiting" || state === "review_waiting") {
-    evidence.push(`attention:${openAttention.length}`);
-  }
-  if (latestTerminal && latestTerminal.displayState !== "past_attempt_report") {
-    evidence.push(`terminal:${latestTerminal.proposalId || latestTerminal.receiptId}`);
   }
 
   return {
@@ -510,8 +258,6 @@ export function deriveAgentWorkState(input: {
       lastExecutorLabel: latestReceipt?.executorLabel || text(task.executor_identity) || null,
     },
     currentReceiptId: latestReceipt?.receiptId || null,
-    attention: openAttention,
-    confirmations,
     reports,
     evidence,
   };

@@ -8,13 +8,11 @@ import {
   referenceTargetEntityTypes,
 } from "../../shared/entityRegistry.mjs";
 import { normalizeAgentSession } from "../../shared/agentSession.mjs";
-import { deriveAgentWorkState, taskWorkEntry } from "../../shared/contracts/task/public.ts";
 import {
   buildActivityEvent,
   changeEventCommandIdsWithPrefix,
   changeEventsForCommand,
 } from "../../shared/activityEvent.mjs";
-import { normalizeExternalReferences } from "../../shared/externalReference.mjs";
 import { normalizeRepositoryContext } from "../../shared/repositoryContext.mjs";
 import {
   firstCaptureUrl,
@@ -22,11 +20,7 @@ import {
   quickCaptureTitle,
 } from "../../shared/quickCapture.mjs";
 import { validateStagedImageManifest } from "./captureImageStore.ts";
-import {
-  selectLatestWorkReceipt,
-  taskWorkReportsCoveredBy,
-  taskCreationProvenanceSchema,
-} from "../../shared/contracts/task/public.ts";
+import { taskCreationProvenanceSchema } from "../../shared/contracts/task/public.ts";
 import type {
   CanonicalNoteAiCompanion,
   Entity,
@@ -41,7 +35,6 @@ import {
   type CommandEntityChange,
   type CommandEnvelope,
   type CommandReceipt,
-  type CommandResponseMetaSnapshot,
   type ExpectedVersion,
 } from "../../shared/applicationCommand";
 import { applicationCommandSources } from "../../shared/applicationCommand";
@@ -53,11 +46,8 @@ import {
   settleTaskCompletion,
   normalizeCanonicalTask,
   normalizeTaskForSave,
-  projectTaskReadModel,
-  saveTaskAssignmentForWorkStart,
   taskChangeType as changeType,
   taskFromPayload as asTask,
-  taskIdFromPayload as asTaskId,
   taskReferenceOperations as referencesForTask,
   validateTaskScheduleWrite,
   type TaskCommandRuntime,
@@ -77,19 +67,8 @@ interface Repository {
 const now = () => new Date().toISOString();
 const taskDefinition = entityDefinition("task");
 const referenceDefinition = entityDefinition("reference");
-const workReceiptDefinition = entityDefinition("work_receipt");
 const captureDefinition = entityDefinition("capture_entry");
 const artifactDefinition = entityDefinition("artifact");
-const taskExecutorKinds = new Set(["self", "human", "ai_agent", "external", "unknown"]);
-const aiAgentCommands = new Set<ApplicationCommandName>([
-  "StartTaskWork",
-  "AppendWorkReceipt",
-  "ReportTaskDone",
-  "ReportTaskBlocked",
-  // These still fail in their own human-review guard, with the specific UI-only error.
-  "AcceptTaskWork",
-  "ReturnTaskWork",
-]);
 
 /**
  * AIの直接変更（#703）が使うCommand。根拠・範囲・断る条件はCoreの限定の入口（AiTaskChangeService）が
@@ -102,355 +81,6 @@ const aiDirectChangeCommands = new Set<ApplicationCommandName>([
   "DeleteTask",
   "RestoreTask",
 ]);
-
-function workExecutorLabel(task: Entity, receipt?: Entity): string {
-  return String(
-    receipt?.executor_label ||
-      task.executor_identity ||
-      (task.intended_executor === "ai_agent" ? "AI agent" : "Task executor"),
-  );
-}
-
-function mcpTaskWorkProposal(
-  repository: Repository,
-  taskId: string,
-  sourceSession: string,
-  actions = ["append_receipt", "report_done", "report_blocked"],
-): Entity | null {
-  const proposal = repository.get("ai_proposal", sourceSession, true);
-  if (!proposal || proposal.source !== "mcp" || proposal.payload_type !== "task_work") return null;
-  let payload: unknown = proposal.payload;
-  if (typeof payload === "string") {
-    try {
-      payload = JSON.parse(payload);
-    } catch {
-      return null;
-    }
-  }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
-  const entries = (payload as { task_work?: unknown }).task_work;
-  if (!Array.isArray(entries)) return null;
-  return entries.some(
-    (entry) =>
-      entry &&
-      typeof entry === "object" &&
-      !Array.isArray(entry) &&
-      (entry as { task_id?: unknown }).task_id === taskId &&
-      actions.includes(String((entry as { action?: unknown }).action)),
-  )
-    ? proposal
-    : null;
-}
-
-/**
- * 採用前の成果報告（pending の Task Work Proposal）を、そのTaskの報告として解決する。
- *
- * 採用前の報告にはWork Receiptが無いため、差戻しの対象はProposalそのものになる（#602 差戻し）。
- * 形が違うpayloadでは例外を投げず、対象なしとして扱う。
- */
-function pendingTaskReport(
-  repository: Repository,
-  proposalId: string,
-  taskId: string,
-): { proposal: Entity; executorLabel: string; executorKind: string } | null {
-  const proposal = repository.get("ai_proposal", proposalId);
-  if (!proposal || String(proposal.status) !== "pending") return null;
-  if (String(proposal.payload_type) !== "task_work") return null;
-  let payload: unknown = proposal.payload;
-  if (typeof payload === "string") {
-    try {
-      payload = JSON.parse(payload);
-    } catch {
-      return null;
-    }
-  }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
-  const entries = (payload as { task_work?: unknown }).task_work;
-  const first = Array.isArray(entries) ? entries[0] : null;
-  if (!first || typeof first !== "object" || Array.isArray(first)) return null;
-  const entry = first as Record<string, unknown>;
-  if (String(entry.task_id) !== taskId) return null;
-  if (!["append_receipt", "report_done", "report_blocked"].includes(String(entry.action))) {
-    return null;
-  }
-  return {
-    proposal,
-    executorLabel: typeof entry.executor_label === "string" ? entry.executor_label : "",
-    executorKind: typeof entry.executor_kind === "string" ? entry.executor_kind : "",
-  };
-}
-
-function mcpProposalAudit(proposal: Entity | null): Record<string, unknown> {
-  if (!proposal) return {};
-  const request =
-    proposal.request && typeof proposal.request === "object" && !Array.isArray(proposal.request)
-      ? (proposal.request as Record<string, unknown>)
-      : {};
-  return {
-    reported_via: "mcp",
-    proposal_id: proposal.id,
-    ...(typeof request.caller === "string" && request.caller ? { caller: request.caller } : {}),
-    ...(typeof request.source_session === "string" && request.source_session
-      ? { source_session: request.source_session }
-      : {}),
-    ...(typeof request.idempotency_key === "string" && request.idempotency_key
-      ? { idempotency_key: request.idempotency_key }
-      : {}),
-    ...(proposal.created_at || proposal.received_at
-      ? { proposal_created_at: proposal.created_at || proposal.received_at }
-      : {}),
-  };
-}
-
-function safeTaskWorkRepositoryContext(value: unknown): Record<string, string> | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const input = value as Record<string, unknown>;
-  const result: Record<string, string> = {};
-  const repositoryContextId =
-    typeof input.repository_context_id === "string" ? input.repository_context_id.trim() : "";
-  const provider = typeof input.provider === "string" ? input.provider.trim() : "";
-  const repositorySlug =
-    typeof input.repository_slug === "string" ? input.repository_slug.trim() : "";
-  const branch = typeof input.branch === "string" ? input.branch.trim() : "";
-  if (repositoryContextId && repositoryContextId.length <= 200)
-    result.repository_context_id = repositoryContextId;
-  if (["github", "gitlab", "azure_devops", "local", "generic_git", "unknown"].includes(provider))
-    result.provider = provider;
-  if (
-    repositorySlug &&
-    repositorySlug.length <= 500 &&
-    /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(repositorySlug)
-  )
-    result.repository_slug = repositorySlug;
-  if (branch && branch.length <= 500 && !/[\x00-\x1f\x7f]/.test(branch)) result.branch = branch;
-  return Object.keys(result).length ? result : null;
-}
-
-function safeTaskWorkRuntimeMetadata(value: unknown): Record<string, string> | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const input = value as Record<string, unknown>;
-  const result: Record<string, string> = {};
-  const provider = typeof input.provider === "string" ? input.provider.trim() : "";
-  const model = typeof input.model === "string" ? input.model.trim() : "";
-  const reportKind = typeof input.report_kind === "string" ? input.report_kind.trim() : "";
-  if (provider && provider.length <= 120) result.provider = provider;
-  if (model && model.length <= 200) result.model = model;
-  if (["done", "blocked", "progress"].includes(reportKind)) result.report_kind = reportKind;
-  return Object.keys(result).length ? result : null;
-}
-
-function mcpTaskWorkEntry(
-  proposal: Entity | null,
-  taskId: string,
-  actions: string[],
-): Record<string, unknown> | null {
-  if (!proposal) return null;
-  let payload: unknown = proposal.payload;
-  if (typeof payload === "string") {
-    try {
-      payload = JSON.parse(payload);
-    } catch {
-      return null;
-    }
-  }
-  const entries =
-    payload && typeof payload === "object" && !Array.isArray(payload)
-      ? (payload as { task_work?: unknown }).task_work
-      : null;
-  if (!Array.isArray(entries)) return null;
-  const entry = entries.find(
-    (candidate) =>
-      candidate &&
-      typeof candidate === "object" &&
-      !Array.isArray(candidate) &&
-      (candidate as { task_id?: unknown }).task_id === taskId &&
-      actions.includes(String((candidate as { action?: unknown }).action)),
-  );
-  return entry && typeof entry === "object" && !Array.isArray(entry)
-    ? (entry as Record<string, unknown>)
-    : null;
-}
-
-function singleMcpTaskWorkEntry(proposal: Entity): Record<string, unknown> {
-  if (proposal.source !== "mcp" || proposal.payload_type !== "task_work") {
-    throw new ApplicationCommandError("INVALID_PAYLOAD", "Task Work Proposalではありません。", {
-      id: proposal.id,
-    });
-  }
-  let payload: unknown = proposal.payload;
-  if (typeof payload === "string") {
-    try {
-      payload = JSON.parse(payload);
-    } catch {
-      throw new ApplicationCommandError(
-        "INVALID_PAYLOAD",
-        "Task Work Proposalのpayloadを解析できません。",
-        { id: proposal.id },
-      );
-    }
-  }
-  const entries =
-    payload && typeof payload === "object" && !Array.isArray(payload)
-      ? (payload as { task_work?: unknown }).task_work
-      : null;
-  if (
-    !Array.isArray(entries) ||
-    entries.length !== 1 ||
-    !entries[0] ||
-    typeof entries[0] !== "object" ||
-    Array.isArray(entries[0])
-  ) {
-    throw new ApplicationCommandError(
-      "INVALID_PAYLOAD",
-      "Task Work Proposalは1件ずつ採用してください。",
-      { id: proposal.id },
-    );
-  }
-  return entries[0] as Record<string, unknown>;
-}
-
-function mergeCommandReceipts(
-  repository: Repository,
-  command: CommandEnvelope,
-  receipts: CommandReceipt[],
-): CommandReceipt {
-  const unique = <T>(values: T[], key: (value: T) => string): T[] => {
-    const result = new Map<string, T>();
-    for (const value of values) result.set(key(value), value);
-    return [...result.values()];
-  };
-  const decisionReceipt = receipts.at(-1);
-  if (!decisionReceipt) throw new Error("Task Work Proposalのreceiptがありません。");
-  const events = receipts.flatMap((receipt) => receipt.events);
-  const merged: CommandReceipt = {
-    commandId: command.commandId,
-    name: command.name,
-    status: "applied",
-    saved: unique(
-      receipts.flatMap((receipt) => receipt.saved),
-      (entry) => `${entry.type}:${entry.id}`,
-    ),
-    deleted: unique(
-      receipts.flatMap((receipt) => receipt.deleted),
-      (entry) => `${entry.type}:${entry.id}`,
-    ),
-    events,
-    warnings: receipts.flatMap((receipt) => receipt.warnings),
-    revisions: unique(
-      receipts.flatMap((receipt) => receipt.revisions),
-      (entry) => `${entry.type}:${entry.id}`,
-    ),
-    changes: unique(
-      receipts.flatMap((receipt) => receipt.changes),
-      (entry) => `${entry.type}:${entry.entity.id}`,
-    ),
-  };
-  const markerId = decisionReceipt.events.at(-1);
-  const marker = markerId ? repository.get("change_event", markerId, true) : null;
-  if (!marker) throw new Error("Task Work Proposalのdecision eventが保存されていません。");
-  repository.save("change_event", {
-    ...marker,
-    command_fingerprint: commandFingerprint(command),
-    receipt_json: JSON.stringify(merged),
-  });
-  return { ...merged, eventChanges: eventChangesFor(repository, events) };
-}
-
-function workReceiptProvenance(
-  repository: Repository,
-  command: CommandEnvelope,
-  taskId: string,
-  receipt: Entity,
-): {
-  source: "manual" | "ai" | "migration";
-  metadata: Record<string, unknown>;
-  sourceSession?: string;
-} {
-  const requestedSourceSession =
-    typeof receipt.source_session === "string" && receipt.source_session.trim()
-      ? receipt.source_session.trim()
-      : "";
-  const proposal = requestedSourceSession
-    ? mcpTaskWorkProposal(repository, taskId, requestedSourceSession)
-    : null;
-  const reportedViaMcp = proposal?.source === "mcp";
-  const source =
-    receipt.executor_kind === "ai_agent" || reportedViaMcp
-      ? "ai"
-      : command.actor.kind === "system"
-        ? "migration"
-        : "manual";
-  return {
-    source,
-    ...(proposal ? { sourceSession: proposal.id } : {}),
-    metadata: {
-      ...(reportedViaMcp ? mcpProposalAudit(proposal) : { reported_via: command.source }),
-      ...(command.actor.kind === "user" && command.source !== "mcp"
-        ? { imported_by: "human" }
-        : {}),
-    },
-  };
-}
-
-function latestWorkReceipt(repository: Repository, taskId: string): Entity | null {
-  return selectLatestWorkReceipt(
-    repository
-      .list("work_receipt", true)
-      .filter((receipt) => receipt.task_id === taskId && !receipt.deleted_at),
-    (receipt) => ({
-      id: String(receipt.id || ""),
-      reportedAt: String(receipt.reported_at || ""),
-      version: Number(receipt.version || 0),
-    }),
-  );
-}
-
-function assertHumanReviewActor(command: CommandEnvelope, action: string): void {
-  if (command.actor.kind !== "user" || command.source === "mcp") {
-    throw new ApplicationCommandError(
-      "INVALID_ENVELOPE",
-      `${action}は人間UIからのみ実行できます。`,
-    );
-  }
-}
-
-/** 質問IDから回答ReceiptのIDを決定的に導出する。同じ質問へ二度目は書けない（#597）。 */
-function agentReplyReceiptId(requestId: string): string {
-  const hash = createHash("sha256").update(`tasken\0agent-reply\0${requestId}`).digest("hex");
-  const uuidHex = `${hash.slice(0, 12)}5${hash.slice(13, 16)}8${hash.slice(17, 32)}`;
-  return `${uuidHex.slice(0, 8)}-${uuidHex.slice(8, 12)}-${uuidHex.slice(12, 16)}-${uuidHex.slice(16, 20)}-${uuidHex.slice(20, 32)}`;
-}
-
-/**
- * 保存時に質問が現在も有効かを確かめる（#597）。
- * 採用済みの停止報告Receiptか、未採用の停止報告Proposalのどちらかに同じ質問IDがあり、
- * 現在の作業単位のものであれば有効とする。作業単位IDを持たない旧データは従来どおり扱う。
- */
-function findAgentQuestion(
-  repository: Repository,
-  taskId: string,
-  requestId: string,
-  attemptId: string | null,
-): { attemptId: string | null } | null {
-  const matchesAttempt = (value: unknown): boolean => {
-    const id = typeof value === "string" && value ? value : null;
-    return attemptId === null || id === null || id === attemptId;
-  };
-  const resolvedAttempt = (value: unknown): string | null =>
-    typeof value === "string" && value ? value : attemptId;
-  for (const receipt of repository.list("work_receipt")) {
-    if (receipt.task_id !== taskId || receipt.request_id !== requestId) continue;
-    if (!matchesAttempt(receipt.work_attempt_id)) continue;
-    return { attemptId: resolvedAttempt(receipt.work_attempt_id) };
-  }
-  for (const proposal of repository.list("ai_proposal")) {
-    const entry = taskWorkEntry(proposal);
-    if (!entry || entry.task_id !== taskId || entry.request_id !== requestId) continue;
-    if (!matchesAttempt(entry.work_attempt_id)) continue;
-    return { attemptId: resolvedAttempt(entry.work_attempt_id) };
-  }
-  return null;
-}
 
 function expectedVersionFor(
   envelope: CommandEnvelope,
@@ -976,24 +606,6 @@ function persistNoChange(
   return receipt;
 }
 
-function taskDelegationResultSnapshot(
-  repository: Repository,
-  task: Entity,
-  responseMeta: CommandResponseMetaSnapshot,
-): NonNullable<CommandReceipt["resultSnapshot"]> {
-  const schedules = repository
-    .list("schedule")
-    .filter((schedule) => schedule.owner_type === "task" && schedule.owner_id === task.id);
-  if (schedules.length > 1) {
-    throw new Error(`Taskにactive Scheduleが複数あります: ${task.id}`);
-  }
-  return {
-    task: projectTaskReadModel(task, schedules[0] || null) as unknown as Entity,
-    latestWorkReceipt: latestWorkReceipt(repository, task.id),
-    responseMeta: { ...responseMeta },
-  };
-}
-
 function assertExpectedVersion(
   repository: Repository,
   envelope: CommandEnvelope,
@@ -1064,8 +676,8 @@ export class ApplicationCommandService {
   constructor(private readonly repository: Repository) {}
 
   /**
-   * Core's limited AI proposal decision entry only. 作業報告（ApplyTaskWorkProposal）・その採用に続く
-   * 完了（AcceptTaskWork）・Note案の採否（ApplyAiProposal）だけ。`annotation`を全Change Eventに付ける。
+   * Core's limited AI proposal decision entry only. 前の版の作業報告の案（ApplyTaskWorkProposal）と
+   * Note案（ApplyAiProposal）の採否だけ。`annotation`を全Change Eventに付ける。
    */
   executeAiProposalDecision(input: unknown, annotation: Record<string, unknown>): CommandReceipt {
     const command = parseCommandEnvelope(input);
@@ -1076,7 +688,7 @@ export class ApplicationCommandService {
       annotation.action === "edit_note_failed" &&
       (command.payload as { proposal?: { status?: unknown } }).proposal?.status === "rejected";
     if (
-      !["ApplyTaskWorkProposal", "AcceptTaskWork", "ApplyAiProposal"].includes(command.name) ||
+      !["ApplyTaskWorkProposal", "ApplyAiProposal"].includes(command.name) ||
       command.actor.kind !== "ai_agent" ||
       command.source !== "mcp" ||
       ((typeof annotation.said !== "string" || !annotation.said.trim()) && !cleanupReject)
@@ -1086,8 +698,7 @@ export class ApplicationCommandService {
       const service = new ApplicationCommandService(transaction);
       service.relayedDecision = true;
       const receipt = service.executeParsed(command);
-      // 作業報告の採用は、内側でStart・Report・AcceptTaskWorkを`<commandId>:…`として続けて実行する。
-      // その記録にも同じ根拠を付ける。
+      // 内側で`<commandId>:…`として続けて実行した記録（前の版が残したものを含む）にも、同じ根拠を付ける。
       const commandIds = [
         command.commandId,
         ...changeEventCommandIdsWithPrefix(transaction, `${command.commandId}:`),
@@ -1108,21 +719,8 @@ export class ApplicationCommandService {
     });
   }
 
-  /** 人の確認（採用・差し戻しなど）は人の画面から。本人の言葉をAIが取り次ぐ採否だけ例外。 */
-  private assertHumanReviewActor(command: CommandEnvelope, action: string): void {
-    if (this.relayedDecision && command.actor.kind === "ai_agent" && command.source === "mcp")
-      return;
-    assertHumanReviewActor(command, action);
-  }
-
   execute(input: unknown): CommandReceipt {
     const command = parseCommandEnvelope(input);
-    if (command.name === "DelegateTaskToAgent") {
-      throw new ApplicationCommandError(
-        "INVALID_ENVELOPE",
-        "Task委任はcontext fingerprintを検証する専用経路から実行してください。",
-      );
-    }
     if (command.name === "CommitAudioCapture" || command.name === "CommitVideoArtifact") {
       throw new ApplicationCommandError(
         "INVALID_ENVELOPE",
@@ -1154,7 +752,6 @@ export class ApplicationCommandService {
     return this.repository.runTransaction((transaction) => {
       const receipt = new ApplicationCommandService(transaction).executeParsed(
         command,
-        undefined,
         false,
         true,
       );
@@ -1208,8 +805,6 @@ export class ApplicationCommandService {
       typeof task.project_id !== "string" ||
       task.state !== "todo" ||
       task.requester !== "self" ||
-      task.intended_executor !== "self" ||
-      task.work_state !== "not_delegated" ||
       origin?.command_id !== command.commandId ||
       Object.keys(command.payload).some((key) => key !== "task" && key !== "schedule") ||
       Object.keys(task).some(
@@ -1225,8 +820,6 @@ export class ApplicationCommandService {
             "state",
             "priority",
             "requester",
-            "intended_executor",
-            "work_state",
             "today_date",
             "reminder_at",
             "place_reminder",
@@ -1239,39 +832,10 @@ export class ApplicationCommandService {
     )
       throw new ApplicationCommandError("INVALID_ENVELOPE", "AI新規作成の範囲外です。");
     return this.repository.runTransaction((transaction) => {
-      const receipt = new ApplicationCommandService(transaction).executeParsed(
-        command,
-        undefined,
-        true,
-      );
+      const receipt = new ApplicationCommandService(transaction).executeParsed(command, true);
       transaction.save("change_event", creationEvent);
       return receipt;
     });
-  }
-
-  executeTaskDelegation(
-    input: unknown,
-    currentContextFingerprint: () => string,
-    responseMeta: CommandResponseMetaSnapshot,
-  ): CommandReceipt {
-    const command = parseCommandEnvelope(input);
-    if (
-      command.name !== "DelegateTaskToAgent" ||
-      command.source !== "mobile" ||
-      command.actor.kind !== "user"
-    ) {
-      throw new ApplicationCommandError(
-        "INVALID_ENVELOPE",
-        "Task委任は認証済みMobile user専用です。",
-      );
-    }
-    return this.repository.runTransaction((transactionRepository) =>
-      new ApplicationCommandService(transactionRepository).executeParsedTaskDelegation(
-        command,
-        currentContextFingerprint,
-        responseMeta,
-      ),
-    );
   }
 
   executeMediaCapture(input: unknown): CommandReceipt {
@@ -1294,11 +858,7 @@ export class ApplicationCommandService {
   executeBatch(inputs: unknown[]): CommandReceipt[] {
     const commands = inputs.map((input) => parseCommandEnvelope(input));
     for (const command of commands) {
-      if (
-        command.name === "DelegateTaskToAgent" ||
-        command.name === "CommitAudioCapture" ||
-        command.name === "CommitVideoArtifact"
-      ) {
+      if (command.name === "CommitAudioCapture" || command.name === "CommitVideoArtifact") {
         throw new ApplicationCommandError(
           "INVALID_ENVELOPE",
           "Mediaの保存はMainのmedia session経由で確定してください。",
@@ -1462,25 +1022,21 @@ export class ApplicationCommandService {
 
   private executeParsed(
     command: CommandEnvelope,
-    taskWorkContext?: { startReadyTask?: boolean; exactReceiptId?: string },
     aiTaskCreation = false,
     aiDirectChange = false,
   ): CommandReceipt {
     const previous = readIdempotent(this.repository, command);
     if (previous) return previous;
+    // AIが通れるのは、Coreの限定の入口（新規作成・直接変更・本人の言葉を取り次ぐ採否）だけ。
     if (
       command.actor.kind === "ai_agent" &&
-      !aiAgentCommands.has(command.name) &&
       !aiTaskCreation &&
       !(aiDirectChange && aiDirectChangeCommands.has(command.name)) &&
-      !(
-        this.relayedDecision &&
-        ["ApplyTaskWorkProposal", "AcceptTaskWork", "ApplyAiProposal"].includes(command.name)
-      )
+      !(this.relayedDecision && ["ApplyTaskWorkProposal", "ApplyAiProposal"].includes(command.name))
     ) {
       throw new ApplicationCommandError(
         "INVALID_TRANSITION",
-        "AI agentはTaskを直接変更・完了できません。Task Work Proposalを人間の確認へ送ってください。",
+        "AI agentはこの経路でTaskを変更・完了できません。本人が許した直接の書き込み（change_task）を使ってください。",
       );
     }
 
@@ -1504,124 +1060,9 @@ export class ApplicationCommandService {
       return this.applyAiProposal(command);
     }
     if (command.name === "ApplyTaskWorkProposal") return this.applyTaskWorkProposal(command);
-    if (command.name === "StartTaskWork") return this.startTaskWork(command);
-    if (command.name === "AppendWorkReceipt")
-      return this.appendWorkReceipt(command, "continue", taskWorkContext?.startReadyTask === true);
-    if (command.name === "ReportTaskDone")
-      return this.appendWorkReceipt(command, "review", taskWorkContext?.startReadyTask === true);
-    if (command.name === "ReportTaskBlocked")
-      return this.appendWorkReceipt(command, "blocked", taskWorkContext?.startReadyTask === true);
-    if (command.name === "AcceptTaskWork")
-      return this.acceptTaskWork(command, taskWorkContext?.exactReceiptId);
-    if (command.name === "ReturnTaskWork") return this.returnTaskWork(command);
-    if (command.name === "ReassignTaskWork") return this.reassignTaskWork(command);
-    if (command.name === "ReplyToAgentRequest") return this.replyToAgentRequest(command);
     throw new ApplicationCommandError(
       "INVALID_ENVELOPE",
       `Command handlerが登録されていません: ${command.name}`,
-    );
-  }
-
-  private executeParsedTaskDelegation(
-    command: CommandEnvelope,
-    currentContextFingerprint: () => string,
-    responseMeta: CommandResponseMetaSnapshot,
-  ): CommandReceipt {
-    // Response-loss retries must resolve their immutable receipt before consulting mutable context.
-    const previous = readIdempotent(this.repository, command);
-    if (previous) return previous;
-    const payload = command.payload as {
-      taskId: string;
-      agent: "hermes";
-      contextFingerprint: string;
-    };
-    const current = this.repository.get("task", payload.taskId);
-    if (!current) {
-      throw new ApplicationCommandError("NOT_FOUND", "委任対象のTaskがありません。", {
-        taskId: payload.taskId,
-      });
-    }
-    const trustedFingerprint = currentContextFingerprint();
-    if (payload.contextFingerprint !== trustedFingerprint) {
-      throw new ApplicationCommandError(
-        "CONFLICT",
-        "Taskの公開Contextが更新されています。再Previewしてから委任してください。",
-        { taskId: payload.taskId, conflictReason: "context_stale" },
-      );
-    }
-    if (!expectedVersionFor(command, "task", payload.taskId)) {
-      throw new ApplicationCommandError(
-        "CONFLICT",
-        "Task委任にはTaskのexpected versionが必要です。",
-        { taskId: payload.taskId, conflictReason: "version_conflict" },
-      );
-    }
-    assertExpectedVersion(this.repository, command, "task", payload.taskId, current);
-    if (["done", "cancelled"].includes(String(current.state))) {
-      throw new ApplicationCommandError(
-        "INVALID_TRANSITION",
-        "完了または取消済みのTaskは委任できません。再開してから委任してください。",
-        { taskId: payload.taskId },
-      );
-    }
-    if (
-      current.intended_executor === "ai_agent" &&
-      current.executor_identity === "Hermes" &&
-      String(current.work_state || "ready_for_agent") === "ready_for_agent"
-    ) {
-      return persistNoChange(
-        this.repository,
-        command,
-        payload.taskId,
-        current,
-        taskDelegationResultSnapshot(this.repository, current, responseMeta),
-      );
-    }
-    let task: Entity;
-    try {
-      task = normalizeTaskForSave(
-        { ...current, intended_executor: "ai_agent", executor_identity: "Hermes" },
-        current,
-      );
-    } catch (error) {
-      throw new ApplicationCommandError(
-        "INVALID_TRANSITION",
-        error instanceof Error ? error.message : "作業中のTaskは委任できません。",
-        { taskId: payload.taskId },
-      );
-    }
-    taskDefinition.parseUpdate(task);
-    assertThemeExists(this.repository, task);
-    const event = annotateEvent(
-      command,
-      commandEvent(command, "task", task.id, "updated", current, task),
-    );
-    const metadata =
-      event.metadata && typeof event.metadata === "object" && !Array.isArray(event.metadata)
-        ? (event.metadata as Record<string, unknown>)
-        : {};
-    event.metadata = {
-      ...metadata,
-      include_in_activity: true,
-      work_action: "delegated",
-      context_fingerprint: payload.contextFingerprint,
-    };
-    return persistReceipt(
-      this.repository,
-      command,
-      [
-        { action: "save", type: "task", entity: task },
-        { action: "save", type: "change_event", entity: event },
-      ],
-      [event.id],
-      ["task"],
-      (changes) => {
-        const savedTask = changes.find(
-          (change) => change.type === "task" && change.entity.id === payload.taskId,
-        )?.entity;
-        if (!savedTask) throw new Error("Task委任結果のsnapshotを作成できませんでした。");
-        return taskDelegationResultSnapshot(this.repository, savedTask, responseMeta);
-      },
     );
   }
 
@@ -1898,144 +1339,25 @@ export class ApplicationCommandService {
     );
   }
 
-  private startTaskWork(command: CommandEnvelope): CommandReceipt {
-    const payload = command.payload as {
-      taskId: string;
-      executorKind?: string;
-      executorIdentity?: string | null;
-      startedAt?: string | null;
-      sourceSession?: string | null;
-      workAttemptId?: string | null;
-    };
-    const taskId = asTaskId(payload);
-    const current = this.repository.get("task", taskId);
-    if (!current)
-      throw new ApplicationCommandError("NOT_FOUND", "作業開始対象のTaskがありません。", {
-        id: taskId,
-      });
-    if (!expectedVersionFor(command, "task", taskId))
-      throw new ApplicationCommandError(
-        "CONFLICT",
-        "StartTaskWorkにはexpected versionが必要です。",
-        { type: "task", id: taskId },
-      );
-    assertExpectedVersion(this.repository, command, "task", taskId, current);
-    if (current.state === "done" || current.state === "cancelled")
-      throw new ApplicationCommandError(
-        "INVALID_TRANSITION",
-        "完了済みまたは中止済みTaskは作業開始できません。",
-        { id: taskId },
-      );
-    const state = currentWorkState(current);
-    if (
-      command.actor.kind === "ai_agent" &&
-      (current.intended_executor !== "ai_agent" ||
-        !["ready_for_agent", "in_progress"].includes(state))
-    ) {
-      throw new ApplicationCommandError(
-        "INVALID_TRANSITION",
-        "AIはAI ReadyのTaskだけ作業開始できます。",
-        { id: taskId, intended_executor: current.intended_executor, work_state: state },
-      );
-    }
-    if (["reported_done", "needs_human_review", "accepted"].includes(state))
-      throw new ApplicationCommandError(
-        "INVALID_TRANSITION",
-        "報告済みのTaskはAcceptまたは差戻しを先に行ってください。",
-        { id: taskId, work_state: state },
-      );
-    if (payload.executorKind != null && !taskExecutorKinds.has(payload.executorKind))
-      throw new ApplicationCommandError("INVALID_PAYLOAD", "executorKindが不正です。");
-    if (payload.executorIdentity != null && payload.executorIdentity.length > 200)
-      throw new ApplicationCommandError(
-        "INVALID_PAYLOAD",
-        "executorIdentityは200文字以内で入力してください。",
-      );
-    const assignsAiAgent = payload.executorKind === "ai_agent";
-    const assignmentChanged = assignsAiAgent && current.intended_executor !== "ai_agent";
-    const executorIdentityChanged =
-      payload.executorIdentity !== undefined &&
-      (payload.executorIdentity || null) !== (current.executor_identity || null);
-    if (state === "in_progress" && assignmentChanged) {
-      throw new ApplicationCommandError(
-        "INVALID_TRANSITION",
-        "AI以外が作業中のTaskは、その作業を終えてからAIへ委任してください。",
-        { id: taskId, intended_executor: current.intended_executor },
-      );
-    }
-    if (state === "in_progress" && !assignmentChanged && !executorIdentityChanged) {
-      return persistNoChange(this.repository, command, taskId, current);
-    }
-    // Assignment writes intentionally settle at ready_for_agent. Persist that boundary first,
-    // then start work in the same outer transaction so generic saves cannot skip the reset rule.
-    const assignedTask = assignmentChanged
-      ? saveTaskAssignmentForWorkStart(this.repository, {
-          ...current,
-          intended_executor: "ai_agent",
-          work_state: "ready_for_agent",
-          work_started_at: null,
-          work_reported_at: null,
-          work_review_note: null,
-          ...(payload.executorIdentity !== undefined
-            ? { executor_identity: payload.executorIdentity || null }
-            : {}),
-        })
-      : current;
-    const task: Entity = {
-      ...assignedTask,
-      ...(assignsAiAgent ? { intended_executor: "ai_agent" } : {}),
-      work_state: "in_progress",
-      work_started_at:
-        state === "in_progress"
-          ? assignedTask.work_started_at || payload.startedAt || now()
-          : payload.startedAt || assignedTask.work_started_at || now(),
-      work_reported_at: null,
-      work_review_note: null,
-      // A new explicit start with an attempt id begins a new unit of delegated work. Reports that
-      // still carry the previous id stay readable as history and cannot settle the current state.
-      ...(payload.workAttemptId ? { work_attempt_id: payload.workAttemptId } : {}),
-      ...(payload.executorIdentity !== undefined
-        ? { executor_identity: payload.executorIdentity || null }
-        : {}),
-    };
-    taskDefinition.parseUpdate(task);
-    assertThemeExists(this.repository, task);
-    const event = annotateEvent(
-      command,
-      commandEvent(command, "task", taskId, "updated", current, task, "task_work_recorded"),
-    );
-    event.occurred_at = task.work_started_at;
-    const proposal = payload.sourceSession
-      ? mcpTaskWorkProposal(this.repository, taskId, payload.sourceSession, ["start"])
-      : null;
-    const repositoryContext = safeTaskWorkRepositoryContext(
-      mcpTaskWorkEntry(proposal, taskId, ["start"])?.repository_context,
-    );
-    event.metadata = {
-      ...((event.metadata as Record<string, unknown>) || {}),
-      include_in_activity: true,
-      work_action: "started",
-      ...(proposal ? mcpProposalAudit(proposal) : {}),
-      ...(repositoryContext ? { repository_context: repositoryContext } : {}),
-    };
-    const operations: SaveOperation[] = [
-      { action: "save", type: "task", entity: task },
-      { action: "save", type: "change_event", entity: event },
-    ];
-    return persistReceipt(this.repository, command, operations, [event.id], ["task"]);
-  }
-
+  /**
+   * 前の版で届いた作業報告の案（task_work）の採否（#755 束10b）。新しい案は作られない。
+   * 採っても見送っても、Task・Work Receipt・work_state は変えず、案の状態と来歴だけを残す。
+   * 報告の中身は案に残り、Taskの作業の履歴として読める（deriveAgentWorkState）。
+   * Desktopの画面・スマホ（前の版の送信待ちを含む）・本人の言葉を取り次ぐAIが、同じこの口を通る。
+   */
   private applyTaskWorkProposal(command: CommandEnvelope): CommandReceipt {
-    const payload = command.payload as {
-      proposalId: string;
-      decision: "accept" | "reject";
-      coveredProposalIds?: string[];
-    };
+    const payload = command.payload as { proposalId: string; decision: "accept" | "reject" };
     const proposal = this.repository.get("ai_proposal", payload.proposalId);
     if (!proposal)
       throw new ApplicationCommandError("NOT_FOUND", "Task Work Proposalがありません。", {
         id: payload.proposalId,
       });
+    if (proposal.payload_type !== "task_work")
+      throw new ApplicationCommandError("INVALID_PAYLOAD", "作業報告の案ではありません。", {
+        id: proposal.id,
+      });
+    if (payload.decision !== "accept" && payload.decision !== "reject")
+      throw new ApplicationCommandError("INVALID_PAYLOAD", "採否の指定が不正です。");
     if (!expectedVersionFor(command, "ai_proposal", proposal.id)) {
       throw new ApplicationCommandError(
         "CONFLICT",
@@ -2051,894 +1373,25 @@ export class ApplicationCommandService {
         { id: proposal.id },
       );
     }
-    const entry = singleMcpTaskWorkEntry(proposal);
-    const decisionCommand: CommandEnvelope = {
+    const decided = this.applyAiProposal({
       ...command,
       payload: {
         proposal: { ...proposal, status: payload.decision === "accept" ? "accepted" : "rejected" },
         candidates: [],
       },
-    };
-    if (payload.decision === "reject") return this.applyAiProposal(decisionCommand);
-
-    const taskId = typeof entry.task_id === "string" ? entry.task_id.trim() : "";
-    const task = taskId ? this.repository.get("task", taskId) : null;
-    if (!task)
-      throw new ApplicationCommandError("NOT_FOUND", "Task Work Proposalの対象Taskがありません。", {
-        id: taskId,
-      });
-    const proposalExpectedVersion = Number(entry.expected_version);
-    const requiresExactTaskVersion =
-      entry.action === "start" ||
-      (Array.isArray(entry.completed_checklist_item_ids) &&
-        entry.completed_checklist_item_ids.length > 0);
-    if (
-      !Number.isInteger(proposalExpectedVersion) ||
-      proposalExpectedVersion < 0 ||
-      proposalExpectedVersion > Number(task.version || 0) ||
-      (requiresExactTaskVersion && proposalExpectedVersion !== Number(task.version || 0))
-    ) {
-      throw new ApplicationCommandError(
-        "CONFLICT",
-        "Taskが更新されています。tasken.get_task_contextで対象を再取得し、最新versionと新しいidempotency_keyでProposalを作り直してください。",
-        {
-          id: taskId,
-          expected: proposalExpectedVersion,
-          actual: Number(task.version || 0),
-        },
-      );
-    }
-    if (!expectedVersionFor(command, "task", taskId)) {
-      throw new ApplicationCommandError(
-        "CONFLICT",
-        "Task Work Proposalの対象Taskにはexpected versionが必要です。",
-        { id: taskId },
-      );
-    }
-    assertExpectedVersion(this.repository, command, "task", taskId, task);
-
-    const action = typeof entry.action === "string" ? entry.action : "";
-    const eligibleReports = taskWorkReportsCoveredBy(proposal, this.repository.list("ai_proposal"));
-    const coveredReports = (payload.coveredProposalIds || []).map((id) => {
-      const report = eligibleReports.find((item) => item.id === id);
-      if (!report || !expectedVersionFor(command, "ai_proposal", id)) {
-        throw new ApplicationCommandError(
-          "CONFLICT",
-          "集約対象の報告が変わりました。任せた仕事を更新して確認してください。",
-        );
-      }
-      assertExpectedVersion(this.repository, command, "ai_proposal", id, report);
-      return report;
     });
-    let name: ApplicationCommandName;
-    let workPayload: Record<string, unknown>;
-    if (action === "start") {
-      name = "StartTaskWork";
-      workPayload = {
-        taskId,
-        executorKind: typeof entry.executor_kind === "string" ? entry.executor_kind : "ai_agent",
-        executorIdentity:
-          typeof entry.executor_identity === "string" ? entry.executor_identity : null,
-        startedAt: typeof entry.started_at === "string" ? entry.started_at : null,
-        sourceSession: proposal.id,
-      };
-    } else if (["append_receipt", "report_done", "report_blocked"].includes(action)) {
-      name =
-        action === "report_blocked"
-          ? "ReportTaskBlocked"
-          : action === "report_done"
-            ? "ReportTaskDone"
-            : "AppendWorkReceipt";
-      const reportedAt =
-        typeof entry.reported_at === "string" && entry.reported_at
-          ? entry.reported_at
-          : String(proposal.created_at || proposal.received_at || command.issuedAt);
-      workPayload = {
-        taskId,
-        receipt: {
-          id: proposal.id,
-          task_id: taskId,
-          executor_kind: typeof entry.executor_kind === "string" ? entry.executor_kind : "ai_agent",
-          executor_label:
-            typeof entry.executor_label === "string" ? entry.executor_label : "AI agent",
-          started_at:
-            typeof entry.started_at === "string"
-              ? entry.started_at
-              : (proposal.request as Record<string, unknown> | undefined)?.work_started_at ||
-                task.work_started_at ||
-                reportedAt,
-          reported_at: reportedAt,
-          summary: typeof entry.summary === "string" ? entry.summary : "",
-          completed_items: Array.isArray(entry.completed_items) ? entry.completed_items : [],
-          ...(entry.completed_checklist_item_ids !== undefined
-            ? { completed_checklist_item_ids: entry.completed_checklist_item_ids }
-            : {}),
-          changed_or_created_items: Array.isArray(entry.changed_or_created_items)
-            ? entry.changed_or_created_items
-            : [],
-          ...(Array.isArray(entry.verification) ? { verification: entry.verification } : {}),
-          ...(Array.isArray(entry.remaining_work) ? { remaining_work: entry.remaining_work } : {}),
-          ...(entry.external_references !== undefined
-            ? { external_references: normalizeExternalReferences(entry.external_references) }
-            : {}),
-          source_session: proposal.id,
-          repository_context: safeTaskWorkRepositoryContext(entry.repository_context),
-          runtime_metadata: safeTaskWorkRuntimeMetadata(entry.runtime_metadata),
-          ...(typeof entry.work_attempt_id === "string" && entry.work_attempt_id
-            ? { work_attempt_id: entry.work_attempt_id }
-            : {}),
-          ...(typeof entry.request_id === "string" && entry.request_id
-            ? { request_id: entry.request_id }
-            : {}),
-          ...(typeof entry.report_sequence === "number"
-            ? { report_sequence: entry.report_sequence }
-            : {}),
-        },
-      };
-    } else {
-      throw new ApplicationCommandError(
-        "INVALID_PAYLOAD",
-        "未対応のTask Work Proposal actionです。",
-        { action },
-      );
-    }
-    const workCommand: CommandEnvelope = {
-      ...command,
-      commandId: `${command.commandId}:work`,
-      name,
-      payload: workPayload as unknown as CommandEnvelope["payload"],
-      expectedVersions: [{ type: "task", id: taskId, version: Number(task.version || 0) }],
-    };
-    const workReceipt = this.executeParsed(
-      workCommand,
-      ["append_receipt", "report_done", "report_blocked"].includes(action)
-        ? { startReadyTask: true }
-        : undefined,
-    );
-    const acceptanceReceipt =
-      action === "report_done" &&
-      !["done", "cancelled"].includes(String(task.state)) &&
-      currentWorkState(task) !== "accepted"
-        ? (() => {
-            const reportedTask = this.repository.get("task", taskId);
-            if (!reportedTask)
-              throw new ApplicationCommandError(
-                "NOT_FOUND",
-                "Work Receipt採用後のTaskがありません。",
-                { id: taskId },
-              );
-            const acceptanceCommand: CommandEnvelope = {
-              ...command,
-              commandId: `${command.commandId}:accept-work`,
-              name: "AcceptTaskWork",
-              payload: {
-                taskId,
-                receiptId: proposal.id,
-                completeTask: false,
-              } as unknown as CommandEnvelope["payload"],
-              expectedVersions: [
-                { type: "task", id: taskId, version: Number(reportedTask.version || 0) },
-              ],
-            };
-            return this.executeParsed(acceptanceCommand, { exactReceiptId: proposal.id });
-          })()
-        : null;
-    const decisionReceipt = this.applyAiProposal(decisionCommand);
-    const historyReceipts = coveredReports.map((report) =>
-      this.applyAiProposal({
-        ...command,
-        commandId: `${command.commandId}:cover:${report.id}`,
-        expectedVersions: [
-          { type: "ai_proposal", id: report.id, version: Number(report.version || 0) },
-        ],
-        payload: {
-          proposal: {
-            ...report,
-            status: "rejected",
-            quarantine_reason: `完了報告に集約:${proposal.id}`,
-          },
-          candidates: [],
-        },
-      }),
-    );
-    return mergeCommandReceipts(this.repository, command, [
-      workReceipt,
-      ...(acceptanceReceipt ? [acceptanceReceipt] : []),
-      ...historyReceipts,
-      decisionReceipt,
-    ]);
-  }
-
-  private appendWorkReceipt(
-    command: CommandEnvelope,
-    outcome: "continue" | "review" | "blocked",
-    startReadyTask = false,
-  ): CommandReceipt {
-    const payload = command.payload as { taskId: string; receipt: Entity };
-    if (Object.prototype.hasOwnProperty.call(command.payload, "startIfReady")) {
-      throw new ApplicationCommandError(
-        "INVALID_PAYLOAD",
-        `${command.name}に内部用フィールドstartIfReadyは指定できません。`,
-      );
-    }
-    const taskId = asTaskId(payload);
-    const current = this.repository.get("task", taskId);
-    if (!current)
-      throw new ApplicationCommandError("NOT_FOUND", "報告対象のTaskがありません。", {
-        id: taskId,
-      });
-    if (!expectedVersionFor(command, "task", taskId))
-      throw new ApplicationCommandError(
-        "CONFLICT",
-        `${command.name}にはexpected versionが必要です。`,
-        { type: "task", id: taskId },
-      );
-    assertExpectedVersion(this.repository, command, "task", taskId, current);
-    const currentState = currentWorkState(current);
-    const preservesWorkState =
-      current.state === "done" || current.state === "cancelled" || currentState === "accepted";
-    const startsReadyTask =
-      startReadyTask && currentState === "ready_for_agent" && !preservesWorkState;
-    if (currentState !== "in_progress" && !startReadyTask)
-      throw new ApplicationCommandError(
-        "INVALID_TRANSITION",
-        "作業中のTaskだけにWork Receiptを追加できます。",
-        { id: taskId, work_state: currentState },
-      );
-    if (payload.receipt.task_id !== taskId)
-      throw new ApplicationCommandError(
-        "INVALID_PAYLOAD",
-        "Work Receiptのtask_idが対象Taskと一致しません。",
-        { id: payload.receipt.id },
-      );
-    if (this.repository.get("work_receipt", payload.receipt.id, true))
-      throw new ApplicationCommandError("CONFLICT", "Work ReceiptのIDを再利用できません。", {
-        id: payload.receipt.id,
-      });
-    const startedAt =
-      payload.receipt.started_at || current.work_started_at || payload.receipt.reported_at || now();
-    const startedTask: Entity = startsReadyTask
-      ? {
-          ...current,
-          intended_executor: "ai_agent",
-          work_state: "in_progress",
-          work_started_at: startedAt,
-          work_reported_at: null,
-          work_review_note: null,
-        }
-      : current;
-    if (startsReadyTask) {
-      taskDefinition.parseUpdate(startedTask);
-      assertThemeExists(this.repository, startedTask);
-    }
-    const provenance = workReceiptProvenance(this.repository, command, taskId, payload.receipt);
-    const repositoryContext = safeTaskWorkRepositoryContext(payload.receipt.repository_context);
-    const runtimeMetadata = {
-      ...safeTaskWorkRuntimeMetadata(payload.receipt.runtime_metadata),
-      report_kind: outcome === "continue" ? "progress" : outcome === "blocked" ? "blocked" : "done",
-    };
-    const receipt: Entity = {
-      id: payload.receipt.id,
-      task_id: taskId,
-      executor_kind: payload.receipt.executor_kind,
-      executor_label: payload.receipt.executor_label,
-      started_at: startedAt,
-      reported_at: payload.receipt.reported_at,
-      summary: payload.receipt.summary,
-      completed_items: Array.isArray(payload.receipt.completed_items)
-        ? payload.receipt.completed_items
-        : [],
-      ...(payload.receipt.completed_checklist_item_ids !== undefined
-        ? { completed_checklist_item_ids: payload.receipt.completed_checklist_item_ids }
-        : {}),
-      changed_or_created_items: Array.isArray(payload.receipt.changed_or_created_items)
-        ? payload.receipt.changed_or_created_items
-        : [],
-      ...(Array.isArray(payload.receipt.verification)
-        ? { verification: payload.receipt.verification }
-        : {}),
-      ...(Array.isArray(payload.receipt.remaining_work)
-        ? { remaining_work: payload.receipt.remaining_work }
-        : {}),
-      ...(payload.receipt.external_references !== undefined
-        ? { external_references: normalizeExternalReferences(payload.receipt.external_references) }
-        : {}),
-      ...(repositoryContext ? { repository_context: repositoryContext } : {}),
-      ...(provenance.sourceSession ? { source_session: provenance.sourceSession } : {}),
-      ...(runtimeMetadata ? { runtime_metadata: runtimeMetadata } : {}),
-      ...(typeof payload.receipt.work_attempt_id === "string" && payload.receipt.work_attempt_id
-        ? { work_attempt_id: payload.receipt.work_attempt_id }
-        : {}),
-      ...(typeof payload.receipt.request_id === "string" && payload.receipt.request_id
-        ? { request_id: payload.receipt.request_id }
-        : {}),
-      ...(typeof payload.receipt.report_sequence === "number"
-        ? { report_sequence: payload.receipt.report_sequence }
-        : {}),
-      provenance: provenance.metadata,
-      source: provenance.source,
-    };
-    workReceiptDefinition.parseCreate(receipt);
-    let nextTask: Entity = preservesWorkState
-      ? current
-      : outcome === "continue"
-        ? { ...startedTask, work_state: "in_progress" }
-        : {
-            ...startedTask,
-            work_state: outcome === "blocked" ? "blocked" : "needs_human_review",
-            work_reported_at: receipt.reported_at,
-            work_review_note: null,
-          };
-    const rawChecklistIds = receipt.completed_checklist_item_ids;
-    if (
-      rawChecklistIds !== undefined &&
-      (!Array.isArray(rawChecklistIds) ||
-        rawChecklistIds.length > 100 ||
-        rawChecklistIds.some((id) => typeof id !== "string" || !id.trim() || id.length > 200) ||
-        new Set(rawChecklistIds).size !== rawChecklistIds.length)
-    )
-      throw new ApplicationCommandError("INVALID_PAYLOAD", "報告のチェック項目IDが不正です。");
-    const completedChecklistIds = (rawChecklistIds || []) as string[];
-    if (completedChecklistIds.length > 0) {
-      const checklist = Array.isArray(current.checklist_items)
-        ? (current.checklist_items as Record<string, unknown>[])
-        : [];
-      const knownIds = new Set(checklist.map((item) => item.id));
-      if (completedChecklistIds.some((id) => !knownIds.has(id)))
-        throw new ApplicationCommandError(
-          "CONFLICT",
-          "報告のチェック項目が見つかりません。Taskを再取得して報告を作り直してください。",
-          { id: taskId },
-        );
-      const completedIds = new Set(completedChecklistIds);
-      nextTask = {
-        ...nextTask,
-        checklist_items: checklist.map((item) =>
-          completedIds.has(String(item.id)) && !item.done
-            ? { ...item, done: true, completed_at: receipt.reported_at }
-            : item,
-        ),
-      };
-    }
-    taskDefinition.parseUpdate(nextTask);
-    assertThemeExists(this.repository, nextTask);
-    const startedCommand: CommandEnvelope | null = startsReadyTask
-      ? { ...command, commandId: `${command.commandId}:start` }
-      : null;
-    const startedEvent = startedCommand
-      ? annotateEvent(
-          startedCommand,
-          commandEvent(
-            startedCommand,
-            "task",
-            taskId,
-            "updated",
-            current,
-            startedTask,
-            "task_work_recorded",
-            null,
-            "ai",
-          ),
-        )
-      : null;
-    if (startedEvent) {
-      startedEvent.occurred_at = startedAt;
-      startedEvent.metadata = {
-        ...((startedEvent.metadata as Record<string, unknown>) || {}),
-        include_in_activity: true,
-        work_action: "started",
-        executor_kind: receipt.executor_kind,
-        executor_label: workExecutorLabel(startedTask, receipt),
-        provenance: provenance.metadata,
-        ...(repositoryContext ? { repository_context: repositoryContext } : {}),
-      };
-    }
-    const eventKind =
-      outcome !== "continue" && provenance.source === "ai"
-        ? "task_ai_reported"
-        : "task_work_recorded";
-    const event = annotateEvent(
-      command,
-      commandEvent(
-        command,
-        "task",
-        taskId,
-        "updated",
-        startedTask,
-        nextTask,
-        eventKind,
-        { type: "work_receipt", id: receipt.id },
-        provenance.source,
-      ),
-    );
-    event.metadata = {
-      ...((event.metadata as Record<string, unknown>) || {}),
-      include_in_activity: true,
-      work_action:
-        outcome === "continue" ? "appended" : outcome === "blocked" ? "blocked" : "reported",
-      executor_kind: receipt.executor_kind,
-      executor_label: workExecutorLabel(nextTask, receipt),
-      provenance: provenance.metadata,
-    };
-    event.occurred_at = receipt.reported_at;
-    const operations: SaveOperation[] = [
-      ...(nextTask !== current
-        ? [{ action: "save", type: "task", entity: nextTask } as SaveOperation]
-        : []),
-      { action: "save", type: "work_receipt", entity: receipt },
-      ...(startedEvent
-        ? [{ action: "save", type: "change_event", entity: startedEvent } as SaveOperation]
-        : []),
-      { action: "save", type: "change_event", entity: event },
-    ];
-    return persistReceipt(
-      this.repository,
-      command,
-      operations,
-      [...(startedEvent ? [startedEvent.id] : []), event.id],
-      ["task", "work_receipt"],
-    );
-  }
-
-  private acceptTaskWork(command: CommandEnvelope, exactReceiptId?: string): CommandReceipt {
-    this.assertHumanReviewActor(command, "AcceptTaskWork");
-    const payload = command.payload as {
-      taskId: string;
-      receiptId?: string | null;
-      completeTask?: boolean;
-    };
-    if (Object.prototype.hasOwnProperty.call(command.payload, "acceptExactReceipt")) {
-      throw new ApplicationCommandError(
-        "INVALID_PAYLOAD",
-        "AcceptTaskWorkに内部用フィールドacceptExactReceiptは指定できません。",
-      );
-    }
-    const taskId = asTaskId(payload);
-    const current = this.repository.get("task", taskId);
-    if (!current)
-      throw new ApplicationCommandError("NOT_FOUND", "確認対象のTaskがありません。", {
-        id: taskId,
-      });
-    if (!expectedVersionFor(command, "task", taskId))
-      throw new ApplicationCommandError(
-        "CONFLICT",
-        "AcceptTaskWorkにはexpected versionが必要です。",
-        { type: "task", id: taskId },
-      );
-    assertExpectedVersion(this.repository, command, "task", taskId, current);
-    if (
-      currentWorkState(current) === "accepted" &&
-      (!payload.completeTask || current.state === "done")
-    )
-      return persistNoChange(this.repository, command, taskId, current);
-    // 追加報告(append_receipt)は採用してもwork_stateを進めないため、人が明示的に完了を
-    // 選んだ場合に限り、作業中(in_progress)からの採用＋完了も許可する。
-    const acceptableWorkStates = payload.completeTask
-      ? ["reported_done", "needs_human_review", "accepted", "in_progress"]
-      : ["reported_done", "needs_human_review", "accepted"];
-    if (!acceptableWorkStates.includes(currentWorkState(current)))
-      throw new ApplicationCommandError(
-        "INVALID_TRANSITION",
-        payload.completeTask
-          ? "確認待ちまたは作業中のTaskだけを完了できます。"
-          : "確認待ちのTaskだけをAcceptできます。",
-        { id: taskId, work_state: currentWorkState(current) },
-      );
-    const receipt = exactReceiptId
-      ? this.repository.get("work_receipt", exactReceiptId)
-      : latestWorkReceipt(this.repository, taskId);
-    if (!receipt)
-      throw new ApplicationCommandError("NOT_FOUND", "確認対象のWork Receiptがありません。", {
-        id: taskId,
-      });
-    if (receipt.task_id !== taskId)
-      throw new ApplicationCommandError("CONFLICT", "Work Receiptの対象Taskが一致しません。", {
-        id: taskId,
-        receipt_id: receipt.id,
-      });
-    if (payload.receiptId && receipt.id !== payload.receiptId) {
-      throw new ApplicationCommandError(
-        "CONFLICT",
-        "Work Receiptが更新されています。最新の内容を確認し直してください。",
-        {
-          id: taskId,
-          expected_receipt_id: payload.receiptId,
-          current_receipt_id: receipt.id,
-        },
-      );
-    }
-    const nextTask: Entity = {
-      ...current,
-      work_state: "accepted",
-      work_review_note: null,
-      ...(payload.completeTask ? { state: "done", completed_at: command.issuedAt } : {}),
-    };
-    taskDefinition.parseUpdate(nextTask);
-    assertThemeExists(this.repository, nextTask);
-    const eventKind = payload.completeTask
-      ? "task_completed"
-      : current.intended_executor === "ai_agent" || receipt.executor_kind === "ai_agent"
-        ? "task_ai_accepted"
-        : "task_work_recorded";
-    const event = annotateEvent(
-      command,
-      commandEvent(
-        command,
-        "task",
-        taskId,
-        payload.completeTask ? "completed" : "updated",
-        current,
-        nextTask,
-        eventKind,
-        { type: "work_receipt", id: receipt.id },
-      ),
-    );
-    event.metadata = {
-      ...((event.metadata as Record<string, unknown>) || {}),
-      include_in_activity: true,
-      work_action: "accepted",
-      task_completed: payload.completeTask === true,
-      executor_label: workExecutorLabel(nextTask, receipt),
-    };
-    return persistReceipt(
-      this.repository,
-      command,
-      [
-        { action: "save", type: "task", entity: nextTask },
-        { action: "save", type: "change_event", entity: event },
-      ],
-      [event.id],
-      ["task"],
-    );
-  }
-
-  private returnTaskWork(command: CommandEnvelope): CommandReceipt {
-    this.assertHumanReviewActor(command, "ReturnTaskWork");
-    const payload = command.payload as {
-      taskId: string;
-      receiptId?: string | null;
-      reviewNote?: string | null;
-    };
-    const taskId = asTaskId(payload);
-    const current = this.repository.get("task", taskId);
-    if (!current)
-      throw new ApplicationCommandError("NOT_FOUND", "差戻し対象のTaskがありません。", {
-        id: taskId,
-      });
-    if (!expectedVersionFor(command, "task", taskId))
-      throw new ApplicationCommandError(
-        "CONFLICT",
-        "ReturnTaskWorkにはexpected versionが必要です。",
-        { type: "task", id: taskId },
-      );
-    assertExpectedVersion(this.repository, command, "task", taskId, current);
-    const pending = payload.receiptId
-      ? pendingTaskReport(this.repository, String(payload.receiptId), taskId)
-      : null;
-    // MCPの未採用成果報告はTaskをまだ変えない。現在の作業単位の判断だけを許す。
-    const pendingReview =
-      pending &&
-      deriveAgentWorkState({
-        task: current,
-        proposals: [pending.proposal],
-        receipts: this.repository.list("work_receipt"),
-      })?.attention.some(
-        (item) => item.kind === "review_report" && item.sourceRef.id === pending.proposal.id,
-      );
-    if (
-      !["reported_done", "needs_human_review", "blocked"].includes(currentWorkState(current)) &&
-      !(
-        currentWorkState(current) === "in_progress" &&
-        pendingReview &&
-        !["done", "cancelled"].includes(String(current.state))
-      )
-    )
-      throw new ApplicationCommandError(
-        "INVALID_TRANSITION",
-        "確認待ちまたは停止中のTaskだけへ返信できます。",
-        { id: taskId, work_state: currentWorkState(current) },
-      );
-    const reviewNote = typeof payload.reviewNote === "string" ? payload.reviewNote.trim() : "";
-    if (!reviewNote || reviewNote.length > 2000)
-      throw new ApplicationCommandError(
-        "INVALID_PAYLOAD",
-        "差戻し理由を1〜2000文字で入力してください。",
-      );
-    // 差戻しの対象は人が見ている報告そのもの。採用前のProposalと、採用済みのWork Receiptの両方を受け付ける。
-    const latest = latestWorkReceipt(this.repository, taskId);
-    const receipt = pending
-      ? null
-      : payload.receiptId
-        ? (() => {
-            const found = this.repository.get("work_receipt", String(payload.receiptId));
-            return found && String(found.task_id) === taskId ? found : null;
-          })()
-        : latest;
-    if (!pending && !receipt) {
-      if (latest && payload.receiptId && latest.id !== payload.receiptId) {
-        throw new ApplicationCommandError(
-          "CONFLICT",
-          "Work Receiptが更新されています。最新の内容を確認し直してください。",
-          {
-            id: taskId,
-            expected_receipt_id: payload.receiptId,
-            current_receipt_id: latest.id,
-          },
-        );
-      }
-      throw new ApplicationCommandError("NOT_FOUND", "差戻し対象の報告がありません。", {
-        id: taskId,
-      });
-    }
-    const nextTask: Entity = {
-      ...current,
-      work_state: current.intended_executor === "ai_agent" ? "ready_for_agent" : "not_delegated",
-      work_started_at: null,
-      work_reported_at: null,
-      work_review_note: reviewNote,
-    };
-    taskDefinition.parseUpdate(nextTask);
-    assertThemeExists(this.repository, nextTask);
-    const eventKind =
-      current.intended_executor === "ai_agent" ||
-      (pending
-        ? pending.executorKind === "ai_agent"
-        : String(receipt?.executor_kind) === "ai_agent")
-        ? "task_ai_returned"
-        : "task_work_recorded";
-    const event = annotateEvent(
-      command,
-      commandEvent(
-        command,
-        "task",
-        taskId,
-        "updated",
-        current,
-        nextTask,
-        eventKind,
-        pending
-          ? { type: "ai_proposal", id: String(pending.proposal.id) }
-          : { type: "work_receipt", id: String(receipt?.id) },
-      ),
-    );
-    event.metadata = {
-      ...((event.metadata as Record<string, unknown>) || {}),
-      include_in_activity: true,
-      work_action: "returned",
-      review_note: reviewNote,
-      executor_label: pending
-        ? pending.executorLabel || workExecutorLabel(nextTask)
-        : workExecutorLabel(nextTask, receipt as Entity),
-    };
-    const returned = persistReceipt(
-      this.repository,
-      command,
-      [
-        { action: "save", type: "task", entity: nextTask },
-        { action: "save", type: "change_event", entity: event },
-      ],
-      [event.id],
-      ["task"],
-    );
-    if (!pending) return returned;
-    // 採用前の報告は同じ判断が要対応へ残らないよう決着させる。理由はTask側に残る。
-    const decision = this.applyAiProposal({
-      ...command,
-      commandId: `${command.commandId}:return`,
-      expectedVersions: [
-        {
-          type: "ai_proposal",
-          id: String(pending.proposal.id),
-          version: Number(pending.proposal.version || 0),
-        },
-      ],
-      payload: {
-        proposal: {
-          ...pending.proposal,
-          status: "rejected",
-          quarantine_reason: `差戻し:${reviewNote}`,
-        },
-        candidates: [],
-      },
+    // 保存した答えは、送られてきた Command（proposalId と decision）として残す。同じ commandId の
+    // 再送（スマホの送信待ち・Desktop の預かった決定）が、競合ではなく保存済みの答えを受け取れるように。
+    const { eventChanges: _eventChanges, ...answer } = { ...decided, name: command.name };
+    const markerId = answer.events.at(-1);
+    const marker = markerId ? this.repository.get("change_event", markerId, true) : null;
+    if (!marker) throw new Error("Task Work Proposalのdecision eventが保存されていません。");
+    this.repository.save("change_event", {
+      ...marker,
+      command_fingerprint: commandFingerprint(command),
+      receipt_json: JSON.stringify(answer),
     });
-    return mergeCommandReceipts(this.repository, command, [returned, decision]);
-  }
-
-  /**
-   * 委任を解除して、新しい作業単位で任せ直す（#602の再割当）。
-   *
-   * 実行中の相手を止める保証はないため、「AIを停止」とは扱わない。作業単位IDを新しくするので、
-   * 前の相手の遅い報告は履歴として読め、現在の判断を復活させない。
-   * 確認中（reported_done / needs_human_review）は先に採用か差戻しを求める。
-   */
-  private reassignTaskWork(command: CommandEnvelope): CommandReceipt {
-    assertHumanReviewActor(command, "ReassignTaskWork");
-    const payload = command.payload as {
-      taskId: string;
-      executorIdentity: string;
-      reason?: string | null;
-    };
-    const taskId = asTaskId(payload);
-    const current = this.repository.get("task", taskId);
-    if (!current)
-      throw new ApplicationCommandError("NOT_FOUND", "再委任するTaskがありません。", {
-        id: taskId,
-      });
-    if (!expectedVersionFor(command, "task", taskId))
-      throw new ApplicationCommandError(
-        "CONFLICT",
-        "ReassignTaskWorkにはexpected versionが必要です。",
-        { type: "task", id: taskId },
-      );
-    assertExpectedVersion(this.repository, command, "task", taskId, current);
-    if (["done", "cancelled"].includes(String(current.state)))
-      throw new ApplicationCommandError(
-        "INVALID_TRANSITION",
-        "完了・中止したTaskへは任せ直せません。",
-        { id: taskId, state: current.state },
-      );
-    const currentState = currentWorkState(current);
-    if (currentState === "reported_done" || currentState === "needs_human_review")
-      throw new ApplicationCommandError(
-        "INVALID_TRANSITION",
-        "確認待ちの委任は、先に採用か差戻しを行ってください。",
-        { id: taskId, work_state: currentState },
-      );
-    const executorIdentity = payload.executorIdentity.trim();
-    const previousAttemptId =
-      typeof current.work_attempt_id === "string" && current.work_attempt_id
-        ? current.work_attempt_id
-        : null;
-    const workAttemptId = randomUUID();
-    const nextTask: Entity = {
-      ...current,
-      intended_executor: "ai_agent",
-      executor_identity: executorIdentity,
-      work_state: "ready_for_agent",
-      work_attempt_id: workAttemptId,
-      work_started_at: null,
-      work_reported_at: null,
-      work_review_note: null,
-    };
-    taskDefinition.parseUpdate(nextTask);
-    assertThemeExists(this.repository, nextTask);
-    const reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
-    const event = annotateEvent(
-      command,
-      commandEvent(command, "task", taskId, "updated", current, nextTask, "task_ai_reassigned"),
-    );
-    event.metadata = {
-      ...((event.metadata as Record<string, unknown>) || {}),
-      include_in_activity: true,
-      work_action: "reassigned",
-      executor_label: executorIdentity,
-      work_attempt_id: workAttemptId,
-      ...(previousAttemptId ? { previous_work_attempt_id: previousAttemptId } : {}),
-      ...(reason ? { reason } : {}),
-    };
-    return persistReceipt(
-      this.repository,
-      command,
-      [
-        { action: "save", type: "task", entity: nextTask },
-        { action: "save", type: "change_event", entity: event },
-      ],
-      [event.id],
-      ["task"],
-    );
-  }
-
-  /**
-   * 人間がagentの質問へ答える（#597）。
-   *
-   * 回答は質問IDへ紐づくappend-onlyのWork Receiptとして保存し、**Taskの状態は変えない**。
-   * 再開を観測するまでは「回答済み／再開待ち」であり、作業中へは戻さない。
-   * 同じ質問への二度目の回答は、決定的なReceipt IDで検出して競合として返す。
-   */
-  private replyToAgentRequest(command: CommandEnvelope): CommandReceipt {
-    assertHumanReviewActor(command, "ReplyToAgentRequest");
-    const payload = command.payload as {
-      taskId: string;
-      requestId: string;
-      body: string;
-      choiceId?: string | null;
-      note?: string | null;
-      repliedAt?: string | null;
-    };
-    const taskId = asTaskId(payload);
-    const current = this.repository.get("task", taskId);
-    if (!current)
-      throw new ApplicationCommandError("NOT_FOUND", "回答対象のTaskがありません。", {
-        id: taskId,
-      });
-    if (!expectedVersionFor(command, "task", taskId))
-      throw new ApplicationCommandError(
-        "CONFLICT",
-        "ReplyToAgentRequestにはexpected versionが必要です。",
-        { type: "task", id: taskId },
-      );
-    assertExpectedVersion(this.repository, command, "task", taskId, current);
-
-    const body = payload.body.trim();
-    const receiptId = agentReplyReceiptId(payload.requestId);
-    const existingReply = this.repository.get("work_receipt", receiptId);
-    if (existingReply) {
-      // 応答を失った再送は同じ結果を返し、Entityを増やさない。
-      if (
-        existingReply.summary === body &&
-        (existingReply.reply_choice_id || null) === (payload.choiceId || null)
-      ) {
-        return persistNoChange(this.repository, command, taskId, current);
-      }
-      throw new ApplicationCommandError(
-        "CONFLICT",
-        "この質問はすでに回答済みです。画面を再読み込みしてから確認してください。",
-        {
-          id: taskId,
-          request_id: payload.requestId,
-          receipt_id: receiptId,
-          conflictReason: "already_answered",
-        },
-      );
-    }
-
-    const attemptId =
-      typeof current.work_attempt_id === "string" && current.work_attempt_id
-        ? current.work_attempt_id
-        : null;
-    const question = findAgentQuestion(this.repository, taskId, payload.requestId, attemptId);
-    if (!question)
-      throw new ApplicationCommandError(
-        "INVALID_TRANSITION",
-        "この質問は現在有効ではありません。最新の内容を確認してください。",
-        { id: taskId, request_id: payload.requestId },
-      );
-
-    const repliedAt = payload.repliedAt || now();
-    const reply: Entity = {
-      id: receiptId,
-      task_id: taskId,
-      executor_kind: "human",
-      executor_label: "自分",
-      reported_at: repliedAt,
-      summary: body,
-      completed_items: [],
-      changed_or_created_items: [],
-      verification: [],
-      remaining_work: [],
-      request_id: payload.requestId,
-      receipt_kind: "human_reply",
-      ...(payload.choiceId ? { reply_choice_id: payload.choiceId } : {}),
-      ...(payload.note ? { reply_note: payload.note } : {}),
-      ...(question.attemptId ? { work_attempt_id: question.attemptId } : {}),
-      // どこから答えたかは来歴として残す。mobileからの回答をデスクトップ扱いにしない。
-      provenance: { reported_via: command.source, request_id: payload.requestId },
-      source: "manual",
-    };
-    workReceiptDefinition.parseCreate(reply);
-
-    // 回答はTaskを変えない。来歴は回答Receipt自身に残す。
-    const event = annotateEvent(
-      command,
-      commandEvent(command, "work_receipt", receiptId, "created", null, reply, "task_work_replied"),
-    );
-    event.occurred_at = repliedAt;
-    event.metadata = {
-      ...((event.metadata as Record<string, unknown>) || {}),
-      include_in_activity: true,
-      work_action: "replied",
-      request_id: payload.requestId,
-    };
-    return persistReceipt(
-      this.repository,
-      command,
-      [
-        { action: "save", type: "work_receipt", entity: reply },
-        { action: "save", type: "change_event", entity: event },
-      ],
-      [event.id],
-      ["work_receipt"],
-    );
+    return { ...answer, eventChanges: eventChangesFor(this.repository, answer.events) };
   }
 
   private completeTaskWithLearning(command: CommandEnvelope): CommandReceipt {
@@ -3636,7 +2089,7 @@ export class ApplicationCommandService {
         ) {
           throw new ApplicationCommandError(
             "INVALID_TRANSITION",
-            "Work stateの受入れはAcceptTaskWorkを使用してください。",
+            "AIの案ではTaskの受け入れ（work_state=accepted）を書けません。完了は本人がTaskから行います。",
             { id: task.id },
           );
         }

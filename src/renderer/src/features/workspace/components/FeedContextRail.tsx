@@ -1,10 +1,4 @@
-import {
-  IconBell,
-  IconClock,
-  IconMessageCircle,
-  IconNotes,
-  IconPointFilled,
-} from "@tabler/icons-react";
+import { IconClock, IconMessageCircle, IconNotes, IconPointFilled } from "@tabler/icons-react";
 
 import { AI_ICON } from "../../../pages/semanticIcons";
 import type { OpenDrawer, Theme, WorkspaceData } from "../types";
@@ -19,14 +13,13 @@ import { buildGlance, recordDate } from "../lib/glance";
 import { formatDate, str } from "../lib/format";
 import { compactNotesBodyPreview } from "../lib/notes";
 import { THEME_STATUS_LABELS } from "../lib/domain";
-import type { FeedItem } from "../lib/feedFixtures";
 import { EmptyState, StatusBadge } from "./common";
 
 /**
  * Feedの右レール（`docs/feed-surface.md`）。
  *
- * 投稿を読みながら、いま人が対応すべきこととAIの動きへ触れるための補助面。
- * 面を移動せずとも対応キューを開ける。0件のセクションは枠を出さない（design-guide §5）。
+ * 投稿を読みながら、AIの動きと今見るものへ触れるための補助面（対応キューは #755 束10b で外した）。
+ * 0件のセクションは枠を出さない（design-guide §5）。
  * Thread（会話スロット）を開いた間は非表示（右側補助領域は1スロット、§21）。
  */
 
@@ -34,12 +27,8 @@ interface FeedContextRailProps {
   data: WorkspaceData;
   domain: WorkspaceDomain;
   activeTheme: Theme | null;
-  /** 対応待ちの行（`buildAttentionQueue` 投影済み）。0件ならセクションを畳む。 */
-  attention: FeedItem[];
   openDrawer: OpenDrawer;
   navigate(next: string): void;
-  /** 対応待ちタブを開き、該当行の回答欄へ進む。 */
-  onOpenAttention(item: FeedItem): void;
   /** 投稿の絞り込み（そのAIの投稿だけ表示）。 */
   onFilterAuthor(authorId: string | null): void;
 }
@@ -109,10 +98,8 @@ export function FeedContextRail({
   data,
   domain: v2,
   activeTheme,
-  attention,
   openDrawer,
   navigate,
-  onOpenAttention,
   onFilterAuthor,
 }: FeedContextRailProps) {
   const { overdue, recentUpdates, notes, chatResources } = buildGlance({
@@ -132,35 +119,6 @@ export function FeedContextRail({
 
   return (
     <aside className="feed-rail" aria-label="近況の補助情報">
-      {attention.length > 0 && (
-        <section className="context-section context-focus">
-          <div className="context-section-heading">
-            <h2>対応キュー</h2>
-            <button className="text-button compact" onClick={() => onOpenAttention(attention[0])}>
-              まとめて見る
-            </button>
-          </div>
-          <div className="context-stack">
-            {attention.slice(0, 5).map((item) => (
-              <button
-                className="context-row"
-                key={item.id}
-                onClick={() => onOpenAttention(item)}
-                aria-label={`${item.headline} を対応待ちで開く`}
-              >
-                <IconBell size={14} />
-                <span>
-                  <strong>{item.headline}</strong>
-                  <small>
-                    {item.stateLabel} / {item.actorLabel ?? "Tasken"}
-                  </small>
-                </span>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
-
       {agents.length > 0 && (
         <section className="context-section">
           <div className="context-section-heading">
@@ -292,8 +250,7 @@ export function FeedContextRail({
         </section>
       )}
 
-      {attention.length === 0 &&
-        agents.length === 0 &&
+      {agents.length === 0 &&
         overdue.length === 0 &&
         recentUpdates.length === 0 &&
         notes.length === 0 &&
