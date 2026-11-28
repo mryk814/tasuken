@@ -6,6 +6,7 @@ import type {
   AutomaticSnapshotBackupConfig,
   AutomaticSnapshotBackupStatus,
 } from "../../shared/ipc/contracts";
+import { resolveBackupDirectory } from "../../shared/taskenRootLayout.mjs";
 import { backupAttachmentRoot, mirrorAttachments } from "./workspaceRestore";
 
 /**
@@ -19,6 +20,10 @@ import { backupAttachmentRoot, mirrorAttachments } from "./workspaceRestore";
  *
  * ノートの画像と撮影した写真は、保存先の attachments/ へ足すだけの写しを置く。ファイルは
  * 名前で中身が決まり書き換わらないので、世代ごとに丸ごと持たず、消しもしない。
+ *
+ * 保存先は Tasken ルートの Backups/{deviceId}/（#846）。本人が選んだ場所があればそこ、ルートが無い・
+ * 見えないときはアプリのデータ内の Backups（前の既定）。前の既定に残った世代は動かさず、消さず、
+ * 入れ替えにも数えない（戻す一覧には previousDirectories として載る）。
  */
 const AUTOMATIC_BACKUP_PATTERN = /^tasken-auto-(\d{8}T\d{9}Z)-[0-9a-f]{8}\.sqlite$/;
 /** 終了や失敗で残った作成途中のファイル。自分が作る名前だけを片付ける。 */
@@ -40,7 +45,13 @@ export interface AutomaticBackupDatabase {
 
 interface AutomaticSnapshotBackupOptions extends AutomaticSnapshotBackupConfig {
   database: AutomaticBackupDatabase;
+  /** アプリのデータ内の保存先（前の版の既定）。ルートが無い・見えないときに使う。 */
   defaultDirectory: string;
+  /**
+   * この端末の Tasken ルートと端末 ID。設定で変わるので使うたびにたずねる。渡さなければ
+   * （headless など）いつも defaultDirectory を使う。
+   */
+  taskenRoot?: () => { root: string; deviceId: string };
   /** 正本の添付（userData/attachments）。指定すると、写しと一緒に保存先へ控える。 */
   attachmentDirectory?: string;
   now?: () => Date;
@@ -80,6 +91,7 @@ class BackupCancelledError extends Error {}
 export class AutomaticSnapshotBackupService {
   private readonly database: AutomaticBackupDatabase;
   private readonly defaultDirectory: string;
+  private readonly taskenRoot: AutomaticSnapshotBackupOptions["taskenRoot"];
   private readonly attachmentDirectory: string;
   private readonly now: () => Date;
   private readonly log: NonNullable<AutomaticSnapshotBackupOptions["log"]>;
@@ -88,7 +100,10 @@ export class AutomaticSnapshotBackupService {
   private retirementCopy: Promise<string | null> | null = null;
   private cancelRequested = false;
   private closed = false;
-  private runtime: Omit<AutomaticSnapshotBackupStatus, keyof AutomaticSnapshotBackupConfig> = {
+  private runtime: Omit<
+    AutomaticSnapshotBackupStatus,
+    keyof AutomaticSnapshotBackupConfig | "directorySource"
+  > = {
     lastAttemptAt: "",
     lastSuccessAt: "",
     latestFilePath: "",
@@ -100,6 +115,7 @@ export class AutomaticSnapshotBackupService {
   constructor(options: AutomaticSnapshotBackupOptions) {
     this.database = options.database;
     this.defaultDirectory = path.resolve(options.defaultDirectory);
+    this.taskenRoot = options.taskenRoot;
     this.attachmentDirectory = options.attachmentDirectory
       ? path.resolve(options.attachmentDirectory)
       : "";
@@ -119,7 +135,32 @@ export class AutomaticSnapshotBackupService {
 
   status(): AutomaticSnapshotBackupStatus {
     this.refreshInventory();
-    return { ...this.config, ...this.runtime };
+    const location = this.location();
+    return {
+      ...this.config,
+      directory: location.path,
+      directorySource: location.source,
+      ...this.runtime,
+    };
+  }
+
+  /**
+   * 本人が選んだ場所として設定に保存する値。決まりの場所（ルートの Backups/{deviceId} か、
+   * アプリのデータ内）と同じなら ""（決まりに従う）。Settings は表示した場所を送り返すので、
+   * そのまま保存するとルートを変えた後も前の場所に固定されてしまう。
+   */
+  configuredDirectory(): string {
+    return this.config.directory;
+  }
+
+  /**
+   * 前の既定の場所（アプリのデータ内）。ルートの Backups/ へ切り替えた後も、切り替える前の
+   * 最新の控えから戻せるよう、戻す一覧で読む。ここは消さず、世代の入れ替えにも数えない。
+   */
+  previousDirectories(): string[] {
+    const location = this.location();
+    if (location.source !== "root" || location.path === this.defaultDirectory) return [];
+    return [this.defaultDirectory];
   }
 
   /** 実行中なら同じ結果を待つ。同時に2つの写しを作らない。終了の後は作らない。 */
@@ -162,7 +203,7 @@ export class AutomaticSnapshotBackupService {
   private async createRetirementCopyOnce(): Promise<string | null> {
     await this.running?.catch(() => undefined);
     if (this.closed || this.database.userEntityCount() === 0) return null;
-    const directory = this.config.directory;
+    const directory = this.location().path;
     let temporaryPath = "";
     try {
       fs.mkdirSync(directory, { recursive: true });
@@ -204,7 +245,7 @@ export class AutomaticSnapshotBackupService {
       return this.status();
     }
 
-    const directory = this.config.directory;
+    const directory = this.location().path;
     let temporaryPath = "";
     try {
       // 起動のたびに既定Theme「個人業務」が自動で作られるので、全件の数では空を判定できない。
@@ -236,7 +277,7 @@ export class AutomaticSnapshotBackupService {
         "info",
         `自動バックアップを作成した (trigger=${trigger}, generations=${this.config.generations})`,
       );
-      this.removeOldGenerations();
+      this.removeOldGenerations(directory);
       await this.backupAttachments(directory);
     } catch (error) {
       if (temporaryPath) this.removeTemporaryFile(temporaryPath);
@@ -276,10 +317,11 @@ export class AutomaticSnapshotBackupService {
    * 別のWorkspaceの写し（DBを作り直す前のものなど）と、開けない写しは数えず消さない。
    * 消せないファイル（同期ソフトが掴んでいるなど）は警告にとどめ、作成の成功は取り消さない。
    */
-  private removeOldGenerations(): void {
+  private removeOldGenerations(directory: string): void {
     const workspaceId = this.database.workspaceId();
     let kept = 0;
-    for (const backup of this.listBackups()) {
+    // 今の保存先の世代だけを数えて消す。前の既定の場所（previousDirectories）には触れない。
+    for (const backup of this.listBackups(directory)) {
       let backupWorkspaceId = "";
       try {
         backupWorkspaceId = this.database.inspectBackup(backup.path).workspaceId;
@@ -318,29 +360,59 @@ export class AutomaticSnapshotBackupService {
     }
   }
 
+  /** config.directory は本人が選んだ場所だけを持つ。決まりの場所と同じなら ""。 */
   private normalizeConfig(config: AutomaticSnapshotBackupConfig): AutomaticSnapshotBackupConfig {
     const requestedDirectory = typeof config.directory === "string" ? config.directory.trim() : "";
+    const resolved = requestedDirectory ? this.location(path.resolve(requestedDirectory)) : null;
     return {
       enabled: config.enabled !== false,
-      directory: path.resolve(requestedDirectory || this.defaultDirectory),
+      directory: resolved?.source === "explicit" ? resolved.path : "",
       generations: boundedGenerations(config.generations),
     };
+  }
+
+  /** 今の保存先。ルートは設定で変わるので、使うたびに引き直す。 */
+  private location(configuredDirectory: string = this.config?.directory || ""): {
+    path: string;
+    source: "explicit" | "root" | "app_data";
+  } {
+    let root = "";
+    let deviceId = "";
+    try {
+      const current = this.taskenRoot?.();
+      root = typeof current?.root === "string" ? current.root.trim() : "";
+      deviceId = typeof current?.deviceId === "string" ? current.deviceId.trim() : "";
+    } catch {
+      // ルートを読めなければ、前の既定の場所に置く（控えを作ることを優先する）。
+    }
+    const absoluteRoot = root && path.isAbsolute(root) ? path.resolve(root) : "";
+    const resolved = resolveBackupDirectory({
+      root: absoluteRoot,
+      deviceId,
+      // ルートのフォルダが見えないとき（外れたドライブ、消えたフォルダ）は作り直さない。
+      rootAvailable:
+        Boolean(absoluteRoot) &&
+        fs.statSync(absoluteRoot, { throwIfNoEntry: false })?.isDirectory() === true,
+      configuredDirectory,
+      appDataDirectory: this.defaultDirectory,
+    });
+    return { path: path.resolve(resolved.path), source: resolved.source };
   }
 
   /**
    * SQLiteの写しを、ファイル名の時刻の新しい順に並べる（更新時刻は写しを開いて書き換えると
    * 変わるので使わない）。以前のZIP（tasken-auto-*.zip）は数えず、触れない。
    */
-  private listBackups(): Array<{ path: string; createdAt: string }> {
-    if (!fs.statSync(this.config.directory, { throwIfNoEntry: false })?.isDirectory()) return [];
+  private listBackups(directory: string): Array<{ path: string; createdAt: string }> {
+    if (!fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) return [];
     return fs
-      .readdirSync(this.config.directory, { withFileTypes: true })
+      .readdirSync(directory, { withFileTypes: true })
       .flatMap((entry) => {
         const match = entry.isFile() ? AUTOMATIC_BACKUP_PATTERN.exec(entry.name) : null;
         return match
           ? [
               {
-                path: path.join(this.config.directory, entry.name),
+                path: path.join(directory, entry.name),
                 createdAt: isoFromFileTimestamp(match[1]),
               },
             ]
@@ -354,7 +426,7 @@ export class AutomaticSnapshotBackupService {
 
   private refreshInventory(): void {
     try {
-      const backups = this.listBackups();
+      const backups = this.listBackups(this.location().path);
       this.runtime.backupCount = backups.length;
       this.runtime.latestFilePath = backups[0]?.path || "";
       if (!this.runtime.lastSuccessAt && backups[0]) {

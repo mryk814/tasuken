@@ -252,7 +252,6 @@ export class TaskenRootService {
       marker,
       exceptions: listTaskenRootExceptions({
         root,
-        rootKind: kind,
         syncDirectory,
         themes: this.repository.list("theme"),
         activityLogDirectory: text(this.repository.getPreference("activityLogDirectory")),

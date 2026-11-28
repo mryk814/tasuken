@@ -10,7 +10,7 @@
  *   Inbox/Artifacts|Notes|Exports/
  *   View/                                  現在形の射影（#802）
  *   Activity/                              日誌
- *   Backups/{deviceId}/                    自動の控え（切り替えは #846）
+ *   Backups/{deviceId}/                    自動の控え（#846。同期の処理の対象外）
  * ```
  *
  * 置き場はまずルート相対の段（`["Themes", "ABC", "Notes"]`）で決め、絶対パスへは端末ごとの
@@ -232,6 +232,48 @@ export function deriveTaskenRootLayout({ root = "", deviceId = "" } = {}) {
     paths[key] = value ? joinUnderRoot(base, ...value) : "";
   }
   return /** @type {const} */ ({ status: "ok", root: base, relative, paths });
+}
+
+/**
+ * 自動の控えの場所（#846・#803 決定 1）。ルートの下の Backups/{deviceId}/ に置き、クラウドの同期は
+ * オフサイトの写しとして受け入れる。控えの世代と戻すことは端末ごとに独立で、同期の処理は Backups/ に
+ * 触れない（同期フォルダは Sync/ か旧同期フォルダで、Backups/ を読む決まりを持たない）。
+ *
+ * - 本人が選んだ場所（configuredDirectory）があれば、その場所のまま（explicit）。ただし前の版の
+ *   Settings は、表示した既定の場所（アプリのデータ内の Backups）をそのまま保存し直していたので、
+ *   その値は選んだ場所と見なさない。ルートの Backups/{deviceId} と同じ値も、決まりの場所（root）。
+ * - ルートと端末 ID があり、ルートのフォルダがこの端末から見えれば {root}/Backups/{deviceId}（root）。
+ * - それ以外はアプリのデータ内（app_data。前の既定）。外れたドライブや消えたルートを作り直さない。
+ *
+ * @param {{
+ *   root?: unknown,
+ *   deviceId?: unknown,
+ *   rootAvailable?: boolean,
+ *   configuredDirectory?: unknown,
+ *   appDataDirectory?: unknown,
+ * }} input
+ * @returns {{ path: string, source: "explicit" | "root" | "app_data" }}
+ */
+export function resolveBackupDirectory({
+  root = "",
+  deviceId = "",
+  rootAvailable = true,
+  configuredDirectory = "",
+  appDataDirectory = "",
+} = {}) {
+  const base = text(root);
+  const configured = text(configuredDirectory);
+  const appData = text(appDataDirectory);
+  const segments = backupSegments(text(deviceId));
+  const rootBackups = base && segments ? joinUnderRoot(base, ...segments) : "";
+  if (configured) {
+    if (rootBackups && comparablePath(configured) === comparablePath(rootBackups))
+      return { path: configured, source: "root" };
+    if (!appData || comparablePath(configured) !== comparablePath(appData))
+      return { path: configured, source: "explicit" };
+  }
+  if (rootBackups && rootAvailable) return { path: rootBackups, source: "root" };
+  return { path: appData, source: "app_data" };
 }
 
 /**

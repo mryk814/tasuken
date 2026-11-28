@@ -688,6 +688,40 @@ test("待ちを写す前の控えは、戻す一覧に出て、ほかの控え�
   );
 });
 
+test("ルートの Backups/ へ移った後も、前の既定の場所の控えが戻す一覧に時刻の順で並ぶ（#846）", async (t) => {
+  const { WorkspaceRestoreController } = await load(
+    "src/main/services/workspaceRestoreController.ts",
+  );
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "tasken-restore-previous-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const current = path.join(base, "Tasken", "Backups", "device-a");
+  const previous = path.join(base, "userData", "Backups");
+  fs.mkdirSync(current, { recursive: true });
+  fs.mkdirSync(previous, { recursive: true });
+  fs.writeFileSync(path.join(current, "tasken-auto-20261129T020000000Z-aaaaaaaa.sqlite"), "new");
+  fs.writeFileSync(path.join(previous, "tasken-auto-20261128T010000000Z-bbbbbbbb.sqlite"), "old");
+  const controller = new WorkspaceRestoreController({
+    userDataPath: path.join(base, "userData"),
+    backupDirectory: () => current,
+    previousBackupDirectories: () => [previous, current],
+    database: {},
+    inspect: () => ({ entityCount: 0, workspaceId: "" }),
+    prepare: () => ({ entityCount: 0, syncWasEnabled: false }),
+    chooseFile: async () => "",
+    flush: async () => true,
+    relaunch: () => {},
+  });
+  const list = controller.list();
+  assert.equal(list.directory, current);
+  assert.deepEqual(
+    list.backups.map((entry) => [entry.fileName, entry.createdAt]),
+    [
+      ["tasken-auto-20261129T020000000Z-aaaaaaaa.sqlite", "2026-11-29T02:00:00.000Z"],
+      ["tasken-auto-20261128T010000000Z-bbbbbbbb.sqlite", "2026-11-28T01:00:00.000Z"],
+    ],
+  );
+});
+
 // 直接の書き込みは新しい版の最初の起動で一度だけ有効になる（#755 束10a）。本人が無効にした後に、
 // 更新より前の控え（一度だけの印が無い）から戻しても、次の起動でまた有効にならない。
 test("更新より前の控えから戻しても、本人が無効にした直接の書き込みは無効のまま", async (t) => {

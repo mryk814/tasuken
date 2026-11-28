@@ -528,7 +528,6 @@ export interface TaskenRootStatus {
     path: string;
     themeId?: string;
     themeName?: string;
-    warning?: "backup_in_cloud_root";
   }>;
   /** ルートが空で同期フォルダだけある端末への候補（同期フォルダの親）。 */
   candidate: string | null;
@@ -578,6 +577,11 @@ export interface AutomaticSnapshotBackupConfig {
 }
 
 export interface AutomaticSnapshotBackupStatus extends AutomaticSnapshotBackupConfig {
+  /**
+   * directory（今の保存先）の決まり方（#846）。explicit は本人が選んだ場所、root は Tasken ルートの
+   * Backups/{端末}/、app_data はアプリのデータ内（ルートが無い・見えないとき）。
+   */
+  directorySource: "explicit" | "root" | "app_data";
   lastAttemptAt: string;
   lastSuccessAt: string;
   latestFilePath: string;

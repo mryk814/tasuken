@@ -217,6 +217,7 @@
         "tests/ai-task-change.test.mjs",
         "tests/application-command.test.mjs",
         "tests/artifacts.test.mjs",
+        "tests/backups-outside-sync.test.mjs",
         "tests/canonical-markdown-workspace.test.mjs",
         "tests/conversation-context-workspace.test.mjs",
         "tests/core-capability-parity.test.mjs",

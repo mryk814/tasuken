@@ -2010,6 +2010,11 @@ async function startDesktopApp(): Promise<void> {
       inspectBackup: (filePath) => inspectWorkspaceBackup(filePath),
     },
     defaultDirectory: path.join(app.getPath("userData"), "Backups"),
+    // 既定の保存先は Tasken ルートの Backups/{端末}/（#846）。ルートは Settings で変わるので毎回読む。
+    taskenRoot: () => ({
+      root: String(backupDatabase.getPreference("artifactDirectory") || ""),
+      deviceId: backupDatabase.deviceId,
+    }),
     attachmentDirectory: path.join(app.getPath("userData"), "attachments"),
     enabled: workspaceRepository.getPreference("automaticSnapshotBackupEnabled") !== false,
     directory: String(workspaceRepository.getPreference("automaticSnapshotBackupDirectory") || ""),
@@ -2020,6 +2025,7 @@ async function startDesktopApp(): Promise<void> {
   const workspaceRestore = new WorkspaceRestoreController({
     userDataPath: app.getPath("userData"),
     backupDirectory: () => backupService.status().directory,
+    previousBackupDirectories: () => backupService.previousDirectories(),
     database: {
       entityCount: () => backupDatabase.entityCount(),
       userEntityCount: () => backupDatabase.userEntityCount(),

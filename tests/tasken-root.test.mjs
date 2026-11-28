@@ -80,7 +80,6 @@ test("パスの比べ方: Windows は大文字小文字を区別せず、POSIX �
 test("例外の一覧: ルートの外の同期フォルダ・storage_root の Theme・日誌の個別指定・控え", () => {
   const exceptions = listTaskenRootExceptions({
     root: "C:\\Users\\me\\OneDrive\\Tasken",
-    rootKind: "cloud",
     syncDirectory: "C:\\Users\\me\\OneDrive\\TaskenSync",
     themes: [
       { id: "t2", name: "顧客B", storage_root: "D:\\Customers\\B" },
@@ -100,28 +99,27 @@ test("例外の一覧: ルートの外の同期フォルダ・storage_root の T
   ]);
 });
 
-test("例外の一覧: ルートの下の同期フォルダと {root}/Activity の日誌は例外にしない。控えは常に載る", () => {
+test("例外の一覧: ルートの下の同期フォルダ・{root}/Activity の日誌・{root}/Backups の控えは例外にしない", () => {
   const exceptions = listTaskenRootExceptions({
     root: "C:\\Tasken",
-    rootKind: "local",
     syncDirectory: "c:\\tasken\\Sync",
     themes: [],
     activityLogDirectory: "C:\\Tasken\\activity\\",
-    backupDirectory: "C:\\Tasken\\Backups",
+    backupDirectory: "C:\\Tasken\\Backups\\device-a",
   });
-  assert.deepEqual(exceptions, [{ kind: "backup", path: "C:\\Tasken\\Backups" }]);
+  assert.deepEqual(exceptions, []);
 });
 
-test("例外の一覧: 控えがクラウドのルートの配下なら注意を付ける（local なら付けない）", () => {
-  const input = {
-    root: "C:\\Users\\me\\OneDrive\\Tasken",
-    backupDirectory: "C:\\Users\\me\\OneDrive\\Tasken\\Backups",
-  };
-  assert.deepEqual(listTaskenRootExceptions({ ...input, rootKind: "cloud" }), [
-    { kind: "backup", path: input.backupDirectory, warning: "backup_in_cloud_root" },
-  ]);
-  assert.deepEqual(listTaskenRootExceptions({ ...input, rootKind: "local" }), [
-    { kind: "backup", path: input.backupDirectory },
+test("例外の一覧: 控えがクラウドのルートの Backups/ にあっても注意しない。ルートが無ければ載せる（#846）", () => {
+  // #803 決定 1: クラウドのルートの中の控えは、オフサイトの写しとして狙いどおり。
+  // 前は「ルートの外へ移して」と注意していたが、それは既定の場所への注意になる。
+  const backupDirectory = "C:\\Users\\me\\OneDrive\\Tasken\\Backups\\device-a";
+  assert.deepEqual(
+    listTaskenRootExceptions({ root: "C:\\Users\\me\\OneDrive\\Tasken", backupDirectory }),
+    [],
+  );
+  assert.deepEqual(listTaskenRootExceptions({ root: "", backupDirectory }), [
+    { kind: "backup", path: backupDirectory },
   ]);
 });
 
