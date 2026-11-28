@@ -6321,6 +6321,15 @@ textarea:hover {
 .tasken-root-exceptions li > .alert-note {
   grid-column: 1 / -1;
 }
+/* 同期先の横に、旧同期フォルダを使っていることを言葉で添える（#844）。 */
+.sync-legacy-label {
+  display: block;
+  margin-top: var(--space-1);
+}
+.tasken-root-exceptions li > .field-help {
+  grid-column: 1 / -1;
+  margin: 0;
+}
 @container page (max-width: 640px) {
   .tasken-root-exceptions li {
     grid-template-columns: minmax(0, 1fr);
