@@ -349,4 +349,110 @@ test("ルートがあれば控えは Backups/{端末}/ に入り、前の既定�
   assert.equal(fallback.directorySource, "app_data");
   assert.equal(path.dirname(fallback.latestFilePath), appData);
   assert.equal(fs.existsSync(currentRoot), false);
+  // アプリのデータ内へ戻ったときは、そこが今の保存先なので、#846 より前の世代も前と同じく数えて
+  // 入れ替える（1 世代の設定なら、いま作った控えだけが残る）。
+  assert.deepEqual(
+    fs.readdirSync(appData).filter((name) => name.endsWith(".sqlite")),
+    [path.basename(fallback.latestFilePath)],
+  );
+  assert.equal(previous.includes(path.basename(fallback.latestFilePath)), false);
+});
+
+test("つながらない NAS のルートで stat が投げても、起動・状態・作成を止めずアプリのデータ内に置く（#846）", async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "tasken-auto-backup-unreachable-"));
+  const repository = new WorkspaceDatabase(path.join(base, "data", "research-desk.sqlite"));
+  const originalStatSync = fs.statSync;
+  const root = path.join(base, "nas-offline", "Tasken");
+  // つながらない UNC では、throwIfNoEntry: false でも UNKNOWN で投げる。それを再現する。
+  fs.statSync = (target, ...rest) => {
+    if (String(target).startsWith(root)) {
+      throw Object.assign(new Error("UNKNOWN: unknown error, stat"), { code: "UNKNOWN" });
+    }
+    return originalStatSync(target, ...rest);
+  };
+  t.after(() => {
+    fs.statSync = originalStatSync;
+    repository.db.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  repository.save("note", { id: "note-1", title: "守る対象", body_markdown: "本文" });
+  const appData = path.join(base, "userData", "Backups");
+  const make = (directory) =>
+    new AutomaticSnapshotBackupService({
+      database: databasePort(repository),
+      defaultDirectory: appData,
+      taskenRoot: () => ({ root, deviceId: repository.deviceId }),
+      directory,
+      enabled: true,
+      generations: 2,
+    });
+  // 保存してある値が空でも、前の版が書き戻した既定でも、constructor は投げない。
+  for (const directory of ["", appData]) {
+    const service = make(directory);
+    const status = service.status();
+    assert.equal(status.directorySource, "app_data");
+    assert.equal(status.directory, appData);
+    assert.deepEqual(service.previousDirectories(), []);
+  }
+  const created = await make("").run("startup");
+  assert.equal(created.lastError, "");
+  assert.equal(path.dirname(created.latestFilePath), appData);
+});
+
+test("同じ端末 ID で同じ Backups/ に書く 2 台は、自分が作った世代だけを入れ替え、相手の控えを消さない（#846）", async (t) => {
+  // 別の PC の控えから戻した PC は端末 ID を持ち越し、同じ {root}/Backups/{deviceId}/ に書く。
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "tasken-auto-backup-shared-"));
+  const repository = new WorkspaceDatabase(path.join(base, "data", "research-desk.sqlite"));
+  t.after(() => {
+    repository.db.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  repository.save("note", { id: "note-1", title: "守る対象", body_markdown: "本文" });
+  const root = path.join(base, "OneDrive", "Tasken");
+  fs.mkdirSync(root, { recursive: true });
+  const shared = path.join(root, "Backups", repository.deviceId);
+  let tick = 0;
+  const now = () => new Date(`2026-11-29T03:04:${String(tick++).padStart(2, "0")}.000Z`);
+  const make = (machine) =>
+    new AutomaticSnapshotBackupService({
+      database: databasePort(repository),
+      defaultDirectory: path.join(base, machine, "userData", "Backups"),
+      taskenRoot: () => ({ root, deviceId: repository.deviceId }),
+      directory: "",
+      enabled: true,
+      generations: 1,
+      now,
+    });
+  const pcA = make("pc-a");
+  const pcB = make("pc-b");
+  const a1 = await pcA.run("manual");
+  const b1 = await pcB.run("manual");
+  const a2 = await pcA.run("manual");
+  const b2 = await pcB.run("manual");
+  for (const status of [a1, b1, a2, b2]) assert.equal(path.dirname(status.latestFilePath), shared);
+  const files = fs.readdirSync(shared).filter((name) => name.endsWith(".sqlite"));
+  // それぞれ自分の古い世代だけを消し、相手の最新の控えは残る。
+  assert.deepEqual(
+    files.sort(),
+    [path.basename(a2.latestFilePath), path.basename(b2.latestFilePath)].sort(),
+  );
+  // 台帳に無い世代（前の版や別の PC が置いた物）は、古くても消さない。一覧には数える。
+  const stranger = path.join(shared, "tasken-auto-20260101T000000000Z-0000aaaa.sqlite");
+  fs.copyFileSync(path.join(shared, files[0]), stranger);
+  const a3 = await pcA.run("manual");
+  assert.ok(fs.existsSync(stranger), "この PC が作っていない世代は消さない");
+  assert.ok(fs.existsSync(b2.latestFilePath));
+  assert.equal(fs.existsSync(a2.latestFilePath), false, "自分の古い世代は入れ替える");
+  assert.equal(a3.backupCount, 3);
+
+  // 選んだ場所でも同じ決まり。
+  const chosen = path.join(base, "Chosen");
+  pcA.configure({ enabled: true, directory: chosen, generations: 1 });
+  pcB.configure({ enabled: true, directory: chosen, generations: 1 });
+  assert.equal(pcA.status().directorySource, "explicit");
+  const c1 = await pcA.run("manual");
+  const c2 = await pcB.run("manual");
+  await pcA.run("manual");
+  assert.equal(fs.existsSync(c1.latestFilePath), false);
+  assert.ok(fs.existsSync(c2.latestFilePath), "相手の控えは残る");
 });
