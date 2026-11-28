@@ -26,6 +26,7 @@ import {
   assertSyncPacket,
   isRetiredSyncPacket,
   isUnknownEntityTypePacket,
+  retiredSyncEnvelope,
 } from "./syncPacketContract.mjs";
 import {
   WORKSPACE_DESIGNATION_ID,
@@ -213,6 +214,24 @@ const AI_DIRECT_WRITE_DEFAULT_MARK = "ai_direct_write_default_v1";
 
 /** ルートの外の指定（Theme の storage_root・日誌の個別指定）の知らせを済ませた印（#810）。端末ごとで同期しない。 */
 const OUTSIDE_ROOT_NOTICE_MARK = "outside_root_notice_v1";
+
+/** 次の起動でファイルを縮める（VACUUM）印。端末ごとの印で、同期には載せない。 */
+const COMPACTION_MARK = "compaction_requested_v1";
+
+/** 古い会話（agent_session）を主語か目的語に持つ結び付けか。読めない古い形は欄をそのまま見る。 */
+function referenceTouchesAgentSession(reference) {
+  try {
+    const { subject, object } = referenceAssertionIdentity(reference);
+    return subject.type === "agent_session" || object.type === "agent_session";
+  } catch {
+    return [
+      reference?.subject?.type,
+      reference?.object?.type,
+      reference?.source_type,
+      reference?.target_type,
+    ].includes("agent_session");
+  }
+}
 
 function retiredExportMarkKey(name) {
   if (!/^[a-z][a-z_]{0,40}$/.test(String(name))) throw new Error("切る前の控えの名前が不正です。");
@@ -2722,6 +2741,223 @@ export class WorkspaceDatabase {
       this.enqueueSyncEntity(type, saved, headBefore ? [headBefore] : [], "", fixedRevisionId);
       return saved;
     })();
+  }
+
+  /**
+   * 古い AI の作業ログを畳んだ後に、手元から退かせる物の ID（#751 PR 4。services/agentSessionFold.ts）。
+   * - 会話（agent_session）。消した物も含めて全部。
+   * - 会話の案（ai_proposal の payload_type = agent_sessions）。ほかの案（task_work など）は残す。
+   * - 会話を主語か目的語に持つ結び付け（reference）。
+   * - 会話・上の案・上の結び付けを指す来歴（change_event）。会話を指す来歴は、会話が手元に
+   *   無くても退かせる（古い版の端末から後で届いた物）。
+   */
+  agentSessionRetirementTargets() {
+    const ids = (sql) =>
+      this.db
+        .prepare(sql)
+        .all()
+        .map((row) => String(row.id));
+    const sessions = ids("SELECT id FROM entities WHERE entity_type = 'agent_session'");
+    const proposals = ids(
+      `SELECT id FROM entities WHERE entity_type = 'ai_proposal' AND json_valid(data_json)
+         AND json_extract(data_json, '$.payload_type') = 'agent_sessions'`,
+    );
+    const references = this.list("reference", true)
+      .filter((reference) => referenceTouchesAgentSession(reference))
+      .map((reference) => String(reference.id));
+    const proposalIds = new Set(proposals);
+    const referenceIds = new Set(references);
+    const events = this.db
+      .prepare(
+        `SELECT id,
+           COALESCE(json_extract(data_json, '$.entity_type'), json_extract(data_json, '$.entity_ref.type')) AS target_type,
+           COALESCE(json_extract(data_json, '$.entity_id'), json_extract(data_json, '$.entity_ref.id')) AS target_id
+         FROM entities WHERE entity_type = 'change_event' AND json_valid(data_json)`,
+      )
+      .all()
+      .filter(
+        (row) =>
+          row.target_type === "agent_session" ||
+          (row.target_type === "ai_proposal" && proposalIds.has(String(row.target_id))) ||
+          (row.target_type === "reference" && referenceIds.has(String(row.target_id))),
+      )
+      .map((row) => String(row.id));
+    return {
+      agent_session: sessions,
+      ai_proposal: proposals,
+      change_event: events,
+      reference: references,
+    };
+  }
+
+  /**
+   * 古い AI の作業ログを畳み、退かせる（#751 PR 4）。全部を 1 つの transaction で行う。
+   * records は services/agentSessionFold.ts が会話だけから決めた { entity, operationAt, revisionId }。
+   *
+   * - 畳む: 同じ ID の記録が消した物も含めて既にあれば書かない。記録は同期に載せずに保存し、
+   *   版の ID を固定した差分を 1 つ出して、手元の head をその版にする。版の ID は中継と同じ渡し方
+   *   （enqueueSyncEntity の relayRevisionId）で固定する。change ID は端末ごとに別になり、受け手は
+   *   同じ版を重複として受け、手元の版が先へ進んでいれば（別の端末で本人が消した後など）競合に
+   *   しない。消した会話を畳んだ記録は、同じ版の中で消した印を持つ。
+   * - 退かせる: agentSessionRetirementTargets の行を entities・sync_entity_heads・sync_conflicts から
+   *   消す。この端末の送信済みの差分のうち、それらの物（と、会話の全部）を指す行は、行を消さずに
+   *   封筒だけの空の差分（retired）へ書き換える（連番が欠けると受け手が止まる）。書き換えた行は
+   *   未公開に戻し、次の同期で共有フォルダの同じファイルも空の差分へ書き直させる
+   *   （sharedFolderSync.mjs の publishPacket）。
+   * - 何かを消したら、次の起動でファイルを縮める印を付ける（compactIfRequested）。
+   */
+  foldAgentSessions(records) {
+    return this.db.transaction(() => {
+      const type = "agent_work_record";
+      let folded = 0;
+      for (const { entity, operationAt, revisionId } of records || []) {
+        if (!entity?.id || !revisionId || this.get(type, entity.id, true)) continue;
+        const { deleted_at: deletedAt, ...content } = entity;
+        this.saveWithinTransaction(type, content, {
+          skipSync: true,
+          source: "migration",
+          __canonicalOperationAt: operationAt,
+        });
+        if (deletedAt)
+          this.db
+            .prepare("UPDATE entities SET deleted_at = ? WHERE entity_type = ? AND id = ?")
+            .run(String(deletedAt), type, String(entity.id));
+        const saved = this.get(type, entity.id, true);
+        this.enqueueSyncEntity(type, saved, [], revisionId);
+        this.setSyncHead(type, saved.id, revisionId);
+        folded += 1;
+      }
+
+      const targets = this.agentSessionRetirementTargets();
+      const removeEntity = this.db.prepare("DELETE FROM entities WHERE entity_type = ? AND id = ?");
+      const removeHead = this.db.prepare(
+        "DELETE FROM sync_entity_heads WHERE entity_type = ? AND entity_id = ?",
+      );
+      const removeConflict = this.db.prepare(
+        "DELETE FROM sync_conflicts WHERE entity_type = ? AND entity_id = ?",
+      );
+      const retired = {};
+      for (const [entityType, ids] of Object.entries(targets)) {
+        retired[entityType] = 0;
+        for (const id of ids) {
+          retired[entityType] += removeEntity.run(entityType, id).changes;
+          removeHead.run(entityType, id);
+          removeConflict.run(entityType, id);
+        }
+      }
+      // 会話は全部退かせるので、行の無い会話の head と競合も残さない。
+      this.db.prepare("DELETE FROM sync_entity_heads WHERE entity_type = 'agent_session'").run();
+      this.db.prepare("DELETE FROM sync_conflicts WHERE entity_type = 'agent_session'").run();
+
+      const targetIds = Object.fromEntries(
+        Object.entries(targets).map(([entityType, ids]) => [entityType, new Set(ids)]),
+      );
+      // 中身（数百 MB）を JS で読まないよう、封筒の欄だけを SQL で取り出す。
+      const candidates = this.db
+        .prepare(
+          `SELECT change_id,
+             json_extract(payload_json, '$.format') AS format,
+             json_extract(payload_json, '$.formatVersion') AS format_version,
+             json_extract(payload_json, '$.workspaceId') AS workspace_id,
+             json_extract(payload_json, '$.changeId') AS packet_change_id,
+             json_extract(payload_json, '$.revisionId') AS revision_id,
+             json_extract(payload_json, '$.parentRevisionIds') AS parent_revision_ids,
+             json_extract(payload_json, '$.deviceId') AS device_id,
+             json_extract(payload_json, '$.deviceSequence') AS device_sequence,
+             json_extract(payload_json, '$.entityType') AS entity_type,
+             json_extract(payload_json, '$.entityId') AS entity_id,
+             json_extract(payload_json, '$.createdAt') AS created_at
+           FROM sync_outbox
+           WHERE json_valid(payload_json)
+             AND json_extract(payload_json, '$.entityType')
+               IN ('agent_session', 'ai_proposal', 'change_event', 'reference')
+             AND json_extract(payload_json, '$.retired') IS NULL`,
+        )
+        .all();
+      const rewrite = this.db.prepare(
+        "UPDATE sync_outbox SET payload_json = ?, published_at = NULL WHERE change_id = ?",
+      );
+      let outboxRetired = 0;
+      for (const row of candidates) {
+        const entityId = String(row.entity_id ?? "");
+        if (row.entity_type !== "agent_session" && !targetIds[row.entity_type]?.has(entityId))
+          continue;
+        const envelope = retiredSyncEnvelope({
+          format: row.format,
+          formatVersion: row.format_version,
+          workspaceId: row.workspace_id,
+          changeId: row.packet_change_id,
+          revisionId: row.revision_id,
+          parentRevisionIds:
+            typeof row.parent_revision_ids === "string"
+              ? JSON.parse(row.parent_revision_ids)
+              : undefined,
+          deviceId: row.device_id,
+          deviceSequence: row.device_sequence,
+          entityType: row.entity_type,
+          entityId,
+          createdAt: row.created_at,
+        });
+        rewrite.run(JSON.stringify(envelope), row.change_id);
+        outboxRetired += 1;
+      }
+
+      const removed = Object.values(retired).reduce((sum, value) => sum + value, 0);
+      if (removed || outboxRetired)
+        this.db
+          .prepare(
+            "INSERT INTO workspace_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+          )
+          .run(COMPACTION_MARK, JSON.stringify({ reason: "agent_session_fold", attempts: 0 }));
+      return { folded, retired, outbox_retired: outboxRetired };
+    })();
+  }
+
+  /**
+   * 印があれば、ファイルを縮める（VACUUM）。退かせた行の場所は、auto_vacuum の無い SQLite では
+   * 空きのまま残り、ファイルは縮まない。VACUUM は数百 MB の写しを作り直すので数秒〜十数秒かかり、
+   * その間ほかの処理を止める（better-sqlite3 は同期）。そこで畳んだ起動では行わず、次の起動で
+   * DB を開いた直後、窓を出す前に一度だけ行う。WAL に書かれた分は TRUNCATE で戻す。
+   * 失敗しても起動は止めず、3 回続けて失敗したら印を外す（起動のたびに長く待たせない）。
+   * @returns {null | { state: "done", before: number, after: number, ms: number } |
+   *   { state: "failed", before: number, attempts: number, code: string }}
+   */
+  compactIfRequested() {
+    const raw = this.db
+      .prepare("SELECT value FROM workspace_meta WHERE key = ?")
+      .get(COMPACTION_MARK)?.value;
+    if (raw === undefined) return null;
+    let attempts;
+    try {
+      attempts = Number(JSON.parse(raw).attempts) || 0;
+    } catch {
+      attempts = 0;
+    }
+    const fileSize = (filePath) => {
+      try {
+        return fs.statSync(filePath).size;
+      } catch {
+        return 0;
+      }
+    };
+    const size = () => fileSize(this.db.name) + fileSize(`${this.db.name}-wal`);
+    const before = size();
+    const started = Date.now();
+    try {
+      this.db.exec("VACUUM");
+      this.db.pragma("wal_checkpoint(TRUNCATE)");
+    } catch (error) {
+      attempts += 1;
+      const mark = this.db.prepare(
+        "INSERT INTO workspace_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      );
+      if (attempts >= 3)
+        this.db.prepare("DELETE FROM workspace_meta WHERE key = ?").run(COMPACTION_MARK);
+      else mark.run(COMPACTION_MARK, JSON.stringify({ reason: "agent_session_fold", attempts }));
+      return { state: "failed", before, attempts, code: String(error?.code || "") };
+    }
+    this.db.prepare("DELETE FROM workspace_meta WHERE key = ?").run(COMPACTION_MARK);
+    return { state: "done", before, after: size(), ms: Date.now() - started };
   }
 
   /** その記録を作った写しの最初の版の ID（端末ごとの控え）。写した記録でなければ空文字。 */

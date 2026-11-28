@@ -65,6 +65,10 @@ import {
   runPathRelativizationOnce,
   type PathRelativizationRepository,
 } from "./services/pathRelativization";
+import {
+  runAgentSessionFoldOnce,
+  type AgentSessionFoldRepository,
+} from "./services/agentSessionFold";
 import { runRetiredOutputCleanupOnce } from "./services/retiredOutputCleanup.mjs";
 import { AutomaticSnapshotBackupService } from "./services/automaticSnapshotBackup";
 import { applyPendingRestore, cancelStagedRestore } from "./services/workspaceRestore";
@@ -1947,6 +1951,21 @@ async function startDesktopApp(): Promise<void> {
   workspaceRepository = new WorkspaceDatabase(
     path.join(app.getPath("userData"), "research-desk.sqlite"),
   );
+  // 前の起動で古い AI の作業ログを畳んで退かせていれば（#751 PR 4）、窓を出す前に一度だけファイルを
+  // 縮める。VACUUM は数秒〜十数秒 Main を止めるので、畳んだ起動の途中では行わない。
+  const compaction = workspaceRepository.compactIfRequested();
+  if (compaction?.state === "done")
+    logMain(
+      "info",
+      "compaction",
+      `compacted: before=${compaction.before} after=${compaction.after} ms=${compaction.ms}`,
+    );
+  else if (compaction)
+    logMain(
+      "warn",
+      "compaction",
+      `could not compact: before=${compaction.before} attempts=${compaction.attempts} code=${compaction.code}`,
+    );
   // AIがTaskを動かす道は直接の書き込みだけになった（#755 束10a）。この版の最初の起動で一度だけ
   // 設定を有効にする。Coreは要求のたびに設定を読むので、Coreの起動より前でなくてもよいが、先に済ませる。
   if (workspaceRepository.enableAiDirectWriteOnce())
@@ -2273,6 +2292,16 @@ async function startDesktopApp(): Promise<void> {
         readRetiredExportMark: (name) => exportRepository.readRetiredExportMark(name),
         markRetiredExportDone: (name, value) => exportRepository.markRetiredExportDone(name, value),
       };
+      const agentSessionFoldRepository: AgentSessionFoldRepository = {
+        list: (type, includeDeleted) =>
+          exportRepository.list(type, includeDeleted) as Record<string, unknown>[],
+        get: (type, id, includeDeleted) =>
+          exportRepository.get(type, id, includeDeleted) as Record<string, unknown> | null,
+        agentSessionRetirementTargets: () => exportRepository.agentSessionRetirementTargets(),
+        foldAgentSessions: (records) => exportRepository.foldAgentSessions(records),
+        readRetiredExportMark: (name) => exportRepository.readRetiredExportMark(name),
+        markRetiredExportDone: (name, value) => exportRepository.markRetiredExportDone(name, value),
+      };
       // 同期がほかの端末に追いついていなければ写さず、5 分ごとに 1 時間まで確かめ直す
       // （その後は次の起動）。書き出しは毎回、写した後（写さなかった時も）に流す。
       const convertWaitingsThenExport = async (attempt: number) => {
@@ -2298,8 +2327,18 @@ async function startDesktopApp(): Promise<void> {
           isCaughtUp: async () => (exportSync ? exportSync.caughtUpForDerivedWrites() : true),
           log: (level, message) => logMain(level, "path-relativization", message),
         });
+        // 古い AI の作業ログを新しい記録へ畳み、会話とその案・来歴を退かせる（#751 PR 4）。
+        // 同じ起動・同じ控え・同じ追いつき判定で走らせる。ファイルは次の起動で縮める。
+        const fold = await runAgentSessionFoldOnce({
+          repository: agentSessionFoldRepository,
+          backup: async () => (exportBackup ? exportBackup.createRetirementCopy() : null),
+          isCaughtUp: async () => (exportSync ? exportSync.caughtUpForDerivedWrites() : true),
+          log: (level, message) => logMain(level, "agent-session-fold", message),
+        });
         if (
-          (result.state === "not_caught_up" || relativization.state === "not_caught_up") &&
+          (result.state === "not_caught_up" ||
+            relativization.state === "not_caught_up" ||
+            fold.state === "not_caught_up") &&
           attempt < WAITING_CONVERSION_RETRIES
         )
           setTimeout(
