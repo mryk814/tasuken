@@ -393,6 +393,12 @@ export function SettingsPage({
     void reloadViewStatus();
   }, [reloadViewStatus]);
 
+  // この端末が書き手として作り直すか（でなければ「今すぐ書き出す」の補い、#851）。
+  const viewWritesHere =
+    viewStatus?.writerState === "self" ||
+    viewStatus?.writerState === "invalid" ||
+    (viewStatus?.writerState === "none" && viewStatus.writerEnabled);
+
   async function changeViewWriter(enabled: boolean) {
     setViewBusy(true);
     try {
@@ -433,16 +439,20 @@ export function SettingsPage({
     }
   }
 
-  async function rebuildView() {
+  async function rebuildView(overrideNewer = false) {
     setViewBusy(true);
     try {
-      const result = await workspaceApi.taskenViewRebuild();
+      const result = await workspaceApi.taskenViewRebuild(overrideNewer ? { overrideNewer } : {});
       setToast(
         result.status === "written"
-          ? `View を作り直しました。（書き換え ${result.written.length} 件・削除 ${result.deleted.length} 件・退避 ${result.moved.length} 件${result.failures.length ? `・片付けられなかった物 ${result.failures.length} 件` : ""}）`
+          ? `View を書き出しました。（書き換え ${result.written.length} 件・削除 ${result.deleted.length} 件・退避 ${result.moved.length} 件${result.failures.length ? `・片付けられなかった物 ${result.failures.length} 件` : ""}）`
           : result.status === "unchanged"
             ? "View は最新でした。"
-            : `作り直せませんでした。（${result.status}）`,
+            : result.status === "foreign-newer"
+              ? "別の端末がより新しい内容で書いているため、書きませんでした。"
+              : result.status === "index-unreadable"
+                ? "View の index.md を読めないため、書きませんでした。"
+                : `書き出せませんでした。（${result.status}）`,
         result.status === "written" || result.status === "unchanged" ? "success" : "danger",
       );
     } catch (error) {
@@ -1469,6 +1479,16 @@ export function SettingsPage({
                   </dd>
                 </div>
                 <div>
+                  <dt>最後に書いた端末</dt>
+                  <dd>
+                    {!viewStatus?.publisherDeviceId
+                      ? "—"
+                      : viewStatus.publisherDeviceId === viewStatus.deviceId
+                        ? "この端末"
+                        : `別の端末（${viewStatus.publisherDeviceId.slice(0, 8)}）`}
+                  </dd>
+                </div>
+                <div>
                   <dt>最終生成</dt>
                   <dd>{viewStatus?.lastGeneratedAt || "まだありません"}</dd>
                 </div>
@@ -1477,6 +1497,19 @@ export function SettingsPage({
                   <dd>{viewStatus ? `${viewStatus.fileCount} 件` : "—"}</dd>
                 </div>
               </dl>
+              {/* フェイルセーフで止めた理由（#851）。同期が追いつけば自動で書き直す。 */}
+              {viewStatus?.lastRun?.status === "foreign-newer" && (
+                <p className="alert-note warning">
+                  別の端末（{viewStatus.lastRun.blockedBy?.publisherDevice.slice(0, 8) || "?"}
+                  ）が、この端末より新しい内容で View を書いています。同期が追いつくまで書きません。
+                </p>
+              )}
+              {viewStatus?.lastRun?.status === "index-unreadable" && (
+                <p className="alert-note warning">
+                  View の index.md
+                  を読めないため、書いていません。次の保存・同期のあとに試し直します。
+                </p>
+              )}
               <div className="settings-action-row">
                 {/* 読めない台帳は、引き継ぐ・作り直すで書き直せる（#850 のレビュー）。 */}
                 {(viewStatus?.writerState === "other" || viewStatus?.writerState === "invalid") && (
@@ -1488,17 +1521,31 @@ export function SettingsPage({
                     引き継ぐ
                   </Button>
                 )}
+                {/* フェイルセーフを本人の判断で飛ばす（相手の変更が届かないまま止まり続けるとき）。 */}
+                {viewStatus?.lastRun?.status === "foreign-newer" && (
+                  <Button
+                    variant="danger"
+                    disabled={viewBusy}
+                    onClick={() => void rebuildView(true)}
+                  >
+                    この端末の内容で上書きする
+                  </Button>
+                )}
+                {/* 書き手でない端末は「今すぐ書き出す」（書き手の端末が使えないときの補い、#851）。
+                    書き手の設定も台帳の書き手も変えない。 */}
                 <Button
                   variant="secondary"
-                  disabled={
-                    viewBusy ||
-                    (viewStatus?.writerState !== "self" && viewStatus?.writerState !== "invalid")
-                  }
+                  disabled={viewBusy || !viewStatus?.root}
                   onClick={() => void rebuildView()}
                 >
-                  作り直す
+                  {viewWritesHere ? "作り直す" : "今すぐ書き出す"}
                 </Button>
               </div>
+              {viewStatus?.root && !viewWritesHere && (
+                <p className="field-help">
+                  今すぐ書き出すは 1 回だけです。この端末は書き手にならず、自動では書きません。
+                </p>
+              )}
               {viewStatus?.viewLinked && (
                 <p className="field-help">
                   View のフォルダがリンク（ジャンクション）なので、View の中の片付けはしません。

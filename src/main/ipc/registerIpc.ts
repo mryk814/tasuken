@@ -684,9 +684,14 @@ export function registerIpc(
     if (!taskenView) throw new Error("View の書き手を引き継げません。");
     return taskenView.takeOver();
   });
-  ipcMain.handle(IPC.taskenViewRebuild, () => {
+  ipcMain.handle(IPC.taskenViewRebuild, (_event, options) => {
     if (!taskenView) throw new Error("View を作り直せません。");
-    return taskenView.rebuild();
+    // 上書き（index.md のフェイルセーフを飛ばす）は、本人が明示したときだけ（#851）。
+    const overrideNewer =
+      Boolean(options) &&
+      typeof options === "object" &&
+      (options as { overrideNewer?: unknown }).overrideNewer === true;
+    return taskenView.rebuild({ overrideNewer });
   });
   if (gitWorklog) {
     // 更新の始まりと終わりを全部の窓へ知らせる。View は終わりの知らせで射影を読み直す。
