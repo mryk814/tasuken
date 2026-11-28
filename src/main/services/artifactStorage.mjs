@@ -92,12 +92,12 @@ export function safeThemeFolderSegment(value) {
 /**
  * Theme 単位のコンテンツ保存先（#146）。
  * contentKind:
- * - artifacts → Artifacts/（Theme なしは Inbox/）
+ * - artifacts → Artifacts/（Theme なしは Inbox/Artifacts/。前の版は Inbox/ の直下だった。#845）
  * - notes → Notes/（Markdown 既定）
  * - exports → Exports/（PDF 等の既定候補）
  *
  * - Theme あり → {artifactDirectory}/Themes/{code|id}/{kind}（Theme の storage_root は #810 から使わない）
- * - Theme なし → {artifactDirectory}/Inbox または Inbox/{kind}
+ * - Theme なし → {artifactDirectory}/Inbox/{kind}
  *
  * @returns {{ kind: "needs_directory" } | { kind: "ok", root: string, segments: string[] }}
  */

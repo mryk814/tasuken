@@ -2388,6 +2388,48 @@ test("managed Media の保存先: 新しくはルートの下、前の版の sto
   }
 });
 
+test("Theme なしの新しい Artifact は Inbox/Artifacts/ に入り、前の版が Inbox/ の直下に置いた物はそのまま開ける（#845）", () => {
+  const fixture = createFixture("tasken-inbox-artifacts-layout");
+  try {
+    const service = new WorkspaceService(fixture.database, fixture.userDataPath);
+    const source = path.join(fixture.userDataPath, "dropped.txt");
+    writeFileSync(source, "新しく取り込む", "utf8");
+    const imported = service.importArtifactFiles({ files: [{ path: source }], themeId: null });
+    assert.equal(imported.status, "ok");
+    const inboxArtifacts = path.join(fixture.syncRoot, "Inbox", "Artifacts");
+    assert.equal(imported.directory, inboxArtifacts);
+    assert.equal(imported.files[0].storedPath, path.join(inboxArtifacts, "dropped.txt"));
+    // 個人業務も同じ。
+    const personal = service.importArtifactFiles({
+      files: [{ path: source }],
+      themeId: PERSONAL_DEFAULT_THEME_ID,
+    });
+    assert.equal(personal.directory, inboxArtifacts);
+
+    // 前の版が Inbox/ の直下に置いた物は動かさず、stored_path のまま開く。
+    const legacyFile = path.join(fixture.syncRoot, "Inbox", "old-report.txt");
+    writeFileSync(legacyFile, "前の版の物", "utf8");
+    assert.equal(
+      service.resolveArtifactFilePath({ storage_mode: "managed", stored_path: legacyFile }),
+      legacyFile,
+    );
+    assert.equal(readFileSync(legacyFile, "utf8"), "前の版の物");
+
+    // managed Media は新しい保存先が Inbox/Artifacts/、前の版の Inbox/ は読む場所として残す。
+    for (const themeId of [null, PERSONAL_DEFAULT_THEME_ID]) {
+      assert.deepEqual(service.resolveManagedArtifactDirectory(themeId), {
+        kind: "ok",
+        directory: inboxArtifacts,
+        legacyDirectories: [path.join(fixture.syncRoot, "Inbox")],
+      });
+    }
+    fixture.database.setPreference("artifactDirectory", "");
+    assert.deepEqual(service.resolveManagedArtifactDirectory(null), { kind: "needs_directory" });
+  } finally {
+    closeFixture(fixture);
+  }
+});
+
 test("別の OS のパスに結び付いた Note は、ファイルに触らず DB の側で消せて、戻せる（#810）", () => {
   const fixture = createFixture("tasken-canonical-foreign-delete");
   const previousCwd = process.cwd();

@@ -170,26 +170,28 @@ source_type, source_id, theme_id, description, generated_by
 
 ### ルートの持ち方
 
-| 設定              | 置き場所                              | 内容                                       |
-| ----------------- | ------------------------------------- | ------------------------------------------ |
-| Tasken 共通ルート | Settings `artifactDirectory`（既存）  | Theme なし・フォールバックの根             |
-| Theme 保存ルート  | Theme の任意フィールド `storage_root` | 絶対パス。未設定なら共通ルートから自動配置 |
+| 設定                       | 置き場所                              | 内容                                                                                            |
+| -------------------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Tasken ルート              | Settings `artifactDirectory`（既存）  | Theme あり・なしの両方の根。配下の名前は `src/shared/taskenRootLayout.mjs` が決める             |
+| Theme 保存ルート（前の版） | Theme の任意フィールド `storage_root` | 前の版の絶対パスの指定。#810 から新しい保存に使わず、前に置いたファイルを開く場所としてだけ読む |
 
 **自動配置のフォルダ名は Theme の `code`（なければ `id`）を使う。表示名変更でフォルダを追従させない。**
 
 ### 配置ルール
 
-#### Theme あり（`storage_root` 設定済み）
+#### 前の版で `storage_root` を設定した Theme（読むだけ）
 
 ```text
-{storage_root}/Artifacts/     … managed Artifact
-{storage_root}/Notes/         … Note Markdown 書き出し既定
-{storage_root}/Exports/       … PDF など都度指定時の初期候補
+{storage_root}/Artifacts/     … 前の版の managed Artifact（stored_path のまま開く）
+{storage_root}/Notes/         … 前の版の Note Markdown
+{storage_root}/Exports/       … 前の版の書き出し
 ```
+
+新しい保存は、`storage_root` があっても下の「Theme あり」の場所に置く。
 
 月次サブフォルダ（`YYYY/MM`）は **任意**。初期実装は Theme ルート直下にフラット保存 + 同名衝突は既存の `(2)` サフィックスでよい。
 
-#### Theme あり（`storage_root` 未設定）
+#### Theme あり
 
 ```text
 {artifactDirectory}/Themes/{theme_code|theme_id}/Artifacts/
@@ -200,10 +202,12 @@ source_type, source_id, theme_id, description, generated_by
 #### Theme なし
 
 ```text
-{artifactDirectory}/Inbox/           … managed Artifact
+{artifactDirectory}/Inbox/Artifacts/ … managed Artifact
 {artifactDirectory}/Inbox/Notes/     … Note Markdown 既定
 {artifactDirectory}/Inbox/Exports/   … PDF 初期候補
 ```
+
+前の版は Theme なしの managed Artifact を `Inbox/` の直下に置いていた（#845 で新しい保存から `Inbox/Artifacts/` へ）。前に置いた物は stored_path のまま動かさない。
 
 #### PDF 共有
 

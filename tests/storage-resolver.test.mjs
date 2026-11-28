@@ -78,7 +78,8 @@ test("保存先は決まった優先順位で解決し、根拠も返す（#306�
 test("Themeなしと既定Themeは案件フォルダを増やさずInboxへまとめる（#282 / #306）", () => {
   assert.deepEqual(
     resolveStorageLocation({ purpose: "artifacts", themeId: null, syncRoot: "D:/sync" }),
-    { status: "ok", root: "D:/sync", segments: ["Inbox"], source: "app_default" },
+    // #845 から Inbox の Artifact も決まりどおり Inbox/Artifacts/（前の版は Inbox/ の直下）。
+    { status: "ok", root: "D:/sync", segments: ["Inbox", "Artifacts"], source: "app_default" },
   );
   assert.deepEqual(
     resolveStorageLocation({ purpose: "notes", themeId: null, syncRoot: "D:/sync" }),
