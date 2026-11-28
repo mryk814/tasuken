@@ -2,6 +2,7 @@ import {
   IconBulb,
   IconBrain,
   IconChecklist,
+  IconGitCommit,
   IconNote,
   IconMessageCircle,
   IconNotes,
@@ -20,6 +21,7 @@ export type CanonicalRouteId =
   | "inbox"
   | "feed"
   | "timeline"
+  | "git-log"
   | "notes"
   | "sketch"
   | "chat-refs"
@@ -144,6 +146,16 @@ export const ROUTE_DEFINITIONS = {
     semanticRole: "view",
     availability: "always",
     navigation: { group: "cross", order: 4 },
+  },
+  "git-log": {
+    id: "git-log",
+    label: "git 作業ログ",
+    description:
+      "登録したリポのコミットを、日・リポ・作業のまとまりごとに並べます。要約や分類はせず、書かれたままを読みます。",
+    icon: IconGitCommit,
+    semanticRole: "view",
+    availability: "always",
+    navigation: { group: "cross", order: 5 },
   },
   notes: {
     id: "notes",

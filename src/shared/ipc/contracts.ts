@@ -568,7 +568,7 @@ export interface GitWorklogManifest {
 }
 
 export interface GitWorklogReference {
-  /** number: #12、merge_request: !12、url: 生の URL。 */
+  /** number: #12、mr: !12、url: 生の URL。 */
   kind: string;
   raw: string;
   id: number | string | null;

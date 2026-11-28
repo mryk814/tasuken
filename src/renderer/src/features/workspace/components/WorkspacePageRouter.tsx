@@ -36,6 +36,10 @@ const ArtifactsPage = lazyNamedPage<PageProps>(
 const ChatRefsPage = lazyNamedPage<PageProps>(() => loadWorkspacePage("chat-refs"), "ChatRefsPage");
 const DebriefPage = lazyNamedPage<PageProps>(() => loadWorkspacePage("debrief"), "DebriefPage");
 const FeedPage = lazyNamedPage<PageProps>(() => loadWorkspacePage("feed"), "FeedPage");
+const GitWorklogPage = lazyNamedPage<PageProps>(
+  () => loadWorkspacePage("git-log"),
+  "GitWorklogPage",
+);
 const InboxPage = lazyNamedPage<PageProps>(() => loadWorkspacePage("inbox"), "InboxPage");
 const NotesPage = lazyNamedPage<PageProps>(() => loadWorkspacePage("notes"), "NotesPage");
 const SketchLibraryPage = lazyNamedPage<PageProps>(
@@ -93,6 +97,9 @@ export function WorkspacePageRouter({
       break;
     case "timeline":
       page = <TimelinePage {...common} />;
+      break;
+    case "git-log":
+      page = <GitWorklogPage {...common} />;
       break;
     case "themes":
       page = <ThemesPage {...common} />;
