@@ -7,10 +7,10 @@ import test from "node:test";
 import {
   TASKEN_VIEW_LEDGER_FILE,
   buildTaskenViewDocxFiles,
-  buildTaskenViewFiles,
   taskenViewDocxFromMarkdown,
   taskenViewHtmlToText,
 } from "../src/shared/taskenView.mjs";
+import { buildTaskenViewFiles } from "../src/shared/taskenViewMarkdown.mjs";
 import { TaskenViewService, readTaskenViewLedger } from "../src/main/services/taskenView.mjs";
 import { WorkspaceDatabase } from "../src/main/repositories/workspaceRepository.mjs";
 
@@ -177,7 +177,8 @@ test("決定性: 同じ DB と同じ時計から 2 回作って 1 バイトも�
   const first = service.generateNow("test");
   assert.equal(first.status, "written");
   const tree1 = readTree(viewDirectory);
-  assert.ok(tree1.size >= 8, `ファイルが揃っている: ${[...tree1.keys()].join(", ")}`);
+  // index・Theme・inbox・文書・台帳（#849 の形）。
+  assert.ok(tree1.size >= 5, `ファイルが揃っている: ${[...tree1.keys()].join(", ")}`);
   const second = service.generateNow("test");
   assert.equal(second.status, "unchanged");
   assert.deepEqual(second.written, []);
@@ -189,40 +190,47 @@ test("決定性: 同じ DB と同じ時計から 2 回作って 1 バイトも�
   assert.deepEqual(readTree(viewDirectory), tree1);
 });
 
-test("中身の形: front matter・並び・期日と予定と知らせ・親子・チェックリスト", (t) => {
+// #849 で View の形を index.md・themes/{slug}_{shortId}.md・docs/ に替えたので、前の形
+// （themes/EXP-A.md・now.md・archive/）を確かめていた試験を新しい形に書き直した。
+const THEME_FILE = "themes/EXP-A-触媒の条件出し_themeexp.md";
+const DOCUMENT_FILE = "docs/報告書_document.md";
+
+test("中身の形: front matter・並び・期日と予定と知らせ・親子・チェックリスト", async (t) => {
   const { service, viewDirectory } = setup(t);
-  service.generateNow("test");
-  const theme = fs.readFileSync(path.join(viewDirectory, "themes", "EXP-A.md"), "utf8");
+  await service.generateNow("test");
+  const theme = fs.readFileSync(path.join(viewDirectory, THEME_FILE), "utf8");
+  // content_updated_at は属する記録の最大（task-parent1 の 2026-11-19T01:00Z = +09:00 で 10:00）。
   assert.match(
     theme,
-    /^---\ntasken_view: 1\nkind: theme\ntheme_id: theme-exp\ntheme_code: EXP-A\n/,
+    /^---\nid: theme-exp\ntitle: "触媒の条件出し"\ncontent_updated_at: 2026-11-19T10:00:00\+09:00\n---\n/,
   );
-  // updated は含めた記録の最大（task-parent1 の 2026-11-19T01:00Z = +09:00 で 10:00）。
-  assert.match(theme, /updated: 2026-11-19T10:00:00\+09:00/);
-  assert.match(theme, /未完了 3 件（期限切れ 1）・最近 30 日の完了 1 件/);
+  assert.match(theme, /## 未完了の Task（3）/);
   assert.match(
     theme,
-    /- 状態: 進行中 ／ 期日: 2026-11-25 ／ 予定: 2026-11-24 10:00–12:00 ／ 知らせ: 2026-11-24 09:30/,
+    /### 温度条件の再測定\n- ID: task-parent1 ／ 状態: 進行中 ／ 期日: 2026-11-25 ／ 予定: 2026-11-24 10:00–12:00 ／ 知らせ: 2026-11-24 09:30\n/,
   );
   assert.match(theme, /- \[x\] 試薬の手配\n- \[ \] 測定/);
   assert.match(theme, /### 温度条件の再測定[\s\S]*#### 子タスク/);
   assert.ok(theme.endsWith("\n") && !theme.endsWith("\n\n"), "末尾の改行は 1 つ");
   assert.ok(!theme.includes("\r"), "改行は LF");
+  // 完了した Task は Theme のファイルから消える（完了の保管は #852）。
+  assert.ok(!theme.includes("終わった件"));
+  assert.ok(!theme.includes("去年終わった件"));
 
   const index = fs.readFileSync(path.join(viewDirectory, "index.md"), "utf8");
-  assert.match(index, /2026-11-19 10:00 時点の Tasken の内容/);
-  assert.match(index, /\[EXP-A 触媒の条件出し\]\(themes\/EXP-A\.md\) — 未完了 3 件（期限切れ 1）/);
-
-  const now = fs.readFileSync(path.join(viewDirectory, "now.md"), "utf8");
+  assert.match(index, /^---\nsource_as_of: 2026-11-19T10:00:00\+09:00\ngenerated_at: /);
+  assert.match(index, /（2026-11-19 10:00 時点）/);
   assert.match(
-    now,
-    /## 期限切れ\n\n- \[EXP-A\] \[期限切れの件\]\(themes\/EXP-A\.md\)（期日: 2026-11-19）/,
+    index,
+    /\| \[EXP-A 触媒の条件出し\]\(themes\/EXP-A-触媒の条件出し_themeexp\.md\) \| — \| 3 \| 1 \|/,
   );
-  assert.match(now, /## 進行中/);
-
-  const archive = fs.readFileSync(path.join(viewDirectory, "archive", "EXP-A", "2025.md"), "utf8");
-  assert.match(archive, /去年終わった件/);
-  assert.match(archive, /kind: archive/);
+  assert.match(
+    index,
+    /### 期限切れ（1）\n\n- \[期限切れの件\]\(themes\/EXP-A-触媒の条件出し_themeexp\.md\) — EXP-A 触媒の条件出し ／ 期日: 2026-11-19 ／ ID: task-overdue/,
+  );
+  for (const old of ["now.md", "README.md", "archive"]) {
+    assert.ok(!fs.existsSync(path.join(viewDirectory, old)), `前の形の ${old} は作らない`);
+  }
 });
 
 test("正本 Markdown を持つノートは本文を写さず、Document は文章にして出す", (t) => {
@@ -233,34 +241,30 @@ test("正本 Markdown を持つノートは本文を写さず、Document は文�
     assert.ok(!content.includes("写さない本文"), "正本ノートの本文は写さない");
     assert.ok(!content.includes("evil()"), "script は文章に入らない");
   }
-  const theme = tree.get("themes/EXP-A.md");
+  const theme = tree.get(THEME_FILE);
   assert.match(
     theme,
-    /\[正本ノート\]\(\.\.\/\.\.\/Themes\/EXP-A\/Notes\/正本\.md\)（正本 Markdown）/,
+    /### 正本ノート\n- ID: note-canon1 ／ 本文: \[正本 Markdown\]\(\.\.\/\.\.\/Themes\/EXP-A\/Notes\/正本\.md\)/,
   );
-  const note = tree.get("themes/EXP-A/notes/読書メモ--note-pla.md");
-  assert.ok(note, "通常のノートはファイルになる");
-  assert.match(note, /# 読書メモ\n\n最初の段落/);
-  const document = tree.get("themes/EXP-A/documents/報告書--document.md");
-  assert.ok(document, "Document はファイルになる");
-  assert.match(document, /# 見出し/);
+  // 短いノートは Theme のファイルに埋める（長いノートだけ docs/。#848）。
+  assert.match(theme, /### 読書メモ\n- ID: note-plain1\n\n最初の段落/);
+  const document = tree.get(DOCUMENT_FILE);
+  assert.ok(document, "Document は docs/ のファイルになる");
+  assert.match(document, /^# 報告書$/m);
+  assert.match(document, /## 見出し/, "本文の見出しはファイルの見出しより下げる");
   assert.match(document, /本文太字/);
   assert.match(document, /- 項目1/);
 });
 
-test("記録を 1 件変えて、書き換わるのが関わるファイルだけ", (t) => {
+test("記録を 1 件変えて、書き換わるのが関わるファイルだけ", async (t) => {
   const { database, service } = setup(t);
-  service.generateNow("test");
+  await service.generateNow("test");
   database.save("note", { ...database.get("note", "note-plain1"), title: "読書メモ2" });
   pin(database, "note-plain1", "2026-11-12T00:00:00.000Z", "2026-11-20T00:00:00.000Z");
-  const result = service.generateNow("test");
+  const result = await service.generateNow("test");
   assert.equal(result.status, "written");
-  assert.ok(result.written.includes("themes/EXP-A/notes/読書メモ2--note-pla.md"));
-  assert.ok(result.written.includes("themes/EXP-A.md"), "リンク先の題名が変わる");
-  assert.ok(result.deleted.includes("themes/EXP-A/notes/読書メモ--note-pla.md"));
-  assert.ok(!result.written.includes("themes/inbox.md"), "関わらない Theme は書かない");
-  assert.ok(!result.written.includes("now.md"), "Task が変わらなければ now は書かない");
-  assert.ok(!result.written.includes("archive/EXP-A/2025.md"));
+  assert.deepEqual(result.written, [THEME_FILE, "index.md"]);
+  assert.deepEqual(result.deleted, []);
 });
 
 test("Schedule だけを変えると、関わるファイルの updated と index の鮮度が進む", (t) => {
@@ -271,18 +275,14 @@ test("Schedule だけを変えると、関わるファイルの updated と inde
   pin(database, "sch-1", "2026-11-10T00:00:00.000Z", "2026-11-20T00:00:00.000Z");
   const result = service.generateNow("test");
   assert.equal(result.status, "written");
-  assert.ok(result.written.includes("themes/EXP-A.md"), "Theme ファイルが書き換わる");
-  assert.ok(result.written.includes("index.md"), "index が書き換わる");
+  assert.deepEqual(result.written, [THEME_FILE, "index.md"], "Theme のファイルと index だけ");
   // 2026-11-20T00:00Z = +09:00 で 09:00。Schedule の updated_at が最大値になる。
-  const theme = fs.readFileSync(path.join(viewDirectory, "themes", "EXP-A.md"), "utf8");
-  assert.match(theme, /updated: 2026-11-20T09:00:00\+09:00/);
+  const theme = fs.readFileSync(path.join(viewDirectory, THEME_FILE), "utf8");
+  assert.match(theme, /content_updated_at: 2026-11-20T09:00:00\+09:00/);
   assert.match(theme, /期日: 2026-11-26/);
   const index = fs.readFileSync(path.join(viewDirectory, "index.md"), "utf8");
-  assert.match(index, /updated: 2026-11-20T09:00:00\+09:00/);
-  assert.match(index, /2026-11-20 09:00 時点の Tasken の内容/);
-  const now = fs.readFileSync(path.join(viewDirectory, "now.md"), "utf8");
-  assert.match(now, /updated: 2026-11-20T09:00:00\+09:00/);
-  assert.ok(!result.written.includes("themes/inbox.md"), "関わらない Theme は書かない");
+  assert.match(index, /source_as_of: 2026-11-20T09:00:00\+09:00/);
+  assert.match(index, /（2026-11-20 09:00 時点）/);
 });
 
 test("台帳に無いファイルに触らない。台帳から外れたファイルだけ消す", (t) => {
@@ -299,13 +299,11 @@ test("台帳に無いファイルに触らない。台帳から外れたファ�
   const status = service.status();
   assert.ok(status.conflicts.includes("themes/EXP-A/手書き.md"));
   assert.ok(status.conflicts.includes("メモ.txt"));
-  // 記録が消えたら、そのファイルだけが台帳から外れて消える。
-  database.remove("note", "note-plain1");
+  // 記録が消えたら、そのファイルだけが台帳から外れて消える（#849 からは docs/ の文書で見る）。
+  database.remove("document", "document-1");
   const result = service.generateNow("test");
-  assert.ok(result.deleted.includes("themes/EXP-A/notes/読書メモ--note-pla.md"));
-  assert.ok(
-    !fs.existsSync(path.join(viewDirectory, "themes", "EXP-A", "notes", "読書メモ--note-pla.md")),
-  );
+  assert.ok(result.deleted.includes(DOCUMENT_FILE));
+  assert.ok(!fs.existsSync(path.join(viewDirectory, DOCUMENT_FILE)));
   assert.equal(fs.readFileSync(stray, "utf8"), "本人が置いた物");
   assert.ok(root);
 });
@@ -634,49 +632,72 @@ test("段7: docx の対象は now と Theme の本体だけ", () => {
   assert.ok(Buffer.from(docx.get("now.docx")).equals(Buffer.from(again.get("now.docx"))));
 });
 
-test("段7: docx も台帳に載り、作り直してもバイトが変わらない", (t) => {
+// #849 で View の自動の射影は Markdown だけにした（docx は人に渡す別の役割）。
+// 「docx も台帳に載る」「書き換わる docx は関わるファイルだけ」の 2 つの試験は、
+// 確かめる中身（View に docx を書くこと）が無くなったので、書かないことと、
+// 前の形で書いたファイルを片付けることを確かめる試験に置き換えた。
+test("#849 View に docx を書かず、前の形で台帳に載せたファイル（now・README・docx・archive）を消す", async (t) => {
   const { service, viewDirectory } = setup(t);
-  const first = service.generateNow("test");
-  assert.equal(first.status, "written");
-  for (const relative of ["now.docx", "themes/EXP-A.docx", "themes/inbox.docx"]) {
-    assert.ok(first.written.includes(relative), `${relative} が書かれる`);
-    assert.ok(fs.existsSync(path.join(viewDirectory, relative)));
+  const oldFiles = [
+    "README.md",
+    "now.md",
+    "now.docx",
+    "themes/EXP-A.md",
+    "themes/EXP-A.docx",
+    "themes/inbox.md",
+    "archive/EXP-A/2025.md",
+  ];
+  for (const relative of oldFiles) {
+    fs.mkdirSync(path.dirname(path.join(viewDirectory, relative)), { recursive: true });
+    fs.writeFileSync(path.join(viewDirectory, relative), "前の形", "utf8");
+  }
+  fs.writeFileSync(
+    path.join(viewDirectory, TASKEN_VIEW_LEDGER_FILE),
+    `${JSON.stringify({
+      schema: "tasken-view/v1",
+      writerDeviceId: "",
+      generatedAt: "2026-11-19T00:00:00.000Z",
+      cursors: {},
+      files: Object.fromEntries(oldFiles.map((relative) => [relative, { sha256: "x", size: 9 }])),
+    })}\n`,
+    "utf8",
+  );
+  const result = await service.generateNow("test");
+  assert.equal(result.status, "written");
+  assert.deepEqual([...result.deleted].sort(), [...oldFiles].sort());
+  for (const relative of oldFiles) {
+    assert.ok(!fs.existsSync(path.join(viewDirectory, relative)), `${relative} を消す`);
   }
   const ledger = readTaskenViewLedger(viewDirectory);
-  assert.equal(ledger.state, "present");
-  for (const relative of ["now.docx", "themes/EXP-A.docx", "themes/inbox.docx"]) {
-    assert.ok(ledger.ledger.files[relative], `台帳に ${relative} が載る`);
-  }
-  assert.ok(!("themes/EXP-A/notes/読書メモ--note-pla.docx" in ledger.ledger.files));
-  assert.ok(!("index.docx" in ledger.ledger.files));
-  const themeDocx = fs.readFileSync(path.join(viewDirectory, "themes", "EXP-A.docx"));
-  const document = readZipEntries(themeDocx)
-    .find((entry) => entry.name === "word/document.xml")
-    .data.toString("utf8");
-  assert.match(document, /温度条件の再測定/);
-  // Theme ファイルの updated（2026-11-19T10:00+09:00）が zip 日時になる。
-  for (const entry of readZipEntries(themeDocx)) {
-    assert.equal(dosToText(entry.dosDate, entry.dosTime), "2026-11-19 10:00:00");
-  }
-  const second = service.generateNow("test");
-  assert.equal(second.status, "unchanged");
-  assert.ok(fs.readFileSync(path.join(viewDirectory, "themes", "EXP-A.docx")).equals(themeDocx));
-  // 全部消しても同じバイト列が作り直せる。
-  fs.rmSync(viewDirectory, { recursive: true, force: true });
-  service.generateNow("test");
-  assert.ok(fs.readFileSync(path.join(viewDirectory, "themes", "EXP-A.docx")).equals(themeDocx));
+  const managed = Object.keys(ledger.ledger.files);
+  assert.ok(managed.length > 0);
+  assert.ok(
+    managed.every((relative) => relative.endsWith(".md")),
+    `Markdown だけ: ${managed.join(", ")}`,
+  );
 });
 
-test("段7: 記録を 1 件変えて、書き換わる docx は関わるファイルだけ", (t) => {
-  const { database, service } = setup(t);
-  service.generateNow("test");
-  database.save("note", { ...database.get("note", "note-plain1"), title: "読書メモ2" });
-  pin(database, "note-plain1", "2026-11-12T00:00:00.000Z", "2026-11-20T00:00:00.000Z");
-  const result = service.generateNow("test");
-  assert.equal(result.status, "written");
-  assert.ok(result.written.includes("themes/EXP-A.docx"), "関わる Theme の docx が書き換わる");
-  assert.ok(!result.written.includes("now.docx"), "now の docx は書かない");
-  assert.ok(!result.written.includes("themes/inbox.docx"), "関わらない Theme の docx は書かない");
+test("#849 変わりが無ければ index も台帳も書かず、generated_at は変わった回の時刻を保つ", async (t) => {
+  let clock = NOW.getTime();
+  const { database, service, viewDirectory } = setup(t);
+  service.now = () => new Date(clock);
+  await service.generateNow("test");
+  const ledgerPath = path.join(viewDirectory, TASKEN_VIEW_LEDGER_FILE);
+  const indexPath = path.join(viewDirectory, "index.md");
+  const ledgerBefore = fs.readFileSync(ledgerPath, "utf8");
+  const indexBefore = fs.readFileSync(indexPath, "utf8");
+  assert.match(indexBefore, /generated_at: 2026-11-20T09:00:00\+09:00/);
+  // 時計だけ進めても（同じ日のうち）、何も書かない。
+  clock += 60 * 60 * 1000;
+  const unchanged = await service.generateNow("test");
+  assert.equal(unchanged.status, "unchanged");
+  assert.equal(fs.readFileSync(ledgerPath, "utf8"), ledgerBefore);
+  assert.equal(fs.readFileSync(indexPath, "utf8"), indexBefore);
+  // 記録が変われば、その回の時刻になる。
+  database.save("task", { ...database.get("task", "task-inbox1"), title: "個人の件2" });
+  const changed = await service.generateNow("test");
+  assert.deepEqual(changed.written, ["themes/_inbox.md", "index.md"]);
+  assert.match(fs.readFileSync(indexPath, "utf8"), /generated_at: 2026-11-20T10:00:00\+09:00/);
 });
 
 test("段4: 本人が書き手の設定を触ったら、本体の指定より本人の値が正になる", (t) => {

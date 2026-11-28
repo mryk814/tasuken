@@ -374,7 +374,13 @@ export function buildTaskenViewModel(snapshot = {}, { now, today } = {}) {
         theme: key === "inbox" ? null : theme,
         code,
         title: key === "inbox" ? "Theme なし・個人業務" : name,
-        heading: key === "inbox" ? "Theme なし・個人業務" : code ? `${code} ${name}` : name,
+        // 名前が既にコードで始まるとき（「XRD 装置…」と XRD）は、コードを重ねない。
+        heading:
+          key === "inbox"
+            ? "Theme なし・個人業務"
+            : code && !name.startsWith(code)
+              ? `${code} ${name}`
+              : name,
         allTasks: [],
         notes: [],
         documents: [],
@@ -564,9 +570,15 @@ export function buildTaskenViewModel(snapshot = {}, { now, today } = {}) {
     const state = text(record.state) || "todo";
     const description = String(record.description || "")
       .replace(/\r\n?/g, "\n")
+      .replace(/^\s*\n/, "")
       .replace(/\s+$/, "");
-    const firstParagraph = oneLine(description.split(/\n\s*\n/)[0] || "");
+    const [head = "", ...rest] = description.split(/\n\s*\n/);
+    const firstParagraph = oneLine(head);
     const summary = firstParagraph ? truncate(firstParagraph, TASKEN_VIEW_SUMMARY_CHARS) : "";
+    // 本文に続けるのは、概要に出し切れなかった分だけ。最初の段落が概要に収まったら
+    // 2 段落目から、収まらず切ったら全文（同じ文を 2 度出さない）。
+    const remainder =
+      summary === firstParagraph ? rest.join("\n\n").replace(/^\s+/, "") : description;
     const facts = taskTimeFacts(record, schedule, task);
     const references = [...(referencesByTask.get(record.id)?.values() || [])].sort(
       (a, b) =>
@@ -609,8 +621,8 @@ export function buildTaskenViewModel(snapshot = {}, { now, today } = {}) {
       placeReminder: facts.placeReminder,
       references,
       summary,
-      // 説明が概要（最初の段落の 160 文字）に収まらないときだけ、全文を本文に続ける。
-      description: description && oneLine(description) !== summary ? description : "",
+      // 概要（最初の段落の 160 文字）に出し切れなかった説明。
+      description: remainder,
       checklist,
       attachments,
       progress,
