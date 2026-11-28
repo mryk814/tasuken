@@ -83,13 +83,29 @@ async function publishPacket(filePath, packet, pending) {
       await writeJsonAtomic(filePath, packet);
       return true;
     }
-    if (!isDeepStrictEqual(existing, packet)) {
-      throw new Error(
-        "送信済みの同期差分がローカル履歴と一致しません。同期フォルダを確認してください。",
-      );
+    if (isDeepStrictEqual(existing, packet)) return false;
+    // 移行（#751 PR 4）で中身を抜いた自端末の差分は、同じ差分のファイル（封筒が一致する物）に
+    // だけ上書きする。共有フォルダからも中身を消して縮めるため。封筒の違うファイルは今までどおり止める。
+    if (packet.retired === true && sameRetiredEnvelope(existing, packet)) {
+      await writeJsonAtomic(filePath, packet);
+      return true;
     }
+    throw new Error(
+      "送信済みの同期差分がローカル履歴と一致しません。同期フォルダを確認してください。",
+    );
   }
   return false;
+}
+
+/** 封筒（どの端末の何番目の差分で、どの記録の物か）が同じか。中身は比べない。 */
+function sameRetiredEnvelope(existing, packet) {
+  return (
+    Boolean(existing) &&
+    typeof existing === "object" &&
+    ["changeId", "deviceSequence", "deviceId", "entityType", "entityId"].every(
+      (field) => existing[field] === packet[field],
+    )
+  );
 }
 
 function codedError(message, code) {
