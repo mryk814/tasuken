@@ -241,6 +241,7 @@
         "tests/shared-folder-sync-relocation.test.mjs",
         "tests/tasken-root.test.mjs",
         "tests/tasken-view.test.mjs",
+        "tests/tasken-view-completed.test.mjs",
         "tests/tasken-view-snapshot.test.mjs",
         "tests/tasken-view-writer.test.mjs",
         "tests/task-notifications.test.mjs",

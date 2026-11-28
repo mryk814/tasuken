@@ -7,6 +7,7 @@
  * 形の決まり（#802 の Gemini 相談の結果、2026-11-29）:
  * - index.md は全体の地図：鮮度の印、Focus（期限切れ・7 日以内に期限・知らせあり）、
  *   Theme の一覧表、文書の一覧、完了の保管へのリンク（保管があるときだけ）。
+ * - completed/YYYY-MM.md は完了の保管（#852）：その月に完了した Task を Theme ごとに。
  * - 鮮度の印（source_as_of・generated_at・source_watermark・publisher_device）は
  *   index.md の front matter にだけ書く。ほかのファイルの front matter は、そのファイル
  *   の中身で決まる値（id・title・status・content_updated_at）だけにする。生成の時刻を
@@ -234,6 +235,51 @@ function renderDoc(model) {
   return finishFile(lines.join("\n"));
 }
 
+/**
+ * 完了の保管の 1 か月（completed/YYYY-MM.md、#852）。Theme ごとの見出しの下に、完了した
+ * Task を見出しとメタ行で並べる。Theme のファイルと docs/ へは結ぶ（どちらも時計に
+ * 依らず在る）。ほかの月への行き来は index から（隣の月を結ぶと、窓が動くたびに
+ * すべての月のファイルが書き換わるため）。
+ */
+function renderCompleted(model) {
+  const from = model.path;
+  const lines = [
+    fileFrontMatter(model.frontMatter),
+    "",
+    `# ${plain(model.frontMatter.title)}`,
+    "",
+    `${model.month} に完了した Task（${model.count} 件）。中止した Task は含みません。`,
+    "",
+    `[全体の地図（index）](${taskenViewRelativeHref(from, "index.md")})`,
+  ];
+  for (const group of model.groups) {
+    lines.push("", `## ${plain(group.title)}（${group.tasks.length}）`);
+    if (group.path) {
+      lines.push("", link("Theme のファイル", taskenViewRelativeHref(from, group.path)));
+    }
+    for (const task of group.tasks) {
+      lines.push("", `### ${plain(task.title)}`, `- ID: ${task.id} ／ 完了: ${task.completedAt}`);
+      if (task.note) lines.push(`- 完了メモ: ${unlinkRelative(task.note)}`);
+      if (task.summary) lines.push(`- 概要: ${unlinkRelative(task.summary)}`);
+      if (task.documents.length) {
+        const documents = task.documents.map((document) =>
+          document.path
+            ? link(document.title, taskenViewRelativeHref(from, document.path))
+            : `${plain(document.title)}（ID: ${document.id}）`,
+        );
+        lines.push(`- 文書: ${documents.join("、")}`);
+      }
+    }
+  }
+  if (model.omitted > 0) {
+    lines.push(
+      "",
+      `ほかに、この月の早い方に完了した ${model.omitted} 件は載せていません（Tasken 本体で見られます）。`,
+    );
+  }
+  return finishFile(lines.join("\n"));
+}
+
 /** +09:00 の ISO（YYYY-MM-DDTHH:mm:ss+09:00）を「YYYY-MM-DD HH:mm」にする。 */
 function displayTime(iso) {
   const match = String(iso || "").match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/);
@@ -291,7 +337,13 @@ function renderIndex(model, { generatedAt }) {
   }
   // 完了の保管（#852）は、保管のファイルがあるときだけ結ぶ（リンクを切らさない）。
   if (model.completedArchives.length) {
-    lines.push("", "## 完了の保管", "");
+    lines.push(
+      "",
+      "## 完了の保管",
+      "",
+      "当月と前 2 か月に完了した Task を、月ごとに置いています（中止は含みません）。",
+      "",
+    );
     for (const archive of model.completedArchives) {
       lines.push(
         `- ${link(archive.title || archive.path, archive.path)}${
@@ -314,6 +366,7 @@ export function renderTaskenViewMarkdown(models, { generatedAt = null } = {}) {
   for (const [relative, model] of models) {
     if (model.kind === "index") files.set(relative, renderIndex(model, { generatedAt }));
     else if (model.kind === "theme") files.set(relative, renderTheme(model));
+    else if (model.kind === "completed") files.set(relative, renderCompleted(model));
     else files.set(relative, renderDoc(model));
   }
   return files;

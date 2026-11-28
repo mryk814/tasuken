@@ -16,11 +16,21 @@
  *   AI の作業（agent_work_record）は Task に結ばないので入れない。
  * - Timeline（plan_node・schedule のうち Task に結ばない物）、来歴（change_event）、
  *   消した記録（deleted_at のある物・Tombstone）は入れない。
- * - 大きさは未完了の数に比例する（完了した Task は時間とともに増えるが、出さない）。
+ * - 大きさは未完了の数に比例する（完了した Task は時間とともに増えるので、Theme の
+ *   ファイルには出さない）。
+ * - 完了の保管（#852 [802U5]）：完了（done）した Task は Theme のファイルから外し、
+ *   completed/YYYY-MM.md に完了した月ごとに畳む。残すのは当月と前 2 か月（窓）だけで、
+ *   窓を出た月のファイルは射影から消える（書き手の出力なので、片付けで消す）。
+ *   月は completed_at（完了の日時）を +09:00 で読んで決める。completed_at の無い完了は
+ *   保管に入れない（updated_at で代えると、古い完了を触っただけで当月に入ってしまう）。
+ *   中止（cancelled）は入れない。保管は「何を終えたか」に答える場所で、中止を混ぜると
+ *   その答えがぼやけるため。1 か月に載せるのは新しい方から
+ *   TASKEN_VIEW_ARCHIVE_MONTH_LIMIT 件まで（それより古い分は数だけ書く）。
  *
  * 決定性：同じ DB の状態からは、時計が違っても同じモデルになる。例外は index の
- * Focus（期限切れ・7 日以内・知らせ）だけで、これは「今日」の日付で区切る。
- * Theme と docs のモデルは時計に依らない（期限切れの印などを Theme の側に書かない）。
+ * Focus（期限切れ・7 日以内・知らせ）と、完了の保管の窓（どの月のファイルがあるか）
+ * だけで、これは「今日」の日付で区切る。保管の各月のファイルの中身・Theme と docs の
+ * モデルは時計に依らない（期限切れの印や保管へのリンクを Theme の側に書かない）。
  */
 
 import {
@@ -51,7 +61,31 @@ export const TASKEN_VIEW_SUMMARY_CHARS = 160;
 /** index の Focus の「近い期限」の幅（今日から何日先まで）。 */
 export const TASKEN_VIEW_DUE_SOON_DAYS = 7;
 
+/** 完了の保管に残す月の数（当月を含む。当月＋前 2 か月）。 */
+export const TASKEN_VIEW_ARCHIVE_MONTHS = 3;
+/**
+ * 完了の保管の 1 か月のファイルに載せる Task の上限。繰り返しの Task が多い月でも
+ * ファイルを数百 KB に収める（1 件はメタ行と概要・完了メモで数百バイト）。
+ */
+export const TASKEN_VIEW_ARCHIVE_MONTH_LIMIT = 300;
+/** 完了メモを載せる長さ。 */
+export const TASKEN_VIEW_COMPLETION_NOTE_CHARS = 200;
+/** 完了の保管の置き場。 */
+export const TASKEN_VIEW_COMPLETED_FOLDER = "completed";
+
 export const TASKEN_VIEW_INDEX_FILE = "index.md";
+
+/** 完了の保管のファイルの名前（completed/YYYY-MM.md）。 */
+export function taskenViewCompletedPath(month) {
+  return `${TASKEN_VIEW_COMPLETED_FOLDER}/${month}.md`;
+}
+
+/** YYYY-MM-DD から months か月ずらした月（YYYY-MM）。 */
+function shiftMonth(dateString, months) {
+  const [year, month] = dateString.split("-").map(Number);
+  const total = year * 12 + (month - 1) + months;
+  return `${String(Math.floor(total / 12)).padStart(4, "0")}-${pad2((total % 12) + 1)}`;
+}
 
 const STATE_LABELS = {
   todo: "未着手",
@@ -335,6 +369,24 @@ function taskTimeFacts(record, schedule, { startDate, endDate }) {
   return facts;
 }
 
+/**
+ * Task の説明を、概要（最初の段落の 160 文字）と、概要に出し切れなかった残りに分ける。
+ * 本文に続けるのは、概要に出し切れなかった分だけ。最初の段落が概要に収まったら
+ * 2 段落目から、収まらず切ったら全文（同じ文を 2 度出さない）。
+ */
+function descriptionParts(record) {
+  const description = String(record.description || "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/^\s*\n/, "")
+    .replace(/\s+$/, "");
+  const [head = "", ...rest] = description.split(/\n\s*\n/);
+  const firstParagraph = oneLine(head);
+  const summary = firstParagraph ? truncate(firstParagraph, TASKEN_VIEW_SUMMARY_CHARS) : "";
+  const remainder =
+    summary === firstParagraph ? rest.join("\n\n").replace(/^\s+/, "") : description;
+  return { summary, remainder };
+}
+
 /** Work Receipt の新しい順（reportedAt 降順 → version 降順 → ID 昇順。workReceiptSelection と同じ）。 */
 function compareLatestReceipts(a, b) {
   const aMs = taskenViewInstantOf(a.reported_at) ?? 0;
@@ -404,17 +456,18 @@ export function buildTaskenViewModel(snapshot = {}, { now, today } = {}) {
     const owner = document.task_id ? allTaskById.get(document.task_id) : undefined;
     bucketFor(text(document.theme_id) || (owner ? themeIdOf(owner) : "")).documents.push(document);
   }
+  const compareBuckets = (a, b) => {
+    if (!a.theme && b.theme) return 1;
+    if (a.theme && !b.theme) return -1;
+    return (
+      compareText(a.code || "￿", b.code || "￿") ||
+      compareText(a.title, b.title) ||
+      compareText(a.key, b.key)
+    );
+  };
   const orderedBuckets = [...buckets.values()]
     .filter((bucket) => bucket.theme || hasContent(bucket))
-    .sort((a, b) => {
-      if (!a.theme && b.theme) return 1;
-      if (a.theme && !b.theme) return -1;
-      return (
-        compareText(a.code || "￿", b.code || "￿") ||
-        compareText(a.title, b.title) ||
-        compareText(a.key, b.key)
-      );
-    });
+    .sort(compareBuckets);
   function hasContent(bucket) {
     return (
       bucket.allTasks.some((task) => isIncompleteState(text(task.state) || "todo")) ||
@@ -574,17 +627,7 @@ export function buildTaskenViewModel(snapshot = {}, { now, today } = {}) {
   function taskModel(task, visited) {
     const { record, schedule } = task;
     const state = text(record.state) || "todo";
-    const description = String(record.description || "")
-      .replace(/\r\n?/g, "\n")
-      .replace(/^\s*\n/, "")
-      .replace(/\s+$/, "");
-    const [head = "", ...rest] = description.split(/\n\s*\n/);
-    const firstParagraph = oneLine(head);
-    const summary = firstParagraph ? truncate(firstParagraph, TASKEN_VIEW_SUMMARY_CHARS) : "";
-    // 本文に続けるのは、概要に出し切れなかった分だけ。最初の段落が概要に収まったら
-    // 2 段落目から、収まらず切ったら全文（同じ文を 2 度出さない）。
-    const remainder =
-      summary === firstParagraph ? rest.join("\n\n").replace(/^\s+/, "") : description;
+    const { summary, remainder } = descriptionParts(record);
     const facts = taskTimeFacts(record, schedule, task);
     const references = [...(referencesByTask.get(record.id)?.values() || [])].sort(
       (a, b) =>
@@ -803,6 +846,16 @@ export function buildTaskenViewModel(snapshot = {}, { now, today } = {}) {
   }
   docModels.sort((a, b) => compareText(a.path, b.path));
 
+  // 完了の保管（#852）。窓（当月＋前 2 か月）だけが時計に依る。各月の中身は時計に依らない。
+  const archiveModels = buildCompletedArchives({
+    buckets: [...buckets.values()].sort(compareBuckets),
+    visiblePaths: new Set(orderedBuckets.map(themePathOf)),
+    themePathOf,
+    documents,
+    docPaths,
+    firstMonth: shiftMonth(day, 1 - TASKEN_VIEW_ARCHIVE_MONTHS),
+  });
+
   // index の Focus（日付で区切る。ここだけが時計に依る）。
   const soonEnd = addDays(day, TASKEN_VIEW_DUE_SOON_DAYS);
   const focusEntry = ({ task, path, themeTitle }, extra) => ({
@@ -857,16 +910,116 @@ export function buildTaskenViewModel(snapshot = {}, { now, today } = {}) {
       path: doc.path,
       themeTitle: doc.themeTitle,
     })),
-    // 完了の月ごとの保管（completed/YYYY-MM.md）は #852 が足す。在るときだけ index から結ぶ。
-    completedArchives: Array.isArray(snapshot.completedArchives) ? snapshot.completedArchives : [],
+    // 完了の保管（completed/YYYY-MM.md）。出すファイルだけを、新しい月から結ぶ。
+    completedArchives: archiveModels.map((archive) => ({
+      path: archive.path,
+      title: archive.month,
+      count: archive.count,
+    })),
   });
 
-  // 並び：index → themes → docs。
+  // 並び：index → themes → docs → completed（新しい月から）。
   const ordered = new Map();
   ordered.set(TASKEN_VIEW_INDEX_FILE, models.get(TASKEN_VIEW_INDEX_FILE));
   for (const [path, model] of models) if (model.kind === "theme") ordered.set(path, model);
   for (const doc of docModels) ordered.set(doc.path, doc);
+  for (const archive of archiveModels) ordered.set(archive.path, archive);
   return ordered;
+}
+
+/**
+ * 完了の保管の内容モデル（#852）。月（completed_at を +09:00 で読んだ YYYY-MM）が
+ * firstMonth 以降の完了（done）の Task を、月ごとの 1 ファイルに畳む。
+ * - 窓の上の端は切らない（別の端末の時計が進んでいて、completed_at が来月になって
+ *   いても落とさない）。
+ * - 月の中は Theme ごと（index の Theme の並び。Theme なし・個人業務は最後）、
+ *   Theme の中は完了の新しい順（同じ時刻は ID の順）。
+ * - 載せるのは月の中で完了の新しい方から TASKEN_VIEW_ARCHIVE_MONTH_LIMIT 件まで。
+ * - content_updated_at は載せた Task の updated_at の最大。Theme の見出しと文書への
+ *   リンクは題名しか出さないので、Theme と文書の記録は数えない（Theme の状態を
+ *   変えただけで保管まで書き換えないため。docs/ へのリンクと同じ扱い）。
+ */
+function buildCompletedArchives({
+  buckets,
+  visiblePaths,
+  themePathOf,
+  documents,
+  docPaths,
+  firstMonth,
+}) {
+  const documentsByTask = new Map();
+  for (const document of documents) {
+    const taskId = text(document.task_id);
+    if (!taskId) continue;
+    if (!documentsByTask.has(taskId)) documentsByTask.set(taskId, []);
+    documentsByTask.get(taskId).push(document);
+  }
+  const bucketRank = new Map(buckets.map((bucket, index) => [bucket, index]));
+  const byMonth = new Map();
+  for (const bucket of buckets) {
+    for (const record of bucket.allTasks) {
+      if (text(record.state) !== "done") continue;
+      const completedMs = taskenViewInstantOf(record.completed_at);
+      if (completedMs === null) continue;
+      const month = taskenViewDateOf(completedMs).slice(0, 7);
+      if (month < firstMonth) continue;
+      if (!byMonth.has(month)) byMonth.set(month, []);
+      byMonth.get(month).push({ record, bucket, completedMs });
+    }
+  }
+  const newestFirst = (a, b) =>
+    b.completedMs - a.completedMs || compareText(String(a.record.id), String(b.record.id));
+  return [...byMonth.keys()]
+    .sort()
+    .reverse()
+    .map((month) => {
+      const all = byMonth.get(month).sort(newestFirst);
+      const listed = all.slice(0, TASKEN_VIEW_ARCHIVE_MONTH_LIMIT);
+      const groups = new Map();
+      for (const entry of listed) {
+        if (!groups.has(entry.bucket)) groups.set(entry.bucket, []);
+        groups.get(entry.bucket).push(entry);
+      }
+      const path = taskenViewCompletedPath(month);
+      return {
+        kind: "completed",
+        path,
+        month,
+        frontMatter: {
+          id: `completed-${month}`,
+          title: `${month} に完了した Task`,
+          status: null,
+          content_updated_at: maxIso(listed.map((entry) => entry.record)),
+        },
+        count: all.length,
+        omitted: all.length - listed.length,
+        groups: [...groups.entries()]
+          .sort(([a], [b]) => bucketRank.get(a) - bucketRank.get(b))
+          .map(([bucket, entries]) => {
+            const themePath = themePathOf(bucket);
+            return {
+              id: bucket.theme ? String(bucket.theme.id) : "inbox",
+              title: bucket.heading,
+              // Theme なしの置き場は、未完了などが無ければファイルが無い（結ばない）。
+              path: visiblePaths.has(themePath) ? themePath : null,
+              tasks: entries.sort(newestFirst).map(({ record, completedMs }) => ({
+                id: String(record.id),
+                title: oneLine(record.title) || "（無題）",
+                completedAt: taskenViewDateTimeOf(completedMs),
+                note: truncate(oneLine(record.completion_note), TASKEN_VIEW_COMPLETION_NOTE_CHARS),
+                summary: descriptionParts(record).summary,
+                documents: (documentsByTask.get(String(record.id)) || [])
+                  .map((document) => ({
+                    id: String(document.id),
+                    title: oneLine(document.title) || "（無題）",
+                    path: docPaths.get(`document:${document.id}`) || null,
+                  }))
+                  .sort((a, b) => compareText(a.title, b.title) || compareText(a.id, b.id)),
+              })),
+            };
+          }),
+      };
+    });
 }
 
 /**

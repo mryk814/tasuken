@@ -6,6 +6,7 @@ import {
   classifyTaskenViewFiles,
   conflictCopyMatcher,
   evacuationTarget,
+  isCompletedArchiveName,
   isOsFile,
   isWriterTemporary,
   oldLayoutMatcher,
@@ -125,4 +126,33 @@ test("#850 退避の行き先は、同じ名前があれば上書きせずに番
     path.join(root, "themes", "メモ (3).md"),
   );
   assert.equal(evacuationTarget(root, "a.txt", exists), path.join(root, "a.txt"));
+});
+
+test("#852 完了の保管の名前（completed/YYYY-MM.md）は書き手の出力として消し、ほかは退避する", () => {
+  for (const relative of ["completed/2026-05.md", "COMPLETED/2025-12.MD"]) {
+    assert.ok(isCompletedArchiveName(relative), relative);
+  }
+  for (const relative of [
+    "completed/2026-5.md",
+    "completed/まとめ.md",
+    "completed/2026-05.txt",
+    "completed/2026/05.md",
+    "themes/2026-05.md",
+    "2026-05.md",
+  ]) {
+    assert.ok(!isCompletedArchiveName(relative), relative);
+  }
+  const result = classifyTaskenViewFiles({
+    files: [
+      "index.md",
+      "completed/2026-11.md",
+      "completed/2026-05.md",
+      "completed/本人のまとめ.md",
+    ],
+    expected: ["index.md", "completed/2026-11.md"],
+    ledgerNames: [],
+    isOldLayout: oldLayoutMatcher([]),
+  });
+  assert.deepEqual(result.remove, ["completed/2026-05.md"]);
+  assert.deepEqual(result.move, ["completed/本人のまとめ.md"]);
 });
