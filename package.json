@@ -117,6 +117,13 @@
         "to": "mcp"
       },
       {
+        "from": "tools/git-worklog",
+        "to": "git-worklog",
+        "filter": [
+          "*.mjs"
+        ]
+      },
+      {
         "from": "node_modules/@fontsource-variable/nunito/LICENSE",
         "to": "licenses/Nunito-OFL-1.1.txt"
       },
