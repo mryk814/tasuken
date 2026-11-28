@@ -2298,7 +2298,8 @@ async function startDesktopApp(): Promise<void> {
         get: (type, id, includeDeleted) =>
           exportRepository.get(type, id, includeDeleted) as Record<string, unknown> | null,
         agentSessionRetirementTargets: () => exportRepository.agentSessionRetirementTargets(),
-        foldAgentSessions: (records) => exportRepository.foldAgentSessions(records),
+        foldAgentSessions: (records, targets) =>
+          exportRepository.foldAgentSessions(records, targets),
         readRetiredExportMark: (name) => exportRepository.readRetiredExportMark(name),
         markRetiredExportDone: (name, value) => exportRepository.markRetiredExportDone(name, value),
       };

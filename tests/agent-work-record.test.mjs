@@ -17,6 +17,7 @@ import { TaskenCoreClient } from "../src/main/mcp/taskenCoreClient.mjs";
 import { TASKEN_CORE_PROPOSE_AGENT_SESSION_CAPABILITY } from "../src/shared/contracts/core/public.mjs";
 import { proposeAgentSessionResponseSchema } from "../src/shared/contracts/task/public.ts";
 import { WorkspaceDatabase } from "../src/main/repositories/workspaceRepository.mjs";
+import { derivedRootRevisionId } from "../src/main/repositories/derivedRecords.mjs";
 import { SharedFolderSyncService } from "../src/main/services/sharedFolderSync.mjs";
 import { nodeExecPath } from "./helpers/childProcessNode.mjs";
 
@@ -33,7 +34,7 @@ await build({
     export { startTaskenMcpHttpServer } from "./src/main/mcp/httpServer.mjs";
     export { createTaskenCore } from "./src/main/infrastructure/sqlite/public.ts";
     export { AgentWorkRecordService, planAgentWorkRange } from "./src/main/core/public.ts";
-    export { planAgentSessionFold, foldedRecordRevisionId } from "./src/main/services/agentSessionFold.ts";
+    export { planAgentSessionFold } from "./src/main/services/agentSessionFold.ts";
   `,
     resolveDir: process.cwd(),
   },
@@ -54,7 +55,6 @@ const {
   AgentWorkRecordService,
   planAgentWorkRange,
   planAgentSessionFold,
-  foldedRecordRevisionId,
 } = await import(pathToFileURL(path.join(bundles, "core.mjs")));
 
 const TYPE = "agent_work_record";
@@ -507,10 +507,13 @@ test("同期: 空の差分（retired）を受けても止まらず、連番が�
 // --- 移行（PR 4）で畳む時の同期の約束。PR 1 では模した畳み方で先に確かめ、PR 4 で本物の移行
 // （services/agentSessionFold.ts の計画と WorkspaceDatabase.foldAgentSessions）に置き換えた。
 
-/** 元の会話の ID だけから決まる UUID。端末や時刻を混ぜない。PR 1 で決めた値を本物と比べる。 */
-function foldedRevisionId(recordId) {
-  const hash = createHash("sha256").update(`agent-work-fold-v1\0${recordId}`).digest("hex");
-  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+/**
+ * 畳んだ記録の最初の版の ID。ID と中身（消した印を含む。端末の device_id は除く）から決まる。
+ * PR 1 では会話の ID だけから決めていたが、2 台が違う中身に畳むと、同じ版の ID の下で中身が
+ * 食い違ったまま重複として黙って落ちる。中身から決め、違えば競合にする（待ちを写した Task と同じ）。
+ */
+function foldedRevisionId(db, id) {
+  return derivedRootRevisionId(TYPE, db.get(TYPE, id, true));
 }
 
 /** 畳んだ記録の中身。元の会話だけから決まる。 */
@@ -540,9 +543,21 @@ function foldedRecord(id) {
   };
 }
 
-test("同期（畳む約束）: 版の ID の決め方は、PR 1 で決めた値のまま", () => {
-  for (const id of ["rec-1", "6f1c2a7e-0000-4000-8000-000000000001"])
-    assert.equal(foldedRecordRevisionId(id), foldedRevisionId(id));
+test("同期（畳む約束）: 版の ID は中身から決まる。端末が違っても同じ中身なら同じ、中身が違えば違う", () => {
+  const base = { ...foldedRecord("rec-1"), created_at: "2026-11-01T09:00:00.000Z", version: 1 };
+  assert.equal(
+    derivedRootRevisionId(TYPE, { ...base, device_id: "a" }),
+    derivedRootRevisionId(TYPE, { ...base, device_id: "b" }),
+  );
+  for (const changed of [
+    { deleted_at: "2026-11-02T00:00:00.000Z" },
+    { theme_ids: ["theme-x"] },
+    { id: "rec-2" },
+  ])
+    assert.notEqual(
+      derivedRootRevisionId(TYPE, { ...base, ...changed }),
+      derivedRootRevisionId(TYPE, base),
+    );
 });
 
 /** 古い会話を 1 件置く。畳むと foldedRecord(id)（依頼だけ足した物）と同じ中身の記録になる。 */
@@ -597,7 +612,8 @@ test("同期（畳む約束）: 2 台がそれぞれ畳んでから同期する�
     assert.equal(device.sync.status().state, "idle");
     assert.equal(device.db.list(TYPE, true).length, ids.length);
     assert.equal(device.db.list("agent_session", true).length, 0);
-    for (const id of ids) assert.equal(device.db.syncHead(TYPE, id), foldedRevisionId(id));
+    for (const id of ids)
+      assert.equal(device.db.syncHead(TYPE, id), foldedRevisionId(env.first.db, id));
   }
   // 同期の後に、差分が勝手に増えていない（中継の出し直しなどが起きていない）。
   assert.equal(outbox(env.first.db), firstOutbox);
@@ -611,7 +627,7 @@ test("同期（畳む約束）: 片方だけ畳んでも止まらず、後から
   assert.equal(fold(env.first.db), 1);
   await settle(env.first.sync, env.second.sync);
   assert.equal(env.second.db.get(TYPE, "rec-1").summary, "folded rec-1");
-  assert.equal(env.second.db.syncHead(TYPE, "rec-1"), foldedRevisionId("rec-1"));
+  assert.equal(env.second.db.syncHead(TYPE, "rec-1"), foldedRevisionId(env.first.db, "rec-1"));
   // 空の差分は受け手の会話を消さない。後から畳む側は、届いた記録を飛ばして会話だけを退かせる。
   assert.ok(env.second.db.get("agent_session", "rec-1"));
   const before = outbox(env.second.db);
@@ -646,7 +662,40 @@ test("同期（畳む約束）: 2 台が畳んだ後に空の 3 台目が参加�
     assert.equal(device.db.syncConflictCount(), 0);
     assert.equal(device.sync.status().state, "idle");
   }
-  assert.equal(third.db.syncHead(TYPE, "rec-1"), foldedRevisionId("rec-1"));
+  assert.equal(third.db.syncHead(TYPE, "rec-1"), foldedRevisionId(env.first.db, "rec-1"));
+});
+
+test("同期（畳む約束）: 2 台が違う中身に畳むと、黙って片方を落とさず競合になり、本人が選べる", async (t) => {
+  const env = await joined(t, ["first", "second"]);
+  seedSession(env.first.db, "rec-1");
+  await settle(env.first.sync, env.second.sync);
+  // 片方にだけ届いた変更（ここでは会話を消した）がある状態で、2 台がそれぞれ畳む。
+  env.second.db.remove("agent_session", "rec-1");
+  assert.equal(fold(env.first.db), 1);
+  assert.equal(fold(env.second.db), 1);
+  assert.notEqual(env.first.db.syncHead(TYPE, "rec-1"), env.second.db.syncHead(TYPE, "rec-1"));
+  await settle(env.first.sync, env.second.sync);
+  const conflicts = [env.first, env.second].flatMap((device) =>
+    device.db.listSyncConflicts().map((conflict) => ({ device, conflict })),
+  );
+  assert.ok(conflicts.length > 0);
+  for (const { conflict } of conflicts) {
+    assert.equal(conflict.entityType, TYPE);
+    assert.equal(conflict.entityId, "rec-1");
+  }
+  // 競合の解決（設定の画面の「こちらを残す」と同じ入口）が、AI の作業の記録でも通る。
+  const { device, conflict } = conflicts[0];
+  device.db.resolveSyncConflict(conflict.id, "incoming");
+  await settle(env.first.sync, env.second.sync);
+  for (const each of [env.first, env.second]) {
+    assert.equal(each.db.syncConflictCount(), 0);
+    assert.equal(each.sync.status().state, "idle");
+  }
+  assert.equal(env.first.db.syncHead(TYPE, "rec-1"), env.second.db.syncHead(TYPE, "rec-1"));
+  assert.equal(
+    Boolean(env.first.db.get(TYPE, "rec-1", true).deleted_at),
+    Boolean(env.second.db.get(TYPE, "rec-1", true).deleted_at),
+  );
 });
 
 test("同期（畳む約束）の対照: 版の ID を決めずに 2 台がふつうに保存すると、競合になる", async (t) => {

@@ -235,9 +235,10 @@ export class AgentWorkspaceQueryService {
       : [];
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const now = new Date().toISOString();
-    // 古い会話と新しい記録を、同じカードの形で読む（#751）。
+    // 古い会話と新しい記録を、同じカードの形で読む（#751）。消した記録も渡す（並べないが、
+    // 移行で畳んだ後に本人が消した記録と同じ ID の古い会話を隠す。NAS の replica は会話を持ち続ける）。
     const work = listAgentWorkCards({
-      records: this.readPort.listAgentWorkRecords(false),
+      records: this.readPort.listAgentWorkRecords(true),
       sessions: this.readPort.listAgentSessions(false),
       references: this.readPort.listReferences(false),
       working_copies: this.readPort.listWorkingCopies(false),
