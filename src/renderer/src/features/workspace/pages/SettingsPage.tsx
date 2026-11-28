@@ -1510,10 +1510,10 @@ export function SettingsPage({
                   <ul>
                     {viewStatus.cleanup.map((entry) => (
                       <li key={entry.path}>
+                        <span className="tasken-root-label">
+                          {entry.action === "remove" ? "消す（生成物）" : "Inbox へ退避"}
+                        </span>
                         <span className="mono-value">{entry.path}</span>
-                        {entry.action === "remove"
-                          ? "（生成物なので消す）"
-                          : "（Inbox/View から退避 へ移す）"}
                       </li>
                     ))}
                   </ul>
@@ -1525,8 +1525,8 @@ export function SettingsPage({
                   <ul>
                     {viewStatus.recentlyMoved.slice(0, 20).map((entry) => (
                       <li key={`${entry.at}:${entry.from}`}>
-                        <span className="mono-value">{entry.from}</span> →{" "}
-                        <span className="mono-value">{entry.to}</span>
+                        <span className="mono-value">{entry.from}</span>
+                        <span className="mono-value">→ {entry.to}</span>
                       </li>
                     ))}
                   </ul>
