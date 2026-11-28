@@ -259,7 +259,8 @@ const api: ResearchDeskApi = {
   taskenView: {
     status: () => ipcRenderer.invoke(IPC.taskenViewStatus),
     takeOver: () => ipcRenderer.invoke(IPC.taskenViewTakeOver),
-    rebuild: () => ipcRenderer.invoke(IPC.taskenViewRebuild),
+    rebuild: (options?: { overrideNewer?: boolean }) =>
+      ipcRenderer.invoke(IPC.taskenViewRebuild, options),
   },
   gitWorklog: {
     read: () => ipcRenderer.invoke(IPC.gitWorklogRead),

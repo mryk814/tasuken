@@ -507,6 +507,13 @@ export interface TaskenViewStatus {
   evacuationDirectory: string;
   /** 最近退避したファイル（to は root からの相対）。新しい順。 */
   recentlyMoved: Array<{ from: string; to: string; at: string }>;
+  /** 今の View を最後に書いた端末（index.md の publisher_device、#851）。無い・読めなければ空。 */
+  publisherDeviceId: string;
+  /**
+   * この起動での最後の書き出し。status は written / unchanged のほか、
+   * foreign-newer（別の端末がより新しい到達点で書いていたので止めた、#851）・
+   * index-unreadable（index.md を読めないので止めた）・other-writer・not-enabled など。
+   */
   lastRun: {
     at: string;
     reason: string;
@@ -515,9 +522,18 @@ export interface TaskenViewStatus {
     deleted: number;
     moved?: number;
     failures?: number;
+    /** 書き手でない端末からの補い（今すぐ書き出す）。 */
+    standIn?: boolean;
     viewLinked?: boolean;
+    blockedBy?: TaskenViewBlockedBy;
     error?: string;
   } | null;
+}
+
+/** フェイルセーフで止めた相手（#851）。ahead は相手の連番がこちらより進んでいる端末。 */
+export interface TaskenViewBlockedBy {
+  publisherDevice: string;
+  ahead: Array<{ deviceId: string; theirs: number; ours: number }>;
 }
 
 /** View の生成 1 回の結果（引き継ぎ・作り直しの応答）。 */
@@ -529,6 +545,7 @@ export interface TaskenViewRunResult {
   /** 片付けで消せなかった・移せなかったファイル（作り直しは止めない）。 */
   failures: Array<{ path: string; action: string; error: string }>;
   viewLinked?: boolean;
+  blockedBy?: TaskenViewBlockedBy;
   error?: string;
 }
 
@@ -1030,7 +1047,8 @@ export interface ResearchDeskApi {
   taskenView: {
     status(): Promise<TaskenViewStatus>;
     takeOver(): Promise<TaskenViewRunResult>;
-    rebuild(): Promise<TaskenViewRunResult>;
+    /** overrideNewer は、本人が「上書きする」を選んだときだけ（index.md のフェイルセーフを飛ばす）。 */
+    rebuild(options?: { overrideNewer?: boolean }): Promise<TaskenViewRunResult>;
   };
   /** git 作業ログ（#835）。読むのは今ある射影、更新は裏で走り、終わると onChanged が呼ばれる。 */
   gitWorklog: {
