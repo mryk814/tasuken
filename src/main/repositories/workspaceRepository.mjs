@@ -2941,6 +2941,22 @@ export class WorkspaceDatabase {
     })();
   }
 
+  /** 台帳の未確定の数（全端末の差分。引っ越しの前に本体が確定し切ったかを見る。#843）。 */
+  syncPendingConfirmationCount() {
+    return Number(
+      this.db.prepare("SELECT COUNT(*) AS count FROM sync_op_ledger WHERE seq IS NULL").get()
+        ?.count || 0,
+    );
+  }
+
+  /** ある世代で振った確定の連番の最大（無ければ 0）。 */
+  syncEpochMaxSeq(epoch) {
+    return Number(
+      this.db.prepare("SELECT MAX(seq) AS seq FROM sync_op_ledger WHERE epoch = ?").get(epoch)
+        ?.seq || 0,
+    );
+  }
+
   /** 本体の手元で、競合の候補として確定を保留している差分の数（#842）。 */
   syncHeldForConflictCount() {
     return Number(

@@ -2154,6 +2154,9 @@ async function startDesktopApp(): Promise<void> {
       onWorkspaceAdopted: (previousWorkspaceId: string, workspaceId: string) =>
         taskenRoot.workspaceAdopted(previousWorkspaceId, workspaceId),
       onDesignationChanged: () => taskenView.designationChanged(),
+      // 本体の引っ越し（#843）の前の控え。自動の控えと同じ保存先に別名で作る（世代の入れ替えに入らない）。
+      backupBeforeHandover: async () =>
+        (await automaticSnapshotBackup?.createHandoverCopy()) ?? null,
     },
   );
   // Feedの外部リンクPreview。派生キャッシュなので正本DBには触れず、

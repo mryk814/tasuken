@@ -76,8 +76,10 @@ export type AutomaticSnapshotTrigger = "startup" | "manual";
 
 /** 切った機能の記録を写す前の控え（#755 束7）。自動の控えの名前と違うので、世代の入れ替えに入らない。 */
 const RETIREMENT_BACKUP_PREFIX = "tasken-retirement-";
-const RETIREMENT_BACKUP_TEMPORARY_PATTERN =
-  /^\.tasken-retirement-\d{8}T\d{9}Z-[0-9a-f]{8}\.sqlite\.tmp(?:-journal|-wal|-shm)?$/;
+/** 本体の引っ越し（#843）の前の控え。同じく世代の入れ替えに入らない。 */
+const HANDOVER_BACKUP_PREFIX = "tasken-handover-";
+const SIDE_BACKUP_TEMPORARY_PATTERN =
+  /^\.tasken-(?:retirement|handover)-\d{8}T\d{9}Z-[0-9a-f]{8}\.sqlite\.tmp(?:-journal|-wal|-shm)?$/;
 
 function boundedGenerations(value: unknown): number {
   const number = Number(value);
@@ -221,27 +223,48 @@ export class AutomaticSnapshotBackupService {
    * 動いている自動の控えがあれば、終わるのを待ってから作る（同時に 2 つの写しを作らない）。
    */
   createRetirementCopy(): Promise<string | null> {
+    return this.createSideCopy(RETIREMENT_BACKUP_PREFIX, "切った機能の記録を写す前の控え", false);
+  }
+
+  /**
+   * 本体の引っ越し（#843）の前の控え。自動の控えと同じ保存先に tasken-handover-*.sqlite で作る。
+   * 記録が空でも作る（引っ越しの前の状態を必ず残す）。作れなければ null（引っ越しを止める）。
+   */
+  createHandoverCopy(): Promise<string | null> {
+    return this.createSideCopy(HANDOVER_BACKUP_PREFIX, "本体の引っ越しの前の控え", true);
+  }
+
+  /** 世代の入れ替えに入らない別名の控え。同時に 2 つの写しを作らない。 */
+  private createSideCopy(
+    prefix: string,
+    label: string,
+    evenIfEmpty: boolean,
+  ): Promise<string | null> {
     if (this.retirementCopy) return this.retirementCopy;
-    this.retirementCopy = this.createRetirementCopyOnce().finally(() => {
+    this.retirementCopy = this.createSideCopyOnce(prefix, label, evenIfEmpty).finally(() => {
       this.retirementCopy = null;
     });
     return this.retirementCopy;
   }
 
-  private async createRetirementCopyOnce(): Promise<string | null> {
+  private async createSideCopyOnce(
+    prefix: string,
+    label: string,
+    evenIfEmpty: boolean,
+  ): Promise<string | null> {
     await this.running?.catch(() => undefined);
-    if (this.closed || this.database.userEntityCount() === 0) return null;
+    if (this.closed || (!evenIfEmpty && this.database.userEntityCount() === 0)) return null;
     let temporaryPath = "";
     try {
       const directory = this.location().path;
       fs.mkdirSync(directory, { recursive: true });
       for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-        if (entry.isFile() && RETIREMENT_BACKUP_TEMPORARY_PATTERN.test(entry.name))
+        if (entry.isFile() && SIDE_BACKUP_TEMPORARY_PATTERN.test(entry.name))
           this.removeTemporaryFile(
             path.join(directory, entry.name.replace(/(-journal|-wal|-shm)$/, "")),
           );
       }
-      const fileName = `${RETIREMENT_BACKUP_PREFIX}${timestamp(this.now())}-${crypto.randomUUID().slice(0, 8)}.sqlite`;
+      const fileName = `${prefix}${timestamp(this.now())}-${crypto.randomUUID().slice(0, 8)}.sqlite`;
       const finalPath = path.join(directory, fileName);
       temporaryPath = path.join(directory, `.${fileName}.tmp`);
       await this.database.backupTo(temporaryPath, () => this.closed);
@@ -250,12 +273,11 @@ export class AutomaticSnapshotBackupService {
       if (this.database.inspectBackup(temporaryPath).entityCount !== liveCount)
         throw new Error("控えの確認でEntity件数が一致しませんでした。");
       fs.renameSync(temporaryPath, finalPath);
-      this.log("info", "切った機能の記録を写す前の控えを作成した");
+      this.log("info", `${label}を作成した`);
       return finalPath;
     } catch (error) {
       if (temporaryPath) this.removeTemporaryFile(temporaryPath);
-      if (!(error instanceof BackupCancelledError))
-        this.log("error", "切った機能の記録を写す前の控えに失敗した", error);
+      if (!(error instanceof BackupCancelledError)) this.log("error", `${label}に失敗した`, error);
       return null;
     }
   }

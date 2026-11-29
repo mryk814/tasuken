@@ -722,6 +722,10 @@ export function registerIpc(
   ipcMain.handle(IPC.sharedSyncNow, () => sharedSync.syncNow());
   ipcMain.handle(IPC.sharedSyncRepublish, () => sharedSync.republishMissing());
   ipcMain.handle(IPC.sharedSyncRelocate, () => sharedSync.relocateSyncFolder());
+  ipcMain.handle(IPC.sharedSyncHandover, (_event, force) =>
+    sharedSync.requestPrimaryHandover({ force: force === true }),
+  );
+  ipcMain.handle(IPC.sharedSyncCancelHandover, () => sharedSync.cancelPrimaryHandover());
   ipcMain.handle(IPC.sharedSyncResolve, (_event, conflictId, choice) =>
     sharedSync.resolveConflict(requireId(conflictId), choice === "incoming" ? "incoming" : "local"),
   );

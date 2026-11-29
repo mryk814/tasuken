@@ -20,6 +20,17 @@ import {
 } from "./primaryDesignation.mjs";
 import { peerSyncRuntimeProfile, syncRuntimeProfile } from "./syncRuntime.mjs";
 import { connectionFreshness } from "../../shared/connectionFreshness.mjs";
+import {
+  HANDOVER_READY_FILE,
+  HANDOVER_REQUEST_FILE,
+  copySyncControlFiles,
+  readHandoverReady,
+  readHandoverRequest,
+  removeHandoverReady,
+  removeHandoverRequest,
+  writeHandoverReady,
+  writeHandoverRequest,
+} from "./primaryHandover.mjs";
 
 const MANIFEST_FILE = "tasken-sync.json";
 const DEVICE_DIRECTORY = "devices";
@@ -231,6 +242,15 @@ export class SharedFolderSyncService {
     this.onWorkspaceAdopted =
       typeof options.onWorkspaceAdopted === "function" ? options.onWorkspaceAdopted : () => {};
     // 信じてよい本体の指定先が変わった後に呼ぶ（#838）。
+    // 本体の引っ越し（#843）の前の控えを作る。作った控えのファイルの場所、作れなければ null を返す。
+    // 無い（渡されていない）時は引っ越しをしない（控えなしで本体を動かさない）。
+    this.backupBeforeHandover =
+      typeof options.backupBeforeHandover === "function" ? options.backupBeforeHandover : null;
+    // 引っ越しの受け渡しの今の様子（同期の回の始めに読み直す派生の値）。
+    this.handoverRequest = null;
+    this.handoverFrozen = false;
+    this.handoverWaiting = null;
+    this.handoverError = null;
     this.onDesignationChanged =
       typeof options.onDesignationChanged === "function" ? options.onDesignationChanged : () => {};
     this.repository = repository;
@@ -340,6 +360,221 @@ export class SharedFolderSyncService {
     const lastSeenAt = at ?? new Date(this.primaryWatchedSince).toISOString();
     const freshness = connectionFreshness({ kind: "device", primary: true, lastSeenAt, now });
     return { primaryOffline: freshness.tone !== "ok", primaryLastSeenAt: at ?? "" };
+  }
+
+  /**
+   * 本体の引っ越し（#754 設計の確定 5・#843）を、この端末を本体にするために始める。本人が押した時だけ。
+   * - 本体が未指定：控えを取り、この端末を世代 1 の本体にする。
+   * - 本体がほかの端末：控えを取り、依頼（tasken-handover.json）を置く。旧本体が同期の回で依頼を見て、
+   *   未確定を確定・書き出し・控え・採番の停止をして用意を書く。この端末が旧本体の最後の連番まで
+   *   途切れずに知った回に、世代を 1 つ進めた指定に差し替える（advanceHandover）。
+   * - force（強制昇格）：旧本体を失った時。旧本体を待たず、控えを取り、この端末が途切れずに知って
+   *   いる所を引き継ぎの連番にして、すぐに差し替える。旧本体が戻っても、大きい世代を見て降格し、
+   *   引き継ぎより上に振っていた連番は全端末で外れる（#841）。
+   * 世代は巻き戻さない。差し替えの後に戻したい時は、戻したい端末でもう一度これを行う（世代が進む）。
+   */
+  async requestPrimaryHandover({ force = false } = {}) {
+    await this.running?.catch(() => {});
+    const directory = this.syncDirectoryOrThrow();
+    await this.refreshDesignation(directory);
+    const authority = this.authority();
+    if (authority.reason === "designated") throw new Error("この端末はもう本体です。");
+    if (authority.reason !== "undesignated" && authority.reason !== "other") {
+      throw new Error("同期フォルダの本体の指定を読めないため、引っ越しを止めました。");
+    }
+    const workspaceId = this.repository.workspaceId;
+    const me = this.repository.deviceId;
+    if (authority.reason === "undesignated") {
+      await this.takeHandoverBackup(directory, "first");
+      await writePrimaryDesignation(directory, { workspaceId, primaryDeviceId: me, epoch: 1 });
+    } else if (force) {
+      const history = this.designation?.history ?? [];
+      const gap = this.previousRangeGap(history);
+      if (gap) {
+        throw new Error(
+          `前の世代 ${gap.epoch} の確定（連番 ${gap.from}〜${gap.to}）がまだ届いていないため、強制昇格を止めました。`,
+        );
+      }
+      await this.takeHandoverBackup(directory, "forced");
+      await writePrimaryDesignation(directory, {
+        workspaceId,
+        primaryDeviceId: me,
+        epoch: authority.epoch + 1,
+        handoverSeq: this.repository.syncContiguousConfirmedSeq(authority.handoverSeq),
+      });
+      await removeHandoverRequest(directory).catch(() => {});
+    } else {
+      await this.takeHandoverBackup(directory, "requested");
+      await writeHandoverRequest(directory, {
+        workspaceId,
+        fromEpoch: authority.epoch,
+        toDeviceId: me,
+      });
+    }
+    return this.syncNow();
+  }
+
+  /** 差し替えの前なら、この端末が出した引っ越しの依頼を取り下げる（旧本体は採番を再開する）。 */
+  async cancelPrimaryHandover() {
+    await this.running?.catch(() => {});
+    const directory = this.syncDirectoryOrThrow();
+    const request = await readHandoverRequest(directory, this.repository.workspaceId);
+    if (request?.toDeviceId !== this.repository.deviceId) {
+      throw new Error("取り下げられる引っ越しの依頼がありません。");
+    }
+    await removeHandoverRequest(directory);
+    return this.syncNow();
+  }
+
+  syncDirectoryOrThrow() {
+    if (!this.repository.getPreference("sharedSyncEnabled")) {
+      throw new Error("端末間同期が有効になっていません。");
+    }
+    const directory = String(this.repository.getPreference("sharedSyncDirectory") || "");
+    if (!directory) throw new Error("同期フォルダが設定されていません。");
+    return directory;
+  }
+
+  /**
+   * 引っ越しの前の控え（記録の DB と、同期フォルダの受け渡しのファイル）。作れなければ引っ越しを
+   * 止める（控えなしで本体を動かさない）。
+   */
+  async takeHandoverBackup(directory, stage) {
+    if (!this.backupBeforeHandover) {
+      throw new Error("控えを作れないため、本体の引っ越しを止めました。");
+    }
+    const backupPath = await this.backupBeforeHandover({ stage });
+    if (!backupPath) throw new Error("控えを作れなかったため、本体の引っ越しを止めました。");
+    await copySyncControlFiles(directory, `${backupPath}.sync-control`, {
+      root: [PRIMARY_DESIGNATION_FILE, MANIFEST_FILE, HANDOVER_REQUEST_FILE],
+      device: [DEVICE_STATUS_FILE, HANDOVER_READY_FILE],
+      confirmationDirectory: SYNC_CONFIRMATION_DIRECTORY,
+    });
+    return backupPath;
+  }
+
+  /** 引っ越しの依頼と、旧本体として採番を止めているかを読み直す（同期の回の始め）。 */
+  async refreshHandover(directory) {
+    const authority = this.authority();
+    const request = await readHandoverRequest(directory, this.repository.workspaceId);
+    this.handoverRequest = request && request.fromEpoch === authority.epoch ? request : null;
+    this.handoverFrozen = false;
+    if (authority.reason === "designated" && this.handoverRequest) {
+      const ready = await readHandoverReady(
+        this.ownDeviceDirectory(directory),
+        this.repository.workspaceId,
+      );
+      this.handoverFrozen =
+        Boolean(ready) &&
+        ready.fromEpoch === this.handoverRequest.fromEpoch &&
+        ready.toDeviceId === this.handoverRequest.toDeviceId;
+    }
+  }
+
+  ownDeviceDirectory(directory) {
+    return path.join(directory, DEVICE_DIRECTORY, this.repository.deviceId);
+  }
+
+  /**
+   * 引っ越しを一歩進める（同期の回の確定の受け渡しの後）。
+   * - 旧本体：依頼があり、未確定が無く、全部書き出してあれば、控えを取り、最後の連番を用意に書いて
+   *   採番を止める。依頼が取り下げられた・世代が進んだら、用意を消して採番を戻す。
+   * - 依頼した端末：旧本体の用意があり、その最後の連番まで途切れずに知ったら、世代を 1 つ進めた
+   *   指定（引き継ぎの連番＝用意の最後の連番）に一時ファイルから名前を変えて差し替え、依頼を消す。
+   */
+  async advanceHandover(directory) {
+    this.handoverWaiting = null;
+    try {
+      const authority = this.authority();
+      const me = this.repository.deviceId;
+      const workspaceId = this.repository.workspaceId;
+      const request = this.handoverRequest;
+      const ownDirectory = this.ownDeviceDirectory(directory);
+      if (authority.reason === "designated") {
+        if (!request) {
+          // 依頼が無い（取り下げ・差し替え済み）のに用意が残っていれば消す（採番を戻す）。
+          if (await readHandoverReady(ownDirectory, workspaceId))
+            await removeHandoverReady(ownDirectory);
+          this.handoverError = null;
+          return;
+        }
+        if (this.handoverFrozen) return;
+        // 競合の候補として保留している差分は、本人が選ぶまで確定しないので待たない（新しい本体が
+        // 引き継いで、選ばれた後に確定する）。
+        const unconfirmed =
+          this.repository.syncPendingConfirmationCount() -
+          this.repository.syncHeldForConflictCount();
+        const unpublished = this.repository.unpublishedSyncConfirmations(me).length;
+        if (unconfirmed > 0 || unpublished > 0 || this.confirmationError) {
+          this.handoverWaiting = "引っ越しの前に、未確定の差分を確定して書き出しています。";
+          return;
+        }
+        await this.takeHandoverBackup(directory, "old-primary");
+        await writeHandoverReady(ownDirectory, {
+          workspaceId,
+          fromEpoch: authority.epoch,
+          toDeviceId: request.toDeviceId,
+          lastSeq: Math.max(
+            this.repository.syncEpochMaxSeq(authority.epoch),
+            authority.handoverSeq,
+          ),
+        });
+        this.handoverFrozen = true;
+        this.handoverError = null;
+        return;
+      }
+      // 用意が残っていれば消す（降格した旧本体）。
+      if (await readHandoverReady(ownDirectory, workspaceId))
+        await removeHandoverReady(ownDirectory);
+      if (authority.reason !== "other" || request?.toDeviceId !== me) {
+        this.handoverError = null;
+        return;
+      }
+      const ready = await readHandoverReady(
+        path.join(directory, DEVICE_DIRECTORY, authority.primaryDeviceId),
+        workspaceId,
+      );
+      if (!ready || ready.fromEpoch !== authority.epoch || ready.toDeviceId !== me) {
+        this.handoverWaiting = "本体の引っ越しの用意（今の本体が確定を止める）を待っています。";
+        return;
+      }
+      const history = this.designation?.history ?? [];
+      const known = this.repository.syncContiguousConfirmedSeq(authority.handoverSeq);
+      if (this.previousRangeGap(history) || known < ready.lastSeq) {
+        this.handoverWaiting = `今の本体の確定（連番 ${ready.lastSeq} まで）の到着を待っています。`;
+        return;
+      }
+      await writePrimaryDesignation(directory, {
+        workspaceId,
+        primaryDeviceId: me,
+        epoch: authority.epoch + 1,
+        handoverSeq: ready.lastSeq,
+      });
+      await removeHandoverRequest(directory).catch(() => {});
+      await this.refreshDesignation(directory);
+      this.handoverError = null;
+    } catch (error) {
+      const message = syncErrorMessage(error);
+      if (message !== this.handoverError)
+        console.error(`[tasken-sync] 本体の引っ越しを進められませんでした: ${message}`);
+      this.handoverError = message;
+    }
+  }
+
+  /** 画面に出す引っ越しの様子。 */
+  handoverStatus() {
+    const request = this.handoverRequest;
+    const me = this.repository.deviceId;
+    let state = "none";
+    if (this.handoverFrozen) state = "frozen";
+    else if (request?.toDeviceId === me) state = "requested";
+    else if (request) state = "requested-by-other";
+    return {
+      state,
+      toDeviceId: request?.toDeviceId ?? "",
+      waiting: this.handoverWaiting ?? "",
+      error: this.handoverError ?? "",
+    };
   }
 
   /** 本体として、競合の候補の確定を保留している数。本体以外は 0（数えない）。 */
@@ -597,6 +832,7 @@ export class SharedFolderSyncService {
       confirmationWaiting: this.confirmationWaiting ?? "",
       heldForConflictCount: this.heldForConflictCount(),
       ...this.primaryPresence(),
+      handover: this.handoverStatus(),
       authority: this.authority(),
     };
   }
@@ -658,6 +894,8 @@ export class SharedFolderSyncService {
       await this.refreshDesignation(directory);
       // 本体が止まっているか（#842）を知るために、本体の status.json だけを読む（1 ファイル）。
       await this.readPrimaryStatus(directory);
+      // 本体の引っ越し（#843）の依頼と、旧本体として採番を止めているかを、採番の前に読み直す。
+      await this.refreshHandover(directory);
       designationRead = true;
       this.repository.ensureSyncBaseline();
       const attachments = await syncMarkdownImageAttachments({
@@ -682,6 +920,8 @@ export class SharedFolderSyncService {
         // 差分の目印（#841）。取り込みがどこかの端末の欠けで止まった回も、そこまでの分を確定する
         // （一台の欠けで全員の確定を止めない）。失敗しても投げない（記録の同期を止めない）。
         await this.exchangeConfirmations(directory);
+        // 本体の引っ越し（#843）を一歩進める。失敗しても投げない（記録の同期を止めない）。
+        await this.advanceHandover(directory);
       });
       // Database changes are already committed, even if a photo arrives later.
       if (incoming.applied || incoming.conflicts || attachments.received)
@@ -1087,7 +1327,10 @@ export class SharedFolderSyncService {
         // 前の世代の範囲を途切れずに知るまでは振らない。前の本体の知らせが同期ソフトで遅れている
         // 間に振ると、同じ差分に前の世代の有効な連番と別の連番を付けてしまう（全員が食い違う）。
         const gap = this.previousRangeGap(history);
-        if (gap) {
+        if (this.handoverFrozen) {
+          // 引っ越しの用意を書いた旧本体は、新しい本体に移るまで振らない（最後の連番を動かさない）。
+          waiting.push("本体の引っ越しの途中なので、新しい本体に移るまで確定を止めています。");
+        } else if (gap) {
           waiting.push(
             `本体として振る前に、前の世代 ${gap.epoch} の確定（連番 ${gap.from}〜${gap.to}）の到着を待っています。`,
           );

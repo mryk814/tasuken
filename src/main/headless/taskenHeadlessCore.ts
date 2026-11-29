@@ -208,7 +208,12 @@ export async function startTaskenHeadlessCore(
         () => {},
         path.join(userDataPath, "attachments", "markdown-images"),
         path.join(userDataPath, "attachments", "capture-images"),
-        { runtime: "headless" },
+        {
+          runtime: "headless",
+          // 本体の引っ越し（#843）の前の控え。旧本体としても新本体としても、DB の控えを取る。
+          backupBeforeHandover: () =>
+            createBackupService(repository, userDataPath).createHandoverCopy(),
+        },
       );
       if (!(await syncService.readManifest(syncDirectory))) {
         throw new TaskenHeadlessCoreError(

@@ -284,6 +284,8 @@ const api: ResearchDeskApi = {
     syncNow: () => ipcRenderer.invoke(IPC.sharedSyncNow),
     republish: () => ipcRenderer.invoke(IPC.sharedSyncRepublish),
     relocate: () => ipcRenderer.invoke(IPC.sharedSyncRelocate),
+    handover: (force) => ipcRenderer.invoke(IPC.sharedSyncHandover, Boolean(force)),
+    cancelHandover: () => ipcRenderer.invoke(IPC.sharedSyncCancelHandover),
     resolveConflict: (conflictId, choice) =>
       ipcRenderer.invoke(IPC.sharedSyncResolve, conflictId, choice),
   },

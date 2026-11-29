@@ -189,6 +189,8 @@ export const IPC = {
   sharedSyncRelocate: "shared-sync:relocate",
   sharedSyncResolve: "shared-sync:resolve",
   connectionsSnapshot: "connections:snapshot",
+  sharedSyncHandover: "shared-sync:handover",
+  sharedSyncCancelHandover: "shared-sync:cancel-handover",
   markdownFileExport: "markdown-file:export",
   markdownPdfExport: "markdown-pdf:export",
   sketchExport: "sketch:export",
@@ -478,6 +480,8 @@ export interface SharedSyncStatus {
   primaryOffline: boolean;
   /** 本体の status.json の時刻（最後に来た時刻）。本体でない端末だけ。分からなければ空。 */
   primaryLastSeenAt: string;
+  /** 本体の引っ越し（#843）の様子。 */
+  handover: SharedSyncHandover;
   /** この端末の同期権限（#838）。同期フォルダの本体の指定と自分の端末 ID を、その場で比べた結果。 */
   authority: SyncAuthority;
 }
@@ -526,6 +530,20 @@ export interface AgentWorkWriterSummary {
 export interface ConnectionsSnapshot {
   peers: SyncPeerDevice[];
   aiWriters: AgentWorkWriterSummary[];
+}
+
+/**
+ * none: 引っ越しの途中ではない。requested: この端末が依頼して、今の本体の用意と確定を待っている。
+ * requested-by-other: ほかの端末への引っ越しの途中。frozen: この端末（今の本体）が用意を書き、
+ * 新しい本体に移るまで確定を止めている。
+ */
+export interface SharedSyncHandover {
+  state: "none" | "requested" | "requested-by-other" | "frozen";
+  toDeviceId: string;
+  /** 何を待っているか。無ければ空。 */
+  waiting: string;
+  /** 進められない理由。無ければ空。 */
+  error: string;
 }
 
 export interface UnconvertedWaitings {
@@ -1129,6 +1147,10 @@ export interface ResearchDeskApi {
     syncNow(): Promise<SharedSyncStatus>;
     republish(): Promise<SharedSyncRepublishResult>;
     relocate(): Promise<SharedSyncRelocateResult>;
+    /** この端末を本体にする（#843）。force は旧本体を待たない強制昇格。 */
+    handover(force: boolean): Promise<SharedSyncStatus>;
+    /** 差し替えの前なら、この端末が出した引っ越しの依頼を取り下げる。 */
+    cancelHandover(): Promise<SharedSyncStatus>;
     resolveConflict(
       conflictId: string,
       choice: "local" | "incoming",

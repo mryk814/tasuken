@@ -95,6 +95,67 @@ function FreshnessBadge({ row }: { row: ConnectionRow }) {
   );
 }
 
+/**
+ * 本体の引っ越し（#843）の操作。本体でない端末に「この端末を本体にする」を出し、本体が応答しない時
+ * だけ強制昇格を足す。途中の間は何を待っているかを出す。本体の端末では、引っ越しの途中だけ出す。
+ */
+function HandoverControls({
+  status,
+  busy,
+  onAction,
+}: {
+  status: SharedSyncStatus | null;
+  busy: boolean;
+  onAction: (kind: "request" | "force" | "cancel") => void;
+}) {
+  if (!status?.enabled) return null;
+  const reason = status.authority.reason;
+  const handover = status.handover;
+  if (handover?.state === "frozen") {
+    return (
+      <p className="connections-handover is-progress" role="status">
+        本体の引っ越しの途中です。新しい本体に移るまで、この端末は確定を止めています。
+      </p>
+    );
+  }
+  if (reason !== "other" && reason !== "undesignated") return null;
+  const requested = handover?.state === "requested";
+  const elsewhere = handover?.state === "requested-by-other";
+  return (
+    <div className="connections-handover">
+      <span className="connections-handover-text">
+        {reason === "undesignated"
+          ? "本体がまだ決まっていません。"
+          : requested
+            ? handover.waiting || "本体の引っ越しを依頼しました。"
+            : elsewhere
+              ? "ほかの端末への本体の引っ越しの途中です。"
+              : status.primaryOffline
+                ? "本体が応答していません。"
+                : ""}
+        {handover?.error && <span className="connections-error"> {handover.error}</span>}
+      </span>
+      <span className="connections-handover-actions">
+        {!requested && !elsewhere && (
+          <Button variant="secondary" compact disabled={busy} onClick={() => onAction("request")}>
+            この端末を本体にする
+          </Button>
+        )}
+        {requested && (
+          <Button variant="secondary" compact disabled={busy} onClick={() => onAction("cancel")}>
+            依頼を取り下げる
+          </Button>
+        )}
+        {reason === "other" && status.primaryOffline && (
+          <Button variant="danger" compact disabled={busy} onClick={() => onAction("force")}>
+            待たずに本体にする
+          </Button>
+        )}
+      </span>
+    </div>
+  );
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -218,6 +279,30 @@ export function ConnectionsPanel({
     ],
   );
 
+  const [handoverBusy, setHandoverBusy] = useState(false);
+  // 本体の引っ越し（#843）。控えを取ってから動くので、押した後は数秒かかることがある。
+  async function handover(kind: "request" | "force" | "cancel") {
+    if (handoverBusy) return;
+    if (
+      kind === "force" &&
+      !window.confirm(
+        "今の本体を待たずに、この端末を本体にします。控えを取ってから切り替えます。今の本体が後で戻っても、自動で本体でなくなります。",
+      )
+    )
+      return;
+    setHandoverBusy(true);
+    setActionError("");
+    try {
+      if (kind === "cancel") await workspaceApi.sharedSyncCancelHandover();
+      else await workspaceApi.sharedSyncHandover(kind === "force");
+    } catch (error) {
+      setActionError(`本体の引っ越しを進められませんでした。${errorMessage(error)}`);
+    } finally {
+      setHandoverBusy(false);
+      await reload();
+    }
+  }
+
   async function stop(row: ConnectionRow) {
     const action = row.stop?.action;
     if (!action || busyRow) return;
@@ -242,6 +327,7 @@ export function ConnectionsPanel({
       <div className="settings-section-heading">
         <h2>つなぎ先</h2>
       </div>
+      <HandoverControls status={syncStatus} busy={handoverBusy} onAction={handover} />
       {loadError && (
         <p className="connections-error" role="alert">
           {loadError}
