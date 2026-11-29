@@ -584,8 +584,13 @@
   gap: 2px;
   margin: 0;
   padding-left: 1.25em;
+  list-style: disc;
+}
+ol.git-log-body-list {
+  list-style: decimal;
 }
 .git-log-body-list .git-log-body-list {
+  list-style: circle;
   margin-top: 2px;
   color: var(--color-text-secondary);
 }
