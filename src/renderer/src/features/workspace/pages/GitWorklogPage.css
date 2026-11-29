@@ -756,6 +756,54 @@ ol.git-log-body-list {
   flex-shrink: 0;
   color: var(--color-warning);
 }
+.git-log-theme-names {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.git-log-theme-name {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--color-accent-subtle-bg);
+  color: var(--color-accent-strong);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+.git-log-theme-repos {
+  display: flex;
+  flex-direction: column;
+}
+/* 対象の行の下に続くときだけ、区切りの線を引く。 */
+.git-log-repo-entries + .git-log-theme-repos {
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border-subtle);
+}
+.git-log-theme-repos-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.git-log-theme-repos-head h3 {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+.git-log-repo-entry.is-unavailable strong {
+  color: var(--color-text-secondary);
+}
+.git-log-candidate-count {
+  min-width: 1.5em;
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-pill);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-align: center;
+}
 .git-log-repo-entry-export {
   font-size: var(--text-xs);
   white-space: nowrap;

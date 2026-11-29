@@ -7,6 +7,7 @@ import {
   IconFolderPlus,
   IconFolderShare,
   IconGitBranch,
+  IconPlus,
   IconRefresh,
   IconSearch,
   IconTag,
@@ -42,9 +43,11 @@ import {
   parseWorklogBody,
   refLabels,
   repoFolderName,
+  themeRepoCandidates,
   worklogLocalTime,
   type GraphRow,
   type GraphSegment,
+  type ThemeRepoCandidate,
   type WorklogAgent,
   type WorklogBodyBlock,
   type WorklogBodyList,
@@ -738,12 +741,15 @@ function RepoEntryRow({
   entry,
   manifestRepo,
   duplicateOf,
+  themeNames,
   save,
   remove,
 }: {
   entry: GitWorklogRepoEntry;
   manifestRepo: GitWorklogManifestRepo | undefined;
   duplicateOf: string | undefined;
+  /** この場所をつないだテーマ。つなぎを外しても対象からは外れない（名前が消えるだけ）。 */
+  themeNames: string[] | undefined;
   save(next: GitWorklogRepoEntry): Promise<void>;
   remove(): void;
 }) {
@@ -802,6 +808,7 @@ function RepoEntryRow({
           <span className="git-log-repo-entry-path" title={entry.path}>
             {entry.path}
           </span>
+          {themeNames && themeNames.length > 0 && <ThemeNames names={themeNames} />}
         </div>
         {manifestRepo?.status === "error" ? (
           <span className="git-log-repo-entry-state is-error">
@@ -946,11 +953,114 @@ function ExportStatus({
   );
 }
 
+function ThemeNames({ names }: { names: readonly string[] }) {
+  return (
+    <span className="git-log-theme-names" title={`テーマ: ${names.join("、")}`}>
+      {names.map((name) => (
+        <span key={name} className="git-log-theme-name">
+          {name}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+/**
+ * テーマにつないだリポを、1 回で対象に入れる候補として並べる。対象（repos.json）を自動では追わない
+ * （テーマのつなぎを外しても作業ログから消さない）ので、ここは「まだ入れていない物」の一覧になる。
+ */
+function ThemeRepoCandidates({
+  addable,
+  missingPath,
+  add,
+  openTheme,
+}: {
+  addable: ThemeRepoCandidate[];
+  missingPath: ThemeRepoCandidate[];
+  add(candidates: ThemeRepoCandidate[]): Promise<void>;
+  openTheme(themeId: string): void;
+}) {
+  const [adding, setAdding] = useState<string | null>(null);
+  if (addable.length === 0 && missingPath.length === 0) return null;
+  async function run(key: string, candidates: ThemeRepoCandidate[]) {
+    setAdding(key);
+    try {
+      await add(candidates);
+    } finally {
+      setAdding(null);
+    }
+  }
+  return (
+    <div className="git-log-theme-repos" aria-label="テーマにつないだリポ">
+      <div className="git-log-theme-repos-head">
+        <h3>テーマにつないだリポ</h3>
+        {addable.length > 1 && (
+          <Button
+            variant="ghost"
+            compact
+            disabled={adding !== null}
+            onClick={() => void run("*", addable)}
+          >
+            <IconPlus size={15} aria-hidden="true" />
+            {addable.length} 件とも入れる
+          </Button>
+        )}
+      </div>
+      <ul className="git-log-repo-entries">
+        {addable.map((candidate) => (
+          <li key={candidate.key} className="git-log-repo-entry">
+            <div className="git-log-repo-entry-row">
+              <div className="git-log-repo-entry-main">
+                <strong>{candidate.label}</strong>
+                <span className="git-log-repo-entry-path" title={candidate.path ?? ""}>
+                  {candidate.path}
+                </span>
+                <ThemeNames names={candidate.themes.map((theme) => theme.name)} />
+              </div>
+              <Button
+                variant="secondary"
+                compact
+                disabled={adding !== null}
+                onClick={() => void run(candidate.key, [candidate])}
+              >
+                <IconPlus size={15} aria-hidden="true" />
+                対象に入れる
+              </Button>
+            </div>
+          </li>
+        ))}
+        {missingPath.map((candidate) => (
+          <li key={candidate.key} className="git-log-repo-entry is-unavailable">
+            <div className="git-log-repo-entry-row">
+              <div className="git-log-repo-entry-main">
+                <strong>{candidate.label}</strong>
+                <span className="git-log-repo-entry-path">この PC の場所が未登録</span>
+                <ThemeNames names={candidate.themes.map((theme) => theme.name)} />
+              </div>
+              <Button
+                variant="ghost"
+                compact
+                title="テーマの編集で、このリポの Local path を登録します"
+                onClick={() => openTheme(candidate.themes[0].id)}
+              >
+                場所を登録
+              </Button>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function RepoPanel({
   config,
   status,
   manifestRepos,
   duplicates,
+  themeCandidates,
+  addThemeRepos,
+  openTheme,
   addRepo,
   writeConfig,
   rebuild,
@@ -961,6 +1071,9 @@ function RepoPanel({
   status: GitWorklogStatus | null;
   manifestRepos: GitWorklogManifestRepo[];
   duplicates: Array<{ id: string; path: string; duplicateOf: string }>;
+  themeCandidates: ReturnType<typeof themeRepoCandidates>;
+  addThemeRepos(candidates: ThemeRepoCandidate[]): Promise<void>;
+  openTheme(themeId: string): void;
   addRepo(): void;
   writeConfig(config: GitWorklogConfig): Promise<void>;
   rebuild(): void;
@@ -1023,6 +1136,7 @@ function RepoPanel({
               entry={entry}
               manifestRepo={byPath.get(normalizeRepoPath(entry.path))}
               duplicateOf={duplicateByPath.get(normalizeRepoPath(entry.path))}
+              themeNames={themeCandidates.themesByPath.get(normalizeRepoPath(entry.path))}
               save={(next) =>
                 writeConfig({
                   ...config,
@@ -1034,11 +1148,21 @@ function RepoPanel({
           ))}
         </ul>
       )}
+      <ThemeRepoCandidates
+        addable={themeCandidates.addable}
+        missingPath={themeCandidates.missingPath}
+        add={addThemeRepos}
+        openTheme={openTheme}
+      />
       <ExportStatus config={config} status={status} />
       <div className="git-log-repos-actions">
-        <Button variant={config.repos.length ? "secondary" : "primary"} compact onClick={addRepo}>
+        <Button
+          variant={config.repos.length || themeCandidates.addable.length ? "secondary" : "primary"}
+          compact
+          onClick={addRepo}
+        >
           <IconFolderPlus size={15} aria-hidden="true" />
-          リポを追加
+          フォルダーから追加
         </Button>
         {config.repos.length > 0 && (
           <Button
@@ -1058,7 +1182,7 @@ function RepoPanel({
 
 // ---- 画面 -------------------------------------------------------------------------
 
-export function GitWorklogPage({ setToast }: PageProps) {
+export function GitWorklogPage({ setToast, themes, domain, openDrawer }: PageProps) {
   const projection = useGitWorklogStore((state) => state.projection);
   const status = useGitWorklogStore((state) => state.status);
   const configState = useGitWorklogStore((state) => state.configState);
@@ -1081,6 +1205,57 @@ export function GitWorklogPage({ setToast }: PageProps) {
   const [reposOpenChoice, setReposOpenChoice] = useState<boolean | null>(null);
   // 対象リポが無いうちは、登録の欄を開いておく（最初の一手がそこにある）。
   const reposOpen = reposOpenChoice ?? (configState !== null && !hasRepos);
+  const themeCandidates = useMemo(
+    () =>
+      themeRepoCandidates({
+        themes,
+        contexts: domain.repository_contexts,
+        configuredPaths: config.repos.map((entry) => entry.path),
+      }),
+    [themes, domain.repository_contexts, config.repos],
+  );
+
+  async function addThemeRepos(candidates: ThemeRepoCandidate[]) {
+    // 押す間に設定が書き換わっていても、今の設定に足す（同じ場所は二重に入れない）。
+    const current = useGitWorklogStore.getState().configState?.config ?? config;
+    const known = new Set(current.repos.map((entry) => normalizeRepoPath(entry.path)));
+    const added = candidates.filter(
+      (candidate): candidate is ThemeRepoCandidate & { path: string } =>
+        candidate.path !== null && !known.has(normalizeRepoPath(candidate.path)),
+    );
+    if (added.length === 0) return;
+    // 最初の 1 件で対象が空でなくなっても、欄は開いたままにする（続けて入れられる）。
+    setReposOpenChoice(true);
+    try {
+      await writeConfig({
+        ...current,
+        repos: [
+          ...current.repos,
+          // 名前とホストは読み取り器に任せる（remote から決まる）。違えば行の「編集」で直す。
+          ...added.map((candidate) => ({
+            path: candidate.path,
+            name: null,
+            hostKind: null,
+            baseUrl: null,
+            syncExport: false,
+          })),
+        ],
+      });
+      setToast(
+        added.length === 1
+          ? `${added[0].label} を対象に入れました。`
+          : `${added.length} 件のリポを対象に入れました。`,
+        "success",
+      );
+    } catch (error) {
+      setToast(`対象に入れられませんでした。${errorText(error)}`, "danger");
+    }
+  }
+
+  function openTheme(themeId: string) {
+    const theme = themes.find((entry) => entry.id === themeId);
+    if (theme) openDrawer({ type: "theme", mode: "edit", entity: theme });
+  }
 
   // 検索は打ち終わりを待ってから絞り込む（1 文字ごとに全件を数え直さない）。
   const [queryInput, setQueryInput] = useState(filter.query);
@@ -1276,6 +1451,14 @@ export function GitWorklogPage({ setToast }: PageProps) {
           onClick={() => setReposOpenChoice(!reposOpen)}
         >
           対象リポ
+          {!reposOpen && themeCandidates.addable.length > 0 && (
+            <span
+              className="git-log-candidate-count"
+              title={`テーマにつないだリポのうち ${themeCandidates.addable.length} 件がまだ対象に入っていません`}
+            >
+              +{themeCandidates.addable.length}
+            </span>
+          )}
           {reposOpen ? (
             <IconChevronDown size={15} aria-hidden="true" />
           ) : (
@@ -1290,6 +1473,9 @@ export function GitWorklogPage({ setToast }: PageProps) {
           status={status}
           manifestRepos={manifestRepos}
           duplicates={projection?.manifest?.duplicates ?? []}
+          themeCandidates={themeCandidates}
+          addThemeRepos={addThemeRepos}
+          openTheme={openTheme}
           addRepo={() => void addRepo()}
           writeConfig={writeConfig}
           rebuild={() => void update({ force: true })}

@@ -12,6 +12,7 @@ import {
   commitAgents,
   createWorklogMatcher,
   daysToRender,
+  themeRepoCandidates,
   displayBody,
   findWorklogHead,
   laneTemplate,
@@ -552,4 +553,67 @@ test("別リポの番号参照（awai#125・持ち主付き）は、同じホス
     null,
   );
   assert.equal(buildCrossRepoUrl(null, "awai", 0, known), null);
+});
+
+test("テーマにつないだリポを、同じ場所で束ねて対象の候補に並べる", () => {
+  const contexts = [
+    { id: "rc-a", label: "mryk814/tasken", local_path: "C:\\Users\\me\\projects\\tasuken" },
+    // 別の RepositoryContext でも、同じ場所（区切りと大文字小文字の違い）は 1 件に束ねる。
+    { id: "rc-a2", label: "tasken (fork)", local_path: "c:/users/me/projects/tasuken/" },
+    { id: "rc-b", label: "awai", local_path: "C:\\Users\\me\\projects\\awai" },
+    { id: "rc-remote", label: "mryk814/kotoba", local_path: null },
+    { id: "rc-off", label: "old", local_path: "C:\\old", active: false },
+    { id: "rc-gone", label: "gone", local_path: "C:\\gone", deleted_at: "2026-11-01" },
+  ];
+  const themes = [
+    {
+      id: "t1",
+      name: "Tasken",
+      repository_context_ids: ["rc-a", "rc-off", "rc-gone", "rc-missing"],
+    },
+    {
+      id: "t2",
+      name: "個人基盤",
+      repository_context_ids: ["rc-a2", "rc-remote"],
+      primary_repository_context_id: "rc-b",
+    },
+    {
+      id: "t3",
+      name: "消したテーマ",
+      deleted_at: "2026-11-02",
+      repository_context_ids: ["rc-b"],
+    },
+  ];
+
+  const none = themeRepoCandidates({ themes, contexts, configuredPaths: [] });
+  assert.deepEqual(
+    none.addable.map((candidate) => [
+      candidate.label,
+      candidate.path,
+      candidate.themes.map((theme) => theme.name),
+    ]),
+    [
+      ["mryk814/tasken", "C:\\Users\\me\\projects\\tasuken", ["Tasken", "個人基盤"]],
+      ["awai", "C:\\Users\\me\\projects\\awai", ["個人基盤"]],
+    ],
+  );
+  assert.deepEqual(
+    none.missingPath.map((candidate) => [candidate.label, candidate.path]),
+    [["mryk814/kotoba", null]],
+  );
+
+  // 対象に入っている場所は候補から外し、行に出すテーマの名前だけを返す。
+  const added = themeRepoCandidates({
+    themes,
+    contexts,
+    configuredPaths: ["C:/Users/ME/projects/tasuken"],
+  });
+  assert.deepEqual(
+    added.addable.map((candidate) => candidate.label),
+    ["awai"],
+  );
+  assert.deepEqual(
+    [...added.themesByPath],
+    [["c:/users/me/projects/tasuken", ["Tasken", "個人基盤"]]],
+  );
 });

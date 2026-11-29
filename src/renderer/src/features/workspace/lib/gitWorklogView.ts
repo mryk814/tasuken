@@ -631,3 +631,101 @@ export function repoFolderName(repoPath: string): string {
   const parts = repoPath.trim().replaceAll("\\", "/").replace(/\/+$/, "").split("/");
   return parts[parts.length - 1] || repoPath.trim();
 }
+
+/** テーマにつないだリポ（RepositoryContext）を、作業ログの対象の候補にした 1 件。 */
+export interface ThemeRepoCandidate {
+  /** 束ねた RepositoryContext の最初の id（行の key）。 */
+  key: string;
+  label: string;
+  /** この PC の clone の場所。RepositoryContext に local_path が無ければ null（追加できない）。 */
+  path: string | null;
+  themes: Array<{ id: string; name: string }>;
+}
+
+interface CandidateTheme {
+  id: string;
+  name: string;
+  deleted_at?: string | null;
+  repository_context_ids?: readonly string[] | null;
+  primary_repository_context_id?: string | null;
+}
+
+interface CandidateContext {
+  id: string;
+  label?: string | null;
+  repository_slug?: string | null;
+  local_path?: string | null;
+  deleted_at?: string | null;
+  active?: boolean;
+}
+
+/**
+ * テーマにつないだリポを、作業ログの対象の候補に並べる。
+ *
+ * - 対象（repos.json）は読み取り器の入力のまま本人が選ぶ。テーマのつなぎを自動で追わないのは、
+ *   つなぎを外しただけで作業ログからリポが消えないようにするため（テーマに無いリポも対象にできる）。
+ * - 同じ場所を指す RepositoryContext は 1 件に束ね、つないだテーマを全部並べる。
+ * - 消した・使わなくした RepositoryContext と、消したテーマは候補にしない。
+ * - `added` は対象に入っている場所、`addable` はまだ入っていない場所、`missingPath` は
+ *   この PC の場所が無い（追加できない）もの。
+ */
+export function themeRepoCandidates({
+  themes,
+  contexts,
+  configuredPaths,
+}: {
+  themes: readonly CandidateTheme[];
+  contexts: readonly CandidateContext[];
+  configuredPaths: readonly string[];
+}): {
+  addable: ThemeRepoCandidate[];
+  missingPath: ThemeRepoCandidate[];
+  /** 対象に入っている場所（normalizeRepoPath）ごとの、つないだテーマの名前。 */
+  themesByPath: Map<string, string[]>;
+} {
+  const contextById = new Map(contexts.map((context) => [String(context.id), context]));
+  const byKey = new Map<string, ThemeRepoCandidate>();
+  for (const theme of themes) {
+    if (theme.deleted_at) continue;
+    const ids = new Set([
+      ...(theme.repository_context_ids ?? []).map(String),
+      ...(theme.primary_repository_context_id ? [String(theme.primary_repository_context_id)] : []),
+    ]);
+    for (const id of ids) {
+      const context = contextById.get(id);
+      if (!context || context.deleted_at || context.active === false) continue;
+      const repoPath = context.local_path?.trim() || null;
+      const key = repoPath ? `path:${normalizeRepoPath(repoPath)}` : `id:${id}`;
+      let candidate = byKey.get(key);
+      if (!candidate) {
+        candidate = {
+          key: id,
+          label:
+            context.label ||
+            context.repository_slug ||
+            (repoPath ? repoFolderName(repoPath) : "Repository"),
+          path: repoPath,
+          themes: [],
+        };
+        byKey.set(key, candidate);
+      }
+      if (!candidate.themes.some((entry) => entry.id === theme.id)) {
+        candidate.themes.push({ id: theme.id, name: theme.name });
+      }
+    }
+  }
+  const configured = new Set(configuredPaths.map(normalizeRepoPath));
+  const addable: ThemeRepoCandidate[] = [];
+  const missingPath: ThemeRepoCandidate[] = [];
+  const themesByPath = new Map<string, string[]>();
+  for (const candidate of byKey.values()) {
+    if (!candidate.path) missingPath.push(candidate);
+    else if (configured.has(normalizeRepoPath(candidate.path))) {
+      themesByPath.set(
+        normalizeRepoPath(candidate.path),
+        candidate.themes.map((entry) => entry.name),
+      );
+    } else addable.push(candidate);
+  }
+  return { addable, missingPath, themesByPath };
+}
