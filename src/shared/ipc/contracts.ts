@@ -466,6 +466,8 @@ export interface SharedSyncStatus {
    * write_failed: 書けなかった（次の起動でやり直す）。
    */
   unconvertedWaitings: UnconvertedWaitings | null;
+  /** この端末が作った差分のうち、本体の確定（連番）がまだ届いていない数（#841）。 */
+  unconfirmedCount: number;
   /** この端末の同期権限（#838）。同期フォルダの本体の指定と自分の端末 ID を、その場で比べた結果。 */
   authority: SyncAuthority;
 }

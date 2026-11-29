@@ -28,6 +28,7 @@ SQLiteファイルそのものは共有フォルダへ置かない。
   - 一度中継したRevisionは再送しない。
 - 各端末は、差分とは別に`devices/{deviceId}/status.json`（`format: "tasken-device-status"`、`deviceId`、`role`＝実行形態の`desktop`か`headless`（前の版は`replica`と書いた。読めない status として扱い、差分の連番から遅れを見る）、`publishedThrough`＝公開済みの最大連番、`at`、Desktopだけ`syncShape`）を置く。他端末はこれと自分の受信位置を比べ、「その端末の変更が何時までに入っているか」を知る。`publishedThrough`が進んだときと、前回から10分以上たったときだけ書き直す（OneDrive経由でも負荷にならないように）。連番のファイル名ではないため、古い版は差分として読み飛ばす。書けなかった場合も差分の同期は止めず、次の同期で書き直す。他端末の`status.json`を読むのはHeadless（NAS）だけ。`syncShape`は、その版のDesktopが取り込めるAI作成の差分の形（`contracts/sync/ai-item-packets.json`の`flags`の最後の`shape_sha256`）で、`role`が`desktop`のstatusには必須（無いstatusはDesktopとして数えない）。replicaはこれより後に`desktop_first: true`の印があると書き込みを断る。
 - 同期フォルダの直下の`tasken-primary.json`（`format: "tasken-primary-designation"`、`workspaceId`、`primaryDeviceId`、世代番号`epoch`）が、本体の指定の唯一の正本（#838）。各端末は自分が本体かを保存せず、同期の回の始めにこのファイルと自分の端末IDを比べる。同期フォルダを作った端末が世代1の本体になり、ファイルが無い同期フォルダは「未指定」のまま同期する。実行形態（Desktop／Headless）と同期権限（本体／それ以外）は別の軸で、同期の業務の分岐は権限の軸だけで決める（#839）。
+- 差分の封筒は目印`opId`（`<deviceId>:<deviceSequence>`）と`baseSeq`（作った時点でその端末が知っていた本体の確定の連番の最大）を持つ（#841）。本体は取り込んだ順（端末ごとの順は保つ）に未確定の差分へ確定の連番を振り、自分のフォルダの`confirmations/<世代6桁>-<最初12桁>-<最後12桁>.json`（`format: "tasken-sync-confirmations"`、`entries`＝`{opId, seq}`の並び）へ書き出す。各端末はそれを読んで手元の台帳（`sync_op_ledger`。同期されない派生の表）に入れ、自分の差分の未確定を確定へ置き換える。同じ`opId`は二度採番しない。台帳と食い違う知らせ（同じ差分に別の連番・同じ連番に別の差分）は二重の採番として同期を止める。`opId`の無い前の版の差分は採番しない。端末は仮の連番を振らない。
 - 削除は`deleted_at`を持つTombstoneとして同期する。
 - 受信適用と受信位置の更新はSQLite transactionで行う。
 - 受け取った差分の親Revisionが、いま持っているheadと一致するときは**後継Revisionとして適用する**。

@@ -35,6 +35,15 @@ export const SYNC_RELOCATION_CAPABILITY = "sync-relocation";
 const RELOCATION_RELAY_SUPPRESS_PASSES = 3;
 // syncPacketContract（repositories）と同じ値。application層からinfrastructureを読まないよう文字列で比べる。
 const SYNC_PACKET_REJECTED = "SYNC_PACKET_REJECTED";
+// syncPacketContract と同じ値（本体の確定の知らせが台帳と食い違う＝二重の採番）。
+const SYNC_CONFIRMATION_MISMATCH = "SYNC_CONFIRMATION_MISMATCH";
+/** 本体が確定の知らせを書き出す、自分の端末のフォルダの下の場所（#841）。 */
+export const SYNC_CONFIRMATION_DIRECTORY = "confirmations";
+/** 確定の知らせのファイル名（<世代 6 桁>-<最初の連番 12 桁>-<最後の連番 12 桁>.json）。 */
+export const SYNC_CONFIRMATION_FILE_PATTERN = /^(\d{6})-(\d{12})-(\d{12})\.json$/;
+// 1 ファイルに入れる確定の数の上限。本体に決めた直後に溜まっていた分をまとめて振っても、
+// 1 つのファイルが大きくなりすぎない（同期ソフトが運びやすい大きさにする）。
+const SYNC_CONFIRMATION_CHUNK = 1000;
 const SYNC_INTERVAL_MS = 10_000;
 /**
  * 各端末が自分のディレクトリへ置く公開の進み具合。差分ではないので連番のファイル名にしない。
@@ -153,6 +162,8 @@ function failureState(error) {
     case SYNC_PACKET_REJECTED:
       return "blocked";
     case SYNC_SEQUENCE_ROLLBACK:
+      return "blocked";
+    case SYNC_CONFIRMATION_MISMATCH:
       return "blocked";
     case SYNC_FOLDER_RELOCATED:
       return "blocked";
@@ -527,6 +538,7 @@ export class SharedFolderSyncService {
       waitingImage: this.waitingImage,
       lastAutoRepublished: this.healStats.republished,
       unconvertedWaitings: this.unconvertedWaitings,
+      unconfirmedCount: this.repository.syncUnconfirmedCount(),
       authority: this.authority(),
     };
   }
@@ -608,6 +620,8 @@ export class SharedFolderSyncService {
       const incoming = await this.receiveChanges(directory).finally(() =>
         this.updateFreshness(deviceScan),
       );
+      // 差分の目印（#841）：前の本体を含む確定の知らせを読み、本体なら未確定に連番を振って知らせる。
+      await this.exchangeConfirmations(directory);
       // Database changes are already committed, even if a photo arrives later.
       if (incoming.applied || incoming.conflicts || attachments.received)
         this.notifyWorkspaceChanged();
@@ -958,6 +972,116 @@ export class SharedFolderSyncService {
     );
   }
 
+  /**
+   * 差分の目印（#754 設計の確定 6・#841）の受け渡し。
+   * 1. ほかの端末のフォルダの確定の知らせ（confirmations/）を、ファイル名の順に読んで台帳に入れる。
+   *    今の指定より新しい世代の知らせは、指定を読めるまで待つ（読んだ位置を進めない）。
+   *    台帳と食い違えば（同じ差分に別の連番・同じ連番に別の差分）止める（blocked）。
+   * 2. この端末が本体なら、未確定の差分に連番を振り、知らせを自分のフォルダに書き出す。
+   *    書けなかった分は、次の回にもう一度書く（台帳の published_at で分かる）。
+   * 指定が分からない間（未指定・読めない・古い世代）は、どちらもしない。
+   */
+  async exchangeConfirmations(directory) {
+    const authority = this.authority();
+    if (authority.reason !== "designated" && authority.reason !== "other") return;
+    await this.readConfirmations(directory, authority);
+    if (!authority.primary) return;
+    this.repository.confirmPendingSyncOps({
+      epoch: authority.epoch,
+      primaryDeviceId: this.repository.deviceId,
+    });
+    await this.publishConfirmations(directory);
+  }
+
+  async readConfirmations(directory, authority) {
+    const devicesRoot = path.join(directory, DEVICE_DIRECTORY);
+    let entries = [];
+    try {
+      entries = await fs.promises.readdir(devicesRoot, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name === this.repository.deviceId) continue;
+      const source = entry.name;
+      const confirmationDirectory = path.join(devicesRoot, source, SYNC_CONFIRMATION_DIRECTORY);
+      let names = [];
+      try {
+        names = (await fs.promises.readdir(confirmationDirectory))
+          .filter((name) => SYNC_CONFIRMATION_FILE_PATTERN.test(name))
+          .sort();
+      } catch {
+        continue;
+      }
+      const readThrough = this.repository.syncConfirmationsReadThrough(source);
+      for (const name of names) {
+        if (name <= readThrough) continue;
+        const epoch = Number(name.slice(0, 6));
+        // 今の指定より新しい世代は、その指定を読めてから受ける。今の世代なら本体からの物だけ。
+        if (epoch > authority.epoch) break;
+        if (epoch === authority.epoch && source !== authority.primaryDeviceId) break;
+        let value;
+        try {
+          value = await readJson(path.join(confirmationDirectory, name));
+        } catch {
+          // 同期ソフトがまだ運び終えていない。次の回に読む。
+          break;
+        }
+        if (
+          value?.format !== "tasken-sync-confirmations" ||
+          value?.formatVersion !== 1 ||
+          value?.workspaceId !== this.repository.workspaceId ||
+          value?.primaryDeviceId !== source ||
+          value?.epoch !== epoch ||
+          !Array.isArray(value?.entries)
+        ) {
+          throw codedError(
+            `${source} の確定の知らせ ${name} の形が不正です。`,
+            SYNC_CONFIRMATION_MISMATCH,
+          );
+        }
+        this.repository.applySyncConfirmations(value.entries, {
+          epoch,
+          primaryDeviceId: source,
+        });
+        this.repository.setSyncConfirmationsReadThrough(source, name);
+      }
+    }
+  }
+
+  async publishConfirmations(directory) {
+    const pending = this.repository.unpublishedSyncConfirmations(this.repository.deviceId);
+    if (!pending.length) return;
+    const confirmationDirectory = path.join(
+      directory,
+      DEVICE_DIRECTORY,
+      this.repository.deviceId,
+      SYNC_CONFIRMATION_DIRECTORY,
+    );
+    let rest = pending;
+    while (rest.length) {
+      // 1 つのファイルは同じ世代だけ（世代はファイル名の頭で、読む側が世代で選ぶ）。
+      const epoch = rest[0].epoch;
+      let size = 0;
+      while (size < rest.length && size < SYNC_CONFIRMATION_CHUNK && rest[size].epoch === epoch)
+        size += 1;
+      const sameEpoch = rest.slice(0, size);
+      rest = rest.slice(size);
+      const first = sameEpoch[0].seq;
+      const last = sameEpoch[sameEpoch.length - 1].seq;
+      const name = `${String(epoch).padStart(6, "0")}-${String(first).padStart(12, "0")}-${String(last).padStart(12, "0")}.json`;
+      await writeJsonAtomic(path.join(confirmationDirectory, name), {
+        format: "tasken-sync-confirmations",
+        formatVersion: 1,
+        workspaceId: this.repository.workspaceId,
+        primaryDeviceId: this.repository.deviceId,
+        epoch,
+        entries: sameEpoch.map((row) => ({ opId: row.opId, seq: row.seq })),
+      });
+      this.repository.markSyncConfirmationsPublished(sameEpoch.map((row) => row.opId));
+    }
+  }
+
   /** DBが公開済みの状態より古いと分かり、公開を止めている間はtrue。新しい書き込みも受けない方がよい。 */
   isPublishBlocked() {
     return this.sequenceRolledBack;
@@ -1282,6 +1406,8 @@ export class SharedFolderSyncService {
             code: SYNC_PACKET_REJECTED,
           });
         }
+        // 取り込んだ差分を目印の台帳に入れる（カーソルを進める前。落ちても読み直しで入る）。
+        this.repository.recordSyncOp(packet);
         this.repository.setSyncCursor(deviceId, sequence);
         cursor = sequence;
         if (result.status === "applied") applied += 1;

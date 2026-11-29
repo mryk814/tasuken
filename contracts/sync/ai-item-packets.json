@@ -2,6 +2,7 @@
   "description": "Desktop と NAS の replica が読み合う、AI が replica で書く Task・Note・AI の作業・Document の同期差分の形（新規作成と、既存 Task の直接変更の Task と Change Event と、AI の作業の記録と、Task 配下の Document の作成。tests/ai-item-creation.test.mjs が replica の実際の出力と比べる）。形を変えたら、入れる前に flags の末尾へ一行足す。replica は main に入ってから 5 分で新しい形を書き始め、Desktop は本人が上げるまで古いまま。desktop_first は、古い Desktop がこの形を取り込めず、Desktop を先に上げる必要があるか（どの書き込みも断る）。取り込めないのが一部の経路の書く差分だけなら、desktop_first を false にして desktop_first_routes にその経路を並べ、その経路だけを断る。replica は、Desktop の status.json の syncShape より後に desktop_first: true の印があると、書き込みを断る。",
   "shape": {
     "task": [
+      "$.baseSeq: number",
       "$.changeId: string",
       "$.createdAt: string",
       "$.deviceId: string",
@@ -45,12 +46,14 @@
       "$.entityType: string",
       "$.format: string=\"tasken-sync-change\"",
       "$.formatVersion: number",
+      "$.opId: string",
       "$.parentRevisionIds: array",
       "$.revisionId: string",
       "$.workspaceId: string",
       "$: object"
     ],
     "note": [
+      "$.baseSeq: number",
       "$.changeId: string",
       "$.createdAt: string",
       "$.deviceId: string",
@@ -109,12 +112,14 @@
       "$.entityType: string",
       "$.format: string=\"tasken-sync-change\"",
       "$.formatVersion: number",
+      "$.opId: string",
       "$.parentRevisionIds: array",
       "$.revisionId: string",
       "$.workspaceId: string",
       "$: object"
     ],
     "note_task_link": [
+      "$.baseSeq: number",
       "$.changeId: string",
       "$.createdAt: string",
       "$.deviceId: string",
@@ -157,12 +162,14 @@
       "$.entityType: string=\"reference\"",
       "$.format: string=\"tasken-sync-change\"",
       "$.formatVersion: number",
+      "$.opId: string",
       "$.parentRevisionIds: array",
       "$.revisionId: string",
       "$.workspaceId: string",
       "$: object"
     ],
     "task_change": [
+      "$.baseSeq: number",
       "$.changeId: string",
       "$.createdAt: string",
       "$.deviceId: string",
@@ -214,6 +221,7 @@
       "$.entityType: string",
       "$.format: string=\"tasken-sync-change\"",
       "$.formatVersion: number",
+      "$.opId: string",
       "$.parentRevisionIds: array",
       "$.parentRevisionIds[]: string",
       "$.revisionId: string",
@@ -221,6 +229,7 @@
       "$: object"
     ],
     "task_change_event": [
+      "$.baseSeq: number",
       "$.changeId: string",
       "$.createdAt: string",
       "$.deviceId: string",
@@ -293,6 +302,7 @@
       "$.entityType: string=\"change_event\"",
       "$.format: string=\"tasken-sync-change\"",
       "$.formatVersion: number",
+      "$.opId: string",
       "$.parentRevisionIds: array",
       "$.parentRevisionIds[]: string",
       "$.revisionId: string",
@@ -300,6 +310,7 @@
       "$: object"
     ],
     "agent_work_record": [
+      "$.baseSeq: number",
       "$.changeId: string",
       "$.createdAt: string",
       "$.deviceId: string",
@@ -337,12 +348,14 @@
       "$.entityType: string=\"agent_work_record\"",
       "$.format: string=\"tasken-sync-change\"",
       "$.formatVersion: number",
+      "$.opId: string",
       "$.parentRevisionIds: array",
       "$.revisionId: string",
       "$.workspaceId: string",
       "$: object"
     ],
     "document": [
+      "$.baseSeq: number",
       "$.changeId: string",
       "$.createdAt: string",
       "$.deviceId: string",
@@ -377,6 +390,7 @@
       "$.entityType: string=\"document\"",
       "$.format: string=\"tasken-sync-change\"",
       "$.formatVersion: number",
+      "$.opId: string",
       "$.parentRevisionIds: array",
       "$.revisionId: string",
       "$.workspaceId: string",
@@ -439,6 +453,12 @@
       "shape_sha256": "4d39fdfc66dd871ee2fdfbb1ac6ddb80156eccc734a9e2e147cd254249c6c031",
       "desktop_first": false,
       "note": "AI が作る Task に担当と作業の状態（intended_executor・work_state・work_started_at・work_reported_at・work_review_note）を書かなくなった（#755 束10b）。キーが減っただけで、古い Desktop も欄の無い Task を自分の担当として取り込める。"
+    },
+    {
+      "date": "2026-11-29",
+      "shape_sha256": "624bbbeeea66f4fa4b6acf5eee22d962f37954ce18ca88cde2a3d3d82e1494a3",
+      "desktop_first": false,
+      "note": "差分の封筒に目印 opId（端末 ID:連番）と baseSeq（作った時点で知っていた本体の確定の連番の最大）を足した（#841）。封筒の欄が増えただけで、古い Desktop は知らない欄を読み飛ばして取り込める（checkSyncPacket は封筒の余分な欄を拒まない）。"
     }
   ]
 }

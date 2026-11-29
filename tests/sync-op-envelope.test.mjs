@@ -1,0 +1,206 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import { WorkspaceDatabase } from "../src/main/repositories/workspaceRepository.mjs";
+import {
+  SharedFolderSyncService,
+  SYNC_CONFIRMATION_FILE_PATTERN,
+  SYNC_PACKET_FILE_PATTERN,
+} from "../src/main/services/sharedFolderSync.mjs";
+
+// 差分の目印（#754 設計の確定 6・#841）：op_id＋base_seq と、本体の確定の知らせ（ACK）。
+// 架空の端末・Workspace・同期フォルダだけで確かめる。
+
+function task(id, title) {
+  return { id, title, state: "todo", priority: "normal" };
+}
+
+function createWorld(t, { secondRuntime = "desktop" } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tasken-op-envelope-"));
+  const shared = path.join(root, "shared");
+  const devices = [];
+  t.after(() => {
+    for (const device of devices) if (device.database.db.open) device.database.db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const open = (name, runtime = "desktop") => {
+    const database = new WorkspaceDatabase(path.join(root, name, "research-desk.sqlite"));
+    const service = new SharedFolderSyncService(database, () => {}, "", "", { runtime });
+    const device = { name, database, service };
+    devices.push(device);
+    return device;
+  };
+  return { root, shared, open, secondRuntime };
+}
+
+function ownPackets(shared, deviceId) {
+  const directory = path.join(shared, "devices", deviceId);
+  return fs
+    .readdirSync(directory)
+    .filter((name) => SYNC_PACKET_FILE_PATTERN.test(name))
+    .sort()
+    .map((name) => JSON.parse(fs.readFileSync(path.join(directory, name), "utf8")));
+}
+
+function confirmationFiles(shared, deviceId) {
+  const directory = path.join(shared, "devices", deviceId, "confirmations");
+  if (!fs.existsSync(directory)) return [];
+  return fs.readdirSync(directory).filter((name) => SYNC_CONFIRMATION_FILE_PATTERN.test(name));
+}
+
+test("差分は op_id（端末 ID:連番）と base_seq を持ち、本体が順に確定して、作った端末が確定を受け取る", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  await primary.service.configure(world.shared);
+  await other.service.configure(world.shared);
+  assert.equal(primary.service.authority().primary, true);
+
+  other.database.save("task", task("task-o1", "ほかの端末の 1"));
+  await other.service.syncNow();
+  const [packet] = ownPackets(world.shared, other.database.deviceId).slice(-1);
+  assert.equal(packet.opId, `${other.database.deviceId}:${packet.deviceSequence}`);
+  assert.ok(Number.isInteger(packet.baseSeq));
+  assert.equal(other.service.status().unconfirmedCount > 0, true, "本体が確定するまでは未確定");
+
+  await primary.service.syncNow();
+  const seq = primary.database.syncConfirmedSeq(packet.opId);
+  assert.ok(seq > 0, "本体が連番を振った");
+  assert.ok(confirmationFiles(world.shared, primary.database.deviceId).length > 0);
+  // 本体以外は知らせを書かない。
+  assert.equal(confirmationFiles(world.shared, other.database.deviceId).length, 0);
+
+  await other.service.syncNow();
+  assert.equal(other.database.syncConfirmedSeq(packet.opId), seq);
+  assert.equal(other.service.status().unconfirmedCount, 0);
+
+  // 確定を受け取った後に作った差分は、その連番を基準位置に持つ。
+  other.database.save("task", task("task-o2", "ほかの端末の 2"));
+  const [next] = ownPackets(world.shared, other.database.deviceId).slice(-1);
+  await other.service.syncNow();
+  const [published] = ownPackets(world.shared, other.database.deviceId).slice(-1);
+  assert.notEqual(published.opId, next.opId);
+  assert.ok(published.baseSeq >= seq);
+});
+
+test("同じ差分を本体が二度読んでも、二重に採番しない", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  await primary.service.configure(world.shared);
+  await other.service.configure(world.shared);
+  other.database.save("task", task("task-a", "架空"));
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  const before = primary.database.db
+    .prepare("SELECT op_id, seq FROM sync_op_ledger WHERE seq IS NOT NULL ORDER BY seq")
+    .all();
+  // 取り込みの位置を巻き戻し、同じ差分のファイルを最初から読み直させる。
+  primary.database.setSyncCursor(other.database.deviceId, 0);
+  await primary.service.syncNow();
+  const after = primary.database.db
+    .prepare("SELECT op_id, seq FROM sync_op_ledger WHERE seq IS NOT NULL ORDER BY seq")
+    .all();
+  assert.deepEqual(after, before);
+});
+
+test("本体が止まっている間に続けて作った差分は、戻った本体でその順のまま確定する", async (t) => {
+  const world = createWorld(t, { secondRuntime: "headless" });
+  const primary = world.open("primary", "headless");
+  const other = world.open("other");
+  await primary.service.configure(world.shared);
+  await other.service.configure(world.shared);
+  // 本体は同期しない（止まっている）。ほかの端末が 3 つ続けて書いて公開する。
+  for (const index of [1, 2, 3]) {
+    other.database.save("task", task(`task-offline-${index}`, `オフラインの ${index}`));
+    await other.service.syncNow();
+  }
+  const ops = ownPackets(world.shared, other.database.deviceId)
+    .filter((packet) => String(packet.entityId).startsWith("task-offline-"))
+    .map((packet) => packet.opId);
+  assert.equal(ops.length, 3);
+  assert.equal(other.service.status().unconfirmedCount >= 3, true);
+
+  await primary.service.syncNow();
+  const seqs = ops.map((opId) => primary.database.syncConfirmedSeq(opId));
+  assert.ok(seqs.every((seq) => seq > 0));
+  assert.deepEqual(
+    [...seqs].sort((a, b) => a - b),
+    seqs,
+    "端末の中の順と確定の連番の順が同じ",
+  );
+  await other.service.syncNow();
+  assert.equal(other.service.status().unconfirmedCount, 0);
+});
+
+test("本体でない端末は採番せず、前の版の差分（op_id 無し）は台帳に入れない", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  await primary.service.configure(world.shared);
+  await other.service.configure(world.shared);
+  primary.database.save("task", task("task-p", "本体が書いた"));
+  await primary.service.syncNow();
+  await other.service.syncNow();
+  // other は本体でないので、自分の手元で採番した行が無い。
+  assert.equal(
+    other.database.db
+      .prepare("SELECT COUNT(*) AS n FROM sync_op_ledger WHERE confirmed_by = ?")
+      .get(other.database.deviceId).n,
+    0,
+  );
+  // 前の版の端末が書いた差分（op_id も base_seq も無い）を、台帳に入れない。
+  const legacy = {
+    format: "tasken-sync-change",
+    formatVersion: 1,
+    workspaceId: other.database.workspaceId,
+    changeId: "legacy-change",
+    revisionId: "legacy-change",
+    parentRevisionIds: [],
+    deviceId: "legacy-device",
+    deviceSequence: 1,
+    entityType: "task",
+    entityId: "task-legacy",
+    entity: task("task-legacy", "前の版"),
+    createdAt: new Date().toISOString(),
+  };
+  assert.equal(other.database.recordSyncOp(legacy), false);
+  // op_id が封筒と食い違う差分も入れない。
+  assert.equal(other.database.recordSyncOp({ ...legacy, opId: "someone-else:9" }), false);
+});
+
+test("確定の知らせが台帳と食い違えば（二重の採番）、同期を止める", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  await primary.service.configure(world.shared);
+  await other.service.configure(world.shared);
+  other.database.save("task", task("task-a", "架空"));
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  await other.service.syncNow();
+  const directory = path.join(world.shared, "devices", primary.database.deviceId, "confirmations");
+  const [name] = confirmationFiles(world.shared, primary.database.deviceId).sort().slice(-1);
+  const value = JSON.parse(fs.readFileSync(path.join(directory, name), "utf8"));
+  // 同じ差分に別の連番を振った知らせを、後ろの名前で置く。
+  const first = value.entries[0];
+  const forged = {
+    ...value,
+    entries: [{ opId: first.opId, seq: first.seq + 1000 }],
+  };
+  fs.writeFileSync(
+    path.join(
+      directory,
+      `${name.slice(0, 7)}${String(first.seq + 1000).padStart(12, "0")}-${String(first.seq + 1000).padStart(12, "0")}.json`,
+    ),
+    JSON.stringify(forged),
+  );
+  await assert.rejects(
+    other.service.syncNow(),
+    (error) => error.code === "SYNC_CONFIRMATION_MISMATCH",
+  );
+  assert.equal(other.service.sourceStatus().state, "blocked");
+});

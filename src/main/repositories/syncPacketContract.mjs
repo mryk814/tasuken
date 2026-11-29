@@ -43,6 +43,38 @@ export function isRetiredSyncPacket(packet) {
   return isPlainObject(packet) && packet.retired === true;
 }
 
+/**
+ * 差分の目印（#754 設計の確定 6・#841）。op_id は「端末 ID:端末内の連番」。端末の時刻には
+ * 頼らない。同じ差分を何度読んでも同じ値になるので、本体の採番の重複を防ぐ鍵にもなる。
+ * 前の版の端末が書いた差分には無い（その差分は目印の台帳に入らず、採番もされない）。
+ */
+export function syncOpId(deviceId, deviceSequence) {
+  return `${deviceId}:${deviceSequence}`;
+}
+
+/** 差分の op_id。無い、または封筒の端末 ID・連番と食い違えば空。 */
+export function syncOpIdOf(packet) {
+  if (!isPlainObject(packet) || typeof packet.opId !== "string" || !packet.opId) return "";
+  return packet.opId === syncOpId(packet.deviceId, packet.deviceSequence) ? packet.opId : "";
+}
+
+/** op_id を端末 ID と連番に分ける。形が違えば null。 */
+export function parseSyncOpId(opId) {
+  if (typeof opId !== "string") return null;
+  const index = opId.lastIndexOf(":");
+  if (index <= 0) return null;
+  const deviceSequence = Number(opId.slice(index + 1));
+  if (!Number.isSafeInteger(deviceSequence) || deviceSequence <= 0) return null;
+  return { deviceId: opId.slice(0, index), deviceSequence };
+}
+
+/** 確定の知らせが台帳と食い違う（二重の採番）。同期を止める失敗の code。 */
+export const SYNC_CONFIRMATION_MISMATCH = "SYNC_CONFIRMATION_MISMATCH";
+
+export function syncConfirmationMismatch(message) {
+  return Object.assign(new Error(message), { code: SYNC_CONFIRMATION_MISMATCH });
+}
+
 /** 空の差分に残す封筒の欄。これ以外（entity・relay など）は抜く。 */
 export const RETIRED_ENVELOPE_FIELDS = Object.freeze([
   "format",
@@ -56,6 +88,9 @@ export const RETIRED_ENVELOPE_FIELDS = Object.freeze([
   "entityType",
   "entityId",
   "createdAt",
+  // 差分の目印（#841）。空にした後も、本体の採番と照合に使う。
+  "opId",
+  "baseSeq",
 ]);
 
 /** 送信済みの差分を、空の差分（retired）にする。移行で畳む種類だけを受ける（#751）。 */

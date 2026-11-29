@@ -26,7 +26,11 @@ import {
   assertSyncPacket,
   isRetiredSyncPacket,
   isUnknownEntityTypePacket,
+  parseSyncOpId,
   retiredSyncEnvelope,
+  syncConfirmationMismatch,
+  syncOpId,
+  syncOpIdOf,
 } from "./syncPacketContract.mjs";
 import {
   derivedRootMetaKey,
@@ -247,6 +251,7 @@ export class WorkspaceDatabase {
     this.db.pragma("foreign_keys = ON");
     this.migrate();
     this.ensurePerformanceIndexes();
+    this.ensureSyncOpLedger();
     this.deviceId = this.ensureMeta("device_id", uuid());
     this.workspaceId = this.ensureMeta("workspace_id", uuid());
     this.ensureMeta("theme_mode", "light");
@@ -2603,6 +2608,212 @@ export class WorkspaceDatabase {
       .run(timestamp, timestamp, deviceId);
   }
 
+  /**
+   * 差分の目印の台帳（#754 設計の確定 6・#841）。差分ごとの op_id（端末 ID と端末内の連番）と、
+   * 本体が振った確定の連番（seq）の対応を、この端末の手元に持つ。同期される記録ではなく、
+   * 同期フォルダの差分と、本体が書く確定の知らせ（devices/<本体>/confirmations/）から
+   * いつでも作り直せる派生の値。
+   *
+   * schema_version は上げない（ensurePerformanceIndexes と同じ考え）。上げると前の版の
+   * アプリが DB を開けなくなり、NAS の入れ替えの切り戻しも効かなくなる。前の版は、この表を
+   * 知らずに無視する。
+   *
+   * - seq が NULL の行は未確定。本体はこの行を、入った順（端末ごとの順は保たれる）に採番する。
+   * - op_id が主キーなので、同じ差分を二度読んでも二度採番しない。
+   * - confirmed_by は採番した本体、published_at はその本体が確定の知らせを書き出した時刻。
+   */
+  ensureSyncOpLedger() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS sync_op_ledger (
+        op_id TEXT PRIMARY KEY,
+        device_id TEXT NOT NULL,
+        device_sequence INTEGER NOT NULL,
+        entity_type TEXT,
+        entity_id TEXT,
+        base_seq INTEGER,
+        recorded_at TEXT NOT NULL,
+        seq INTEGER UNIQUE,
+        epoch INTEGER,
+        confirmed_by TEXT,
+        confirmed_at TEXT,
+        published_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_sync_op_ledger_device_v1
+        ON sync_op_ledger(device_id, seq);
+    `);
+  }
+
+  /** この端末が知っている確定の連番の最大（無ければ 0）。新しい差分の base_seq にする。 */
+  syncKnownConfirmedSeq() {
+    return Number(this.db.prepare("SELECT MAX(seq) AS seq FROM sync_op_ledger").get()?.seq || 0);
+  }
+
+  /**
+   * 差分を台帳に入れる（自端末で作った時と、他の端末の差分を取り込んだ時）。op_id の無い差分
+   * （前の版の端末が書いた物）と、op_id が封筒（端末 ID・連番）と食い違う差分は入れない。
+   * 既に確定の知らせで入っていた行には、記録の種類と ID だけを足す。
+   */
+  recordSyncOp(packet) {
+    const opId = syncOpIdOf(packet);
+    if (!opId) return false;
+    this.db
+      .prepare(
+        `
+      INSERT INTO sync_op_ledger(op_id, device_id, device_sequence, entity_type, entity_id, base_seq, recorded_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(op_id) DO UPDATE SET
+        entity_type = COALESCE(sync_op_ledger.entity_type, excluded.entity_type),
+        entity_id = COALESCE(sync_op_ledger.entity_id, excluded.entity_id),
+        base_seq = COALESCE(sync_op_ledger.base_seq, excluded.base_seq)
+    `,
+      )
+      .run(
+        opId,
+        String(packet.deviceId),
+        Number(packet.deviceSequence),
+        typeof packet.entityType === "string" ? packet.entityType : null,
+        packet.entityId === undefined || packet.entityId === null ? null : String(packet.entityId),
+        Number.isSafeInteger(packet.baseSeq) && packet.baseSeq >= 0 ? packet.baseSeq : null,
+        now(),
+      );
+    return true;
+  }
+
+  /**
+   * 本体として、未確定の差分に確定の連番を振る。入った順（rowid）に、今知っている最大の次から
+   * 振る。端末ごとの差分は、取り込みが連番の順を待つので、入った順がその端末の順になる。
+   * @returns {Array<{ opId: string, seq: number }>}
+   */
+  confirmPendingSyncOps({ epoch, primaryDeviceId }) {
+    return this.db.transaction(() => {
+      const pending = this.db
+        .prepare("SELECT op_id FROM sync_op_ledger WHERE seq IS NULL ORDER BY rowid")
+        .all();
+      if (!pending.length) return [];
+      let seq = this.syncKnownConfirmedSeq();
+      const timestamp = now();
+      const update = this.db.prepare(
+        `UPDATE sync_op_ledger
+            SET seq = ?, epoch = ?, confirmed_by = ?, confirmed_at = ?
+          WHERE op_id = ? AND seq IS NULL`,
+      );
+      return pending.map((row) => {
+        seq += 1;
+        update.run(seq, epoch, primaryDeviceId, timestamp, row.op_id);
+        return { opId: row.op_id, seq };
+      });
+    })();
+  }
+
+  /** この端末が本体として振り、まだ知らせを書き出していない確定（連番の順）。 */
+  unpublishedSyncConfirmations(primaryDeviceId) {
+    return this.db
+      .prepare(
+        `SELECT op_id, seq, epoch FROM sync_op_ledger
+          WHERE confirmed_by = ? AND published_at IS NULL AND seq IS NOT NULL
+          ORDER BY seq`,
+      )
+      .all(String(primaryDeviceId))
+      .map((row) => ({ opId: row.op_id, seq: row.seq, epoch: row.epoch }));
+  }
+
+  markSyncConfirmationsPublished(opIds) {
+    const update = this.db.prepare(
+      "UPDATE sync_op_ledger SET published_at = ? WHERE op_id = ? AND published_at IS NULL",
+    );
+    const timestamp = now();
+    this.db.transaction(() => {
+      for (const opId of opIds) update.run(timestamp, opId);
+    })();
+  }
+
+  /**
+   * 本体の確定の知らせを台帳に入れる。同じ op_id に別の連番、同じ連番に別の op_id が来たら、
+   * 二重の採番として全部を入れずに止める（code: SYNC_CONFIRMATION_MISMATCH）。
+   * 差分がまだ届いていない op_id も、端末 ID と連番を op_id から読んで先に入れておく。
+   * @returns {number} 新しく確定になった件数
+   */
+  applySyncConfirmations(entries, { epoch, primaryDeviceId }) {
+    return this.db.transaction(() => {
+      const byOp = this.db.prepare("SELECT seq FROM sync_op_ledger WHERE op_id = ?");
+      const bySeq = this.db.prepare("SELECT op_id FROM sync_op_ledger WHERE seq = ?");
+      const upsert = this.db.prepare(
+        `INSERT INTO sync_op_ledger(op_id, device_id, device_sequence, recorded_at, seq, epoch, confirmed_by, confirmed_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(op_id) DO UPDATE SET
+           seq = excluded.seq, epoch = excluded.epoch,
+           confirmed_by = excluded.confirmed_by, confirmed_at = excluded.confirmed_at
+         WHERE sync_op_ledger.seq IS NULL`,
+      );
+      let confirmed = 0;
+      const timestamp = now();
+      for (const entry of entries) {
+        const parsed = parseSyncOpId(entry?.opId);
+        if (!parsed || !Number.isSafeInteger(entry.seq) || entry.seq <= 0) {
+          throw syncConfirmationMismatch("確定の知らせの形が不正です。");
+        }
+        const known = byOp.get(entry.opId);
+        if (known && known.seq !== null && known.seq !== entry.seq) {
+          throw syncConfirmationMismatch(
+            `差分 ${entry.opId} に、別の確定の連番（${known.seq} と ${entry.seq}）が振られています。`,
+          );
+        }
+        const holder = bySeq.get(entry.seq);
+        if (holder && holder.op_id !== entry.opId) {
+          throw syncConfirmationMismatch(
+            `確定の連番 ${entry.seq} が、二つの差分（${holder.op_id} と ${entry.opId}）に振られています。`,
+          );
+        }
+        if (known?.seq === entry.seq) continue;
+        upsert.run(
+          entry.opId,
+          parsed.deviceId,
+          parsed.deviceSequence,
+          timestamp,
+          entry.seq,
+          epoch,
+          primaryDeviceId,
+          timestamp,
+        );
+        confirmed += 1;
+      }
+      return confirmed;
+    })();
+  }
+
+  /** この端末が作った差分のうち、まだ本体の確定が届いていない数。 */
+  syncUnconfirmedCount() {
+    return Number(
+      this.db
+        .prepare("SELECT COUNT(*) AS count FROM sync_op_ledger WHERE device_id = ? AND seq IS NULL")
+        .get(this.deviceId)?.count || 0,
+    );
+  }
+
+  /** 差分の op_id から、確定の連番を引く（無ければ null）。 */
+  syncConfirmedSeq(opId) {
+    const row = this.db.prepare("SELECT seq FROM sync_op_ledger WHERE op_id = ?").get(String(opId));
+    return row?.seq ?? null;
+  }
+
+  /** ある本体の確定の知らせを、どのファイルまで読んだか（ファイル名。無ければ空）。 */
+  syncConfirmationsReadThrough(sourceDeviceId) {
+    return (
+      this.db
+        .prepare("SELECT value FROM workspace_meta WHERE key = ?")
+        .get(`sync_confirmations_read:${sourceDeviceId}`)?.value || ""
+    );
+  }
+
+  setSyncConfirmationsReadThrough(sourceDeviceId, fileName) {
+    this.db
+      .prepare(
+        `INSERT INTO workspace_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(`sync_confirmations_read:${sourceDeviceId}`, String(fileName));
+  }
+
   /** 自端末が最後に採番した差分の連番。共有フォルダに公開済みの連番との照合に使う。 */
   syncDeviceSequence() {
     return Number(this.ensureMeta("sync_device_sequence", "0")) || 0;
@@ -2665,6 +2876,10 @@ export class WorkspaceDatabase {
       parentRevisionIds: parents,
       deviceId: this.deviceId,
       deviceSequence: sequence,
+      // 差分の目印（#841）。op_id は重複を防ぐ鍵、base_seq は競合を見る基準（作った時点で
+      // この端末が知っていた本体の確定の連番の最大）。端末が仮の連番を振ることはしない。
+      opId: syncOpId(this.deviceId, sequence),
+      baseSeq: this.syncKnownConfirmedSeq(),
       entityType: type,
       entityId: entity.id,
       entity,
@@ -2679,6 +2894,7 @@ export class WorkspaceDatabase {
     `,
       )
       .run(changeId, sequence, JSON.stringify(packet), timestamp);
+    this.recordSyncOp(packet);
     if (!relayRevisionId) this.setSyncHead(type, entity.id, changeId);
     return packet;
   }
