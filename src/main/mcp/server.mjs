@@ -855,12 +855,57 @@ export function createTaskenMcpServer(options = {}) {
     cwd: shortLine(2000).optional().describe("Resolved to a registered repository; never stored."),
   };
   /**
+   * 前の版の作業報告の欄の名前（#755 束10b）。古い手順書のAIが送っても黙って落とさないよう、意味が同じ
+   * 欄だけを記録の欄へ写す（mapLegacyReportFields）。上限は写す先と同じにし、超えたら古い名前で断る。
+   * 写す先の無い欄（executor_kind・expected_version・work_attempt_id など）は schema に無いので捨てる。
+   */
+  const legacyName = z.array(shortLine(limits.changedItem)).max(limits.changedReceived).optional();
+  const legacyList = z.array(shortLine(limits.listItem)).max(limits.listItems).optional();
+  const legacyReportFields = {
+    verification: legacyList,
+    remaining_work: legacyList,
+    needed_input: legacyList,
+    completed_items: legacyName,
+    changed_or_created_items: legacyName,
+    retained_artifacts: legacyName,
+    external_references: z
+      .array(z.object({ display_label: shortLine(limits.changedItem) }).passthrough())
+      .max(limits.changedReceived)
+      .optional(),
+    model: shortLine(limits.label).optional(),
+    executor_label: shortLine(limits.label).optional(),
+    reported_at: optionalTimestamp,
+  };
+  /** 古い名前の欄を、同じ意味の記録の欄へ足す。新しい名前と両方あれば、新しい名前を先に並べる。 */
+  const mapLegacyReportFields = (args) => {
+    const join = (...lists) => {
+      const values = lists.flatMap((list) => list || []);
+      return values.length ? [...new Set(values)] : undefined;
+    };
+    return {
+      ...args,
+      changed: join(
+        args.changed,
+        args.changed_or_created_items,
+        args.completed_items,
+        args.retained_artifacts,
+        args.external_references?.map((reference) => reference.display_label),
+      ),
+      verified: join(args.verified, args.verification),
+      remaining: join(args.remaining, args.remaining_work, args.needed_input),
+      model_label: args.model_label ?? args.model,
+      client_label: args.client_label ?? args.executor_label,
+      ended_at: args.ended_at ?? args.reported_at,
+    };
+  };
+  /**
    * task_idは、その作業が扱ったTaskをtask_idsへ足すだけ（#755 束10b）。前の版の、委任したTaskの
    * 作業報告の案（task_work）は作らない。どちらの形でも、AIの作業の記録を1件書く。
    */
   const workReportSchema = z
     .object({
       ...agentWorkFields,
+      ...legacyReportFields,
       idempotency_key: shortLine(200),
       caller: shortLine(200),
       source_session: shortLine(200).optional(),
@@ -891,7 +936,8 @@ export function createTaskenMcpServer(options = {}) {
    * AIの作業を1件書く。本人の記録（Task・Note・Theme）には触らない。書き手はcaller（HTTPは検証済みの
    * client名）で、Coreが記録に固定する。statusのprogressは「途中」（partial）として残す。
    */
-  const recordAgentWork = (args) => {
+  const recordAgentWork = (input) => {
+    const args = mapLegacyReportFields(input);
     const taskIds = [
       ...new Set([...(args.task_id ? [args.task_id] : []), ...(args.task_ids || [])]),
     ];
