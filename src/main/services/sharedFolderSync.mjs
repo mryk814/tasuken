@@ -1805,6 +1805,18 @@ export class SharedFolderSyncService {
         throw new Error("移す先の Sync/ に、別のWorkspaceの同期フォルダがあります。");
       }
     }
+    // 本体の引っ越し（#843）の途中は移さない。依頼（tasken-handover.json）は写しの対象外なので、
+    // 移すと依頼が消え、採番を止めた旧本体と依頼した端末が新しい場所で食い違う。
+    // 世代が進んで読み捨てになった古い依頼では止めない（残っていても害が無く、止め続けないため）。
+    const pendingHandover = await readHandoverRequest(oldDirectory, this.repository.workspaceId);
+    if (pendingHandover) {
+      const designation = await readPrimaryDesignation(oldDirectory, this.repository.workspaceId);
+      if (designation.state !== "valid" || pendingHandover.fromEpoch >= designation.epoch) {
+        throw new Error(
+          "本体の引っ越しの途中のため止めました。引っ越しを終えるか、設定の「つなぎ先」で依頼を取りやめてから移してください。",
+        );
+      }
+    }
     // ゲートの前に、自端末の status.json をこの版の印つきで出し直す。
     this.publishedStatus = null;
     this.statusRetryAt = 0;

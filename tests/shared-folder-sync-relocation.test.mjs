@@ -9,6 +9,11 @@ import {
   SharedFolderSyncService,
   SYNC_PACKET_FILE_PATTERN,
 } from "../src/main/services/sharedFolderSync.mjs";
+import {
+  readPrimaryDesignation,
+  writePrimaryDesignation,
+} from "../src/main/services/primaryDesignation.mjs";
+import { writeHandoverRequest } from "../src/main/services/primaryHandover.mjs";
 
 // 同期フォルダの引っ越し（段 5・#813／設計 #803 2.1）の受け入れ試験。
 // 架空の端末・Workspace だけで確かめる。
@@ -123,6 +128,43 @@ test("relocation gate stops and names a device without the relocatable mark", as
     await assert.rejects(setup.firstSync.relocateSyncFolder(), new RegExp(legacyId));
     assert.equal(readJson(path.join(setup.shared, "tasken-sync.json")).formatVersion, 1);
     assert.equal(setup.first.getPreference("sharedSyncDirectory"), setup.shared);
+  } finally {
+    setup.close();
+  }
+});
+
+test("relocation gate stops during a primary handover and passes once the request is stale", async () => {
+  const setup = createSetup();
+  try {
+    setup.first.save("task", task("task-a", "Desktop task"));
+    await setup.firstSync.configure(setup.shared);
+    await setup.secondSync.configure(setup.shared);
+    const workspaceId = setup.first.workspaceId;
+    const designation = await readPrimaryDesignation(setup.shared, workspaceId);
+    assert.equal(designation.state, "valid");
+    // 依頼は写しの対象外なので、引っ越しの途中に移すと依頼が消える。止まることを確かめる。
+    await writeHandoverRequest(setup.shared, {
+      workspaceId,
+      fromEpoch: designation.epoch,
+      toDeviceId: setup.second.deviceId,
+    });
+    await assert.rejects(setup.firstSync.relocateSyncFolder(), /本体の引っ越しの途中/);
+    assert.equal(readJson(path.join(setup.shared, "tasken-sync.json")).formatVersion, 1);
+    assert.equal(setup.first.getPreference("sharedSyncDirectory"), setup.shared);
+
+    // 世代が進んで読み捨てになった依頼は、残っていても止めない。
+    await writePrimaryDesignation(setup.shared, {
+      workspaceId,
+      primaryDeviceId: setup.second.deviceId,
+      epoch: designation.epoch + 1,
+      handoverSeq: 0,
+    });
+    const result = await setup.firstSync.relocateSyncFolder();
+    assert.equal(result.to, setup.newShared);
+    assert.equal(
+      readJson(path.join(setup.newShared, "tasken-primary.json")).epoch,
+      designation.epoch + 1,
+    );
   } finally {
     setup.close();
   }
