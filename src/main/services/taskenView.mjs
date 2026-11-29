@@ -1015,6 +1015,16 @@ export class TaskenViewService {
     this.armTimer();
   }
 
+  /**
+   * 本体の指定先が変わった時（#838）。指定の正本は同期フォルダにあり、起動の直後はまだ
+   * 読めていないので、指定で書き手になる端末では起動時の作り直しが飛んでいる。
+   * 分かった時に、起動時と同じく粗い判定を使わずに全部を比べ直す。書き手でなければ何もしない。
+   */
+  designationChanged() {
+    if (this.stopped) return;
+    void this.runScheduled("designation");
+  }
+
   /** 次に作る時刻。静かになった時か、待ちの上限の早い方。ただし前回から最短間隔は空ける。 */
   scheduledAtMs() {
     const quietAt = this.lastRequestAtMs + TASKEN_VIEW_QUIET_MS;

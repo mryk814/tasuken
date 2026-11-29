@@ -223,3 +223,58 @@ test("同期を切った端末は、相手がいないので自分の記録の�
     world.close();
   }
 });
+
+test("指定が分かった時と変わった時に知らせ、同期フォルダを読めない回は前の判定を持ち越さない", async () => {
+  const world = createDevices();
+  try {
+    let changes = 0;
+    const service = new SharedFolderSyncService(world.first.database, () => {}, "", "", {
+      onDesignationChanged: () => {
+        changes += 1;
+      },
+    });
+    await service.configure(world.shared);
+    assert.equal(service.authority().reason, "designated");
+    assert.equal(changes, 1, "起動直後の未知から、指定が分かった時に 1 回");
+    await service.syncNow();
+    assert.equal(changes, 1, "変わらない回では知らせない");
+    // 同期フォルダの manifest が読めなくなった（外れた・消えた）回は、指定を読む前に失敗する。
+    const manifestPath = path.join(world.shared, "tasken-sync.json");
+    const manifest = fs.readFileSync(manifestPath, "utf8");
+    fs.rmSync(manifestPath);
+    await assert.rejects(service.syncNow());
+    assert.equal(service.authority().primary, false);
+    assert.equal(service.authority().reason, "unknown");
+    assert.equal(changes, 2);
+    fs.writeFileSync(manifestPath, manifest);
+    await service.syncNow();
+    assert.equal(service.authority().reason, "designated");
+    assert.equal(changes, 3);
+  } finally {
+    world.close();
+  }
+});
+
+test("manifest だけ消えたフォルダに残る前の指定は上書きせず、選び直した先では前の世代を持ち越さない", async () => {
+  const world = createDevices();
+  try {
+    const workspaceId = world.first.database.workspaceId;
+    fs.mkdirSync(world.shared, { recursive: true });
+    await writePrimaryDesignation(world.shared, {
+      workspaceId,
+      primaryDeviceId: "device-elsewhere",
+      epoch: 3,
+    });
+    await world.first.service.configure(world.shared);
+    assert.equal(world.first.service.status().state, "idle");
+    assert.equal(world.first.service.authority().reason, "other");
+    assert.equal(world.first.service.authority().epoch, 3);
+    // 世代 3 を見た後で、世代 1 の別の同期フォルダを選び直しても、そこでは自分が本体になれる。
+    const another = path.join(world.root, "another-shared");
+    await world.first.service.configure(another);
+    assert.equal(world.first.service.authority().reason, "designated");
+    assert.equal(world.first.service.authority().epoch, 1);
+  } finally {
+    world.close();
+  }
+});

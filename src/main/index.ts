@@ -2153,6 +2153,7 @@ async function startDesktopApp(): Promise<void> {
     {
       onWorkspaceAdopted: (previousWorkspaceId: string, workspaceId: string) =>
         taskenRoot.workspaceAdopted(previousWorkspaceId, workspaceId),
+      onDesignationChanged: () => taskenView.designationChanged(),
     },
   );
   // Feedの外部リンクPreview。派生キャッシュなので正本DBには触れず、

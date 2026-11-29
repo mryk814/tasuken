@@ -215,6 +215,9 @@ export class SharedFolderSyncService {
     // Workspace を引き継いだ後に呼ぶ（#809 の Tasken ルートの目印の書き換え）。失敗しても参加は止めない。
     this.onWorkspaceAdopted =
       typeof options.onWorkspaceAdopted === "function" ? options.onWorkspaceAdopted : () => {};
+    // 信じてよい本体の指定先が変わった後に呼ぶ（#838）。
+    this.onDesignationChanged =
+      typeof options.onDesignationChanged === "function" ? options.onDesignationChanged : () => {};
     this.repository = repository;
     this.notifyWorkspaceChanged = notifyWorkspaceChanged;
     this.attachmentDirectory = attachmentDirectory;
@@ -281,13 +284,36 @@ export class SharedFolderSyncService {
   /** 同期フォルダの本体の指定を読み直し、authority() の元にする。 */
   async refreshDesignation(directory) {
     const designation = await readPrimaryDesignation(directory, this.repository.workspaceId);
-    this.designation = designation;
+    this.setDesignation(designation);
     // 判定（superseded）より後で世代を進める。今回の値そのものは古くない。
     const authority = this.authority();
     if (designation.state === "valid" && authority.reason !== "superseded") {
       this.highestEpochSeen = Math.max(this.highestEpochSeen, designation.epoch);
     }
     return authority;
+  }
+
+  /**
+   * 判定の元を差し替え、指定先が変わったら知らせる。起動の直後は指定がまだ分からず、
+   * View の起動時の作り直しなど、指定で決まる処理が飛ぶので、分かった時に呼び直してもらう。
+   */
+  setDesignation(designation) {
+    const before = this.designatedPrimaryDeviceId();
+    this.designation = designation;
+    if (this.designatedPrimaryDeviceId() === before) return;
+    try {
+      this.onDesignationChanged();
+    } catch (error) {
+      console.warn(
+        `[tasken-sync] 本体の指定の変化の後の処理に失敗しました: ${syncErrorMessage(error)}`,
+      );
+    }
+  }
+
+  /** 別の同期フォルダ・Workspace に移る時、前の場所で読んだ指定と世代を持ち越さない。 */
+  forgetDesignation() {
+    this.highestEpochSeen = 0;
+    this.setDesignation(null);
   }
 
   start() {
@@ -426,6 +452,8 @@ export class SharedFolderSyncService {
       if (!followed) throw this.relocatedError();
       directory = followed;
     }
+    // 選び直した同期フォルダ（別の場所・別の Workspace もありうる）で、前に読んだ指定と世代を使わない。
+    this.forgetDesignation();
     let manifest = await this.readManifest(directory);
     if (!manifest) {
       manifest = {
@@ -438,11 +466,19 @@ export class SharedFolderSyncService {
       // 同期フォルダを作った端末を、最初の本体にする（世代 1）。既にある同期フォルダへ
       // 参加する端末は書かない（2 台が同時に自分を指定し合わないため）。指定の無い既存の
       // 同期フォルダは、本人が本体を決めるまで「未指定」のまま、今までどおり同期する。
-      await writePrimaryDesignation(directory, {
-        workspaceId: manifest.workspaceId,
-        primaryDeviceId: this.repository.deviceId,
-        epoch: 1,
-      });
+      // manifest だけが消えたフォルダに前の指定が残っていたら、それを正として上書きしない。
+      // 指定を書けなくても参加は止めない（未指定のまま同期し、本体の扱いは「未指定」と出る）。
+      try {
+        if ((await readPrimaryDesignation(directory, manifest.workspaceId)).state === "absent") {
+          await writePrimaryDesignation(directory, {
+            workspaceId: manifest.workspaceId,
+            primaryDeviceId: this.repository.deviceId,
+            epoch: 1,
+          });
+        }
+      } catch (error) {
+        console.warn(`[tasken-sync] 本体の指定を書けませんでした: ${syncErrorMessage(error)}`);
+      }
     } else if (manifest.workspaceId !== this.repository.workspaceId) {
       const previousWorkspaceId = this.repository.workspaceId;
       this.repository.adoptSyncWorkspace(manifest.workspaceId);
@@ -464,6 +500,7 @@ export class SharedFolderSyncService {
   disable() {
     this.repository.setPreference("sharedSyncEnabled", false);
     this.state = "off";
+    this.forgetDesignation();
     return this.status();
   }
 
@@ -523,6 +560,7 @@ export class SharedFolderSyncService {
     let directory = String(this.repository.getPreference("sharedSyncDirectory") || "");
     if (!directory) throw new Error("同期フォルダが設定されていません。");
     this.state = "syncing";
+    let designationRead = false;
     try {
       // 同期フォルダの引っ越し（段 5）の道しるべがあれば、先に従う。従えなければ、
       // 古い場所へ黙って書き続けずに止めて知らせる（送信待ちは手元に残る）。
@@ -545,6 +583,7 @@ export class SharedFolderSyncService {
       }
       // 本体かどうかを、この回の始めに同期フォルダの指定から決め直す（#838）。
       await this.refreshDesignation(directory);
+      designationRead = true;
       this.repository.ensureSyncBaseline();
       const attachments = await syncMarkdownImageAttachments({
         sharedDirectory: directory,
@@ -595,6 +634,9 @@ export class SharedFolderSyncService {
       this.state = this.repository.syncConflictCount() ? "conflict" : "idle";
       return this.status();
     } catch (error) {
+      // 指定を読む前に失敗した回（同期フォルダが読めない・外れた等）は、前の回の判定を
+      // 持ち越さない。読めない間に本体として振る舞い続けないため（unknown に倒す）。
+      if (!designationRead) this.setDesignation(null);
       this.state = "error";
       this.lastFailure = failureState(error);
       if (error && error.code === "SYNC_IMAGE_WAITING") {
@@ -1025,7 +1067,14 @@ export class SharedFolderSyncService {
     };
     await copyFile(this.manifestPath(source), this.manifestPath(target));
     // 本体の指定（#838）も一緒に移す。無ければ移さない（未指定のまま）。
-    if (await exists(path.join(source, PRIMARY_DESIGNATION_FILE))) {
+    // 移し先に同じか新しい世代の指定があれば、世代を巻き戻さないよう上書きしない。
+    const workspaceId = this.repository.workspaceId;
+    const sourceDesignation = await readPrimaryDesignation(source, workspaceId);
+    const targetDesignation = await readPrimaryDesignation(target, workspaceId);
+    if (
+      sourceDesignation.state === "valid" &&
+      !(targetDesignation.state === "valid" && targetDesignation.epoch >= sourceDesignation.epoch)
+    ) {
       await copyFile(
         path.join(source, PRIMARY_DESIGNATION_FILE),
         path.join(target, PRIMARY_DESIGNATION_FILE),
