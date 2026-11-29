@@ -1,1 +1,6 @@
-npx lint-staged
+# --no-stash: lint-staged の既定のバックアップは、すべての worktree が共有する refs/stash に積み、
+# 後で「一覧の何番目か」を数え直して drop する。並行の worktree で同時に commit すると番号がずれ、
+# 他の commit のバックアップや、誰かの手の stash を drop する（FAILURES.md 2026-11-29）。
+# 一部だけ stage したファイルの未 stage の変更は、stash でなく worktree ごとの .git の patch で隠して戻すので、
+# --no-stash でも守られる。失うのは「タスクが失敗したときに元の状態へ巻き戻す」ことだけ。
+npx lint-staged --no-stash
