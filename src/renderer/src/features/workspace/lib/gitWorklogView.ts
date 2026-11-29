@@ -1,8 +1,9 @@
 /**
  * git 作業ログの View の計算（#836 段3）。どれも純粋関数で、射影（#835）を読むだけ。
  *
- * - 作業ブロックの束ねは射影に焼かない。閾値を変えても読み取り器を流し直さずに済むよう、表示のたびに
- *   同じ入力から同じ結果を作る（#829 の決定）。
+ * - 並べ方は「日（縦）× リポ（横の列）」。列の中は Git Graph のような枝の図つきの行で、図は射影に焼かず
+ *   表示のたびに同じ入力から同じ結果を作る（絞り込みで隠れたコミットは、見えている祖先へ線をつなぐ）。
+ * - 書いた AI は本文末尾の `Co-Authored-By:` trailer から読む（作者はどのリポでも本人なので）。
  * - 参照リンクは、読み取り器が拾ったトークンと manifest の基底 URL から、ホスト種別ごとの決まりで組む。
  *   種別が分からないリポはリンクにしない（壊れたリンクを出さない）。
  * - 解釈（要約・自動分類）は入れない。ここで作るのは並べ方と束ね方だけ。
@@ -14,12 +15,6 @@ import type {
   GitWorklogReference,
 } from "../../../../../shared/ipc/contracts";
 
-/** 同じまとまりの中で、隣り合うコミットがこれ以上空いたら別の作業ブロックにする。 */
-export const WORK_BLOCK_GAP_MINUTES = 60;
-/** 作業ブロックがこの件数を超えたときだけ、折り畳みを出す。 */
-export const WORK_BLOCK_COLLAPSE_THRESHOLD = 8;
-/** 折り畳んだブロックが見せる件数（新しい方から）。 */
-export const WORK_BLOCK_COLLAPSED_VISIBLE = 5;
 /** 作者の色（カテゴリ色 chart-1〜6）の数。 */
 export const AUTHOR_COLOR_COUNT = 6;
 
@@ -129,7 +124,302 @@ export function groupAuthors(commits: readonly GitWorklogCommit[]): WorklogAutho
     .sort((a, b) => b.commitCount - a.commitCount || compareText(a.key, b.key));
 }
 
-// ---- タイムライン（日 → リポ → 作業ブロック → コミット） ----------------------------------
+// ---- 書いた AI（Co-Authored-By の trailer） ------------------------------------------------
+
+/**
+ * コミットを書いた AI。作者（git の author）はどのリポでも本人なので、誰が書いたかは
+ * メッセージ末尾の `Co-Authored-By:` trailer にしか残らない（Claude Code・Cursor が付ける）。
+ */
+export interface WorklogAgent {
+  /** 絞り込みと色の鍵。家族とモデルの小文字（例 `claude:opus 5.5`）。 */
+  key: string;
+  family: "claude" | "codex" | "opencode" | "cursor" | "gemini" | "copilot";
+  /** 画面に出す短い名前（例 `Opus 5.5`・`Codex`）。 */
+  label: string;
+  /** trailer に書かれた名前のまま（例 `Claude Opus 5.5`）。 */
+  name: string;
+  /** 色（カテゴリ色 chart-1〜6 の番号）。 */
+  colorIndex: number;
+}
+
+/**
+ * 他のエージェントへ渡すコミットメッセージの書き方（画面の「書き方をコピー」）。
+ * ここに書いた形を、この画面が読む（parseAgent・CROSS_REPO_REF・読み取り器の参照抽出）。
+ */
+export const COMMIT_MESSAGE_RULE = `コミットメッセージの書き方（Tasken の git 作業ログが、参照と書いた AI を読み取れる形）
+- 1 行目: 何を変えたかを日本語の 1 文で。issue・PR があれば末尾に (#123)。
+- 2 行目は空ける。本文には、なぜ変えたか・判断・確かめたことを書く。
+- 別のリポの issue は、持ち主付きで mryk814/awai#125 と書く（同じリポなら #123 だけ）。
+- 最後に空行を 1 つ置き、書いた AI を trailer で 1 行残す（必須。道具とモデルの名前、メール）:
+  Co-Authored-By: Claude <モデル名> <noreply@anthropic.com>
+  Co-Authored-By: Codex <モデル名> <noreply@openai.com>
+  Co-Authored-By: OpenCode <モデル名> <noreply@opencode.ai>
+`;
+
+/** trailer が無いコミットの鍵（Codex・OpenCode は今のところ何も残さない）。 */
+export const NO_AGENT_KEY = "none";
+
+const CO_AUTHOR_LINE = /^co-authored-by:[ \t]*(.+?)[ \t]*<([^>\n]*)>[ \t]*$/gim;
+
+const AGENT_FAMILIES: Array<{
+  family: WorklogAgent["family"];
+  prefix: RegExp;
+  email: RegExp;
+  fallback: string;
+}> = [
+  { family: "claude", prefix: /^claude\b\s*/i, email: /@anthropic\.com$/i, fallback: "Claude" },
+  { family: "codex", prefix: /^codex\b\s*/i, email: /@openai\.com$/i, fallback: "Codex" },
+  { family: "opencode", prefix: /^opencode\b\s*/i, email: /@opencode\.ai$/i, fallback: "OpenCode" },
+  {
+    family: "cursor",
+    prefix: /^cursor(?: agent)?\b\s*/i,
+    email: /@cursor\.com$/i,
+    fallback: "Cursor",
+  },
+  { family: "gemini", prefix: /^gemini\b\s*/i, email: /@google\.com$/i, fallback: "Gemini" },
+  { family: "copilot", prefix: /^copilot\b\s*/i, email: /copilot/i, fallback: "Copilot" },
+];
+
+/**
+ * AI の色（カテゴリ色 chart-1〜6 の番号）。細い列では点だけで見分けるので、よく出る組み合わせ
+ * （Claude のモデルどうし、Claude と Codex）が同じ色にならないよう決めておき、知らない物は名前から決める。
+ */
+function agentColorIndex(family: WorklogAgent["family"], label: string): number {
+  const lower = label.toLowerCase();
+  if (family === "claude") {
+    if (lower.startsWith("opus")) return 3;
+    if (lower.startsWith("fable")) return 4;
+    if (lower.startsWith("sonnet")) return 1;
+    if (lower.startsWith("haiku")) return 2;
+  }
+  if (family === "codex") return 2;
+  if (family === "opencode") return 0;
+  if (family === "cursor" || family === "copilot") return 5;
+  let hash = 0;
+  for (const char of lower) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
+  return hash % 6;
+}
+
+/** trailer の名前とメール 1 組を AI として読む。人の共著者は null。 */
+export function parseAgent(name: string, email: string): WorklogAgent | null {
+  const trimmed = name.trim();
+  for (const entry of AGENT_FAMILIES) {
+    const byName = entry.prefix.test(trimmed);
+    if (!byName && !entry.email.test(email.trim())) continue;
+    // Claude は家族名を外したモデル名（Opus 5.5）、ほかはモデルが無ければ家族名だけ。
+    const model = byName ? trimmed.replace(entry.prefix, "").trim() : trimmed;
+    const label =
+      entry.family === "claude"
+        ? model || entry.fallback
+        : model && model.toLowerCase() !== entry.fallback.toLowerCase()
+          ? `${entry.fallback} ${model}`
+          : entry.fallback;
+    return {
+      key: `${entry.family}:${label.toLowerCase()}`,
+      family: entry.family,
+      label,
+      name: trimmed,
+      colorIndex: agentColorIndex(entry.family, label),
+    };
+  }
+  return null;
+}
+
+const agentCache = new WeakMap<GitWorklogCommit, WorklogAgent[]>();
+
+/** コミットの本文の trailer から、書いた AI を出現順に返す（同じ AI は 1 回）。 */
+export function commitAgents(commit: Pick<GitWorklogCommit, "body">): WorklogAgent[] {
+  const cached = agentCache.get(commit as GitWorklogCommit);
+  if (cached) return cached;
+  const agents: WorklogAgent[] = [];
+  for (const match of commit.body.matchAll(CO_AUTHOR_LINE)) {
+    const agent = parseAgent(match[1], match[2]);
+    if (agent && !agents.some((known) => known.key === agent.key)) agents.push(agent);
+  }
+  agentCache.set(commit as GitWorklogCommit, agents);
+  return agents;
+}
+
+/** 絞り込みに使う鍵。AI の trailer が無いコミットは NO_AGENT_KEY。 */
+export function commitAgentKeys(commit: Pick<GitWorklogCommit, "body">): string[] {
+  const agents = commitAgents(commit);
+  return agents.length > 0 ? agents.map((agent) => agent.key) : [NO_AGENT_KEY];
+}
+
+/**
+ * 画面に出す本文。AI の `Co-Authored-By:` 行は印で出すので本文から外す（人の共著者と他の trailer は残す）。
+ */
+export function displayBody(body: string): string {
+  return body
+    .replace(CO_AUTHOR_LINE, (line, name: string, email: string) =>
+      parseAgent(name, email) ? "\u0000" : line,
+    )
+    .split("\n")
+    .filter((line) => line !== "\u0000")
+    .join("\n")
+    .replace(/\s+$/, "");
+}
+
+export interface WorklogAgentSummary extends WorklogAgent {
+  commitCount: number;
+}
+
+/** 出てくる AI を件数の多い順に並べる。trailer の無いコミットは最後に NO_AGENT_KEY でまとめる。 */
+export function groupAgents(commits: readonly GitWorklogCommit[]): WorklogAgentSummary[] {
+  const byKey = new Map<string, WorklogAgentSummary>();
+  let none = 0;
+  for (const commit of commits) {
+    const agents = commitAgents(commit);
+    if (agents.length === 0) none += 1;
+    for (const agent of agents) {
+      const entry = byKey.get(agent.key);
+      if (entry) entry.commitCount += 1;
+      else byKey.set(agent.key, { ...agent, commitCount: 1 });
+    }
+  }
+  const list = [...byKey.values()].sort(
+    (a, b) => b.commitCount - a.commitCount || compareText(a.key, b.key),
+  );
+  if (none > 0 && list.length > 0) {
+    list.push({
+      key: NO_AGENT_KEY,
+      family: "claude",
+      label: "記録なし",
+      name: "",
+      colorIndex: -1,
+      commitCount: none,
+    });
+  }
+  return list;
+}
+
+// ---- 枝の図（Git Graph の形） -------------------------------------------------------------
+
+/** 枝の色（カテゴリ色 chart-1〜6）の数。 */
+export const GRAPH_COLOR_COUNT = 6;
+/**
+ * 1 行に描く列の上限（広げた列・同じ幅の列・細い列）。超えた列は右端に寄せて描く
+ * （worktree のブランチが多いリポでも件名の幅を残す）。
+ */
+export const GRAPH_MAX_COLUMNS = { focused: 6, even: 3, narrow: 3 } as const;
+
+/** 列 from から列 to への線。上半分は行の上端から点まで、下半分は点から行の下端まで。 */
+export interface GraphSegment {
+  from: number;
+  to: number;
+  color: number;
+}
+
+export interface GraphRow {
+  /** 点を置く列。 */
+  column: number;
+  color: number;
+  top: GraphSegment[];
+  bottom: GraphSegment[];
+  /** この行の下へ続く列（行が開いて高くなっても、下端まで線を延ばす）。 */
+  through: GraphSegment[];
+  /** この行で使う列の数（描く幅）。 */
+  width: number;
+}
+
+interface GraphState {
+  /** 列ごとに、次に来るのを待っているコミット。 */
+  columns: Array<string | null>;
+  colors: number[];
+  nextColor: number;
+  placed: Set<string>;
+}
+
+function newGraphState(): GraphState {
+  return { columns: [], colors: [], nextColor: 0, placed: new Set() };
+}
+
+function freeColumn(state: GraphState, avoid: number): number {
+  const index = state.columns.findIndex((hash, at) => hash === null && at !== avoid);
+  return index >= 0 ? index : state.columns.length;
+}
+
+function openColumn(state: GraphState, index: number, hash: string): void {
+  state.columns[index] = hash;
+  state.colors[index] = state.nextColor;
+  state.nextColor = (state.nextColor + 1) % GRAPH_COLOR_COUNT;
+}
+
+/**
+ * 1 行ぶん枝の図を進める（git log --graph と同じ考え方）。列は詰め直さない（線が横へ跳ねない）。
+ * parents は見えている親（絞り込みで隠れた親は、見えている祖先に付け替え済み）。
+ */
+function advanceGraph(state: GraphState, hash: string, parents: readonly string[]): GraphRow {
+  const { columns, colors } = state;
+  let column = columns.indexOf(hash);
+  // どの列も待っていない＝枝の先端。新しい列を開き、上からの線は引かない。
+  const isTip = column < 0;
+  if (isTip) {
+    column = freeColumn(state, -1);
+    openColumn(state, column, hash);
+  }
+  const color = colors[column];
+  const top: GraphSegment[] = [];
+  for (let index = 0; index < columns.length; index += 1) {
+    if (columns[index] === null) continue;
+    if (columns[index] === hash) {
+      if (!(isTip && index === column)) top.push({ from: index, to: column, color: colors[index] });
+      if (index !== column) columns[index] = null;
+    } else {
+      top.push({ from: index, to: index, color: colors[index] });
+    }
+  }
+  // 点の列は、最初の親を待つ列になる。親がもう上に出ている（日付の逆転）・窓の外なら閉じる。
+  const bottom: GraphSegment[] = [];
+  const opened = new Set<number>();
+  const [first, ...rest] = parents.filter((parent) => !state.placed.has(parent));
+  columns[column] = null;
+  if (first !== undefined) {
+    const waiting = columns.indexOf(first);
+    if (waiting >= 0 && waiting < column) {
+      // 親を左の列がもう待っている（ブランチが本線へ戻る）。この列はここで閉じて左へ合流する。
+      bottom.push({ from: column, to: waiting, color });
+    } else if (waiting > column) {
+      // 親を右の列が待っている。左の列（この行）を本線として残し、右の列を寄せて閉じる。
+      columns[column] = first;
+      columns[waiting] = null;
+      bottom.push({ from: column, to: column, color });
+      bottom.push({ from: waiting, to: column, color: colors[waiting] });
+    } else {
+      columns[column] = first;
+      bottom.push({ from: column, to: column, color });
+    }
+  }
+  for (const parent of rest) {
+    let target = columns.indexOf(parent);
+    if (target < 0) {
+      target = freeColumn(state, column);
+      openColumn(state, target, parent);
+      opened.add(target);
+    }
+    bottom.push({ from: column, to: target, color: colors[target] });
+  }
+  const through: GraphSegment[] = [];
+  for (let index = 0; index < columns.length; index += 1) {
+    if (columns[index] === null) continue;
+    through.push({ from: index, to: index, color: colors[index] });
+    if (index !== column && !opened.has(index) && top.some((segment) => segment.from === index)) {
+      bottom.push({ from: index, to: index, color: colors[index] });
+    }
+  }
+  while (columns.length > 0 && columns[columns.length - 1] === null) {
+    columns.pop();
+    colors.pop();
+  }
+  state.placed.add(hash);
+  const used = [column, ...top.flatMap((s) => [s.from, s.to]), ...bottom.map((s) => s.to)];
+  return { column, color, top, bottom, through, width: Math.max(...used) + 1 };
+}
+
+// ---- タイムライン（日 → リポの列 → 枝の図つきのコミット） ----------------------------------
+
+/** 同じリポの中で、前の行からこれ以上さかのぼったら、間を空けて作業の切れ目を見せる。 */
+export const WORK_GAP_MINUTES = 60;
 
 export interface WorklogChangeTotals {
   files: number;
@@ -137,31 +427,31 @@ export interface WorklogChangeTotals {
   deleted: number;
 }
 
-export interface WorklogBlock {
-  /** 画面の鍵。日・リポ・まとまり・最初のコミットで決まり、絞り込みで変わらない。 */
-  key: string;
-  branchHint: string | null;
-  /** 手がかりの出どころ。merge-subject と null は、もう無いブランチ（統合済み）。 */
-  hintSource: string | null;
-  authorKey: string;
-  /** 新しい順。 */
-  commits: GitWorklogCommit[];
-  startMs: number;
-  endMs: number;
-  totals: WorklogChangeTotals;
+export interface WorklogLaneRow {
+  commit: GitWorklogCommit;
+  graph: GraphRow;
+  /** 前の行（同じ日・同じリポ）から WORK_GAP_MINUTES 以上さかのぼる。 */
+  gapBefore: boolean;
 }
 
-export interface WorklogRepoGroup {
+export interface WorklogLaneDay {
   repoId: string;
-  /** 新しい順。 */
-  blocks: WorklogBlock[];
-  commitCount: number;
+  /** 上から下へ描く順（子を親より上に、その中で新しい順）。 */
+  rows: WorklogLaneRow[];
+  totals: WorklogChangeTotals;
 }
 
 export interface WorklogDay {
   day: string;
-  repos: WorklogRepoGroup[];
+  /** コミットのあるリポだけ。 */
+  lanes: WorklogLaneDay[];
   commitCount: number;
+}
+
+export interface WorklogTimeline {
+  days: WorklogDay[];
+  /** 列に並べるリポ（どれかの日にコミットがあるものだけ）。 */
+  repoIds: string[];
 }
 
 function sumChanges(commits: readonly GitWorklogCommit[]): WorklogChangeTotals {
@@ -175,77 +465,113 @@ function sumChanges(commits: readonly GitWorklogCommit[]): WorklogChangeTotals {
   return totals;
 }
 
-/** ブランチの手がかりが、もう無いブランチ（マージの件名からの逆算か、手がかり無し）か。 */
-export function isIntegratedHint(hintSource: string | null): boolean {
-  return hintSource === null || hintSource === "merge-subject";
-}
+const newestFirst = (a: GitWorklogCommit, b: GitWorklogCommit): number =>
+  commitTimeMs(b) - commitTimeMs(a) || compareText(a.hash, b.hash);
 
 /**
- * 1 日・1 リポのコミットを作業ブロックに束ねる。
- * （ブランチの手がかり、作者）でまとめ、その中で隣り合うコミットの作者日時が
- * gapMinutes 以上空いたら分ける。
+ * 1 日・1 リポのコミットを、子が親より上に来る順に並べる（git log --author-date-order と同じ）。
+ * rebase したブランチは作者日時が親より古いことがあり、日時だけで並べると線が上へ戻る。
  */
-function buildBlocks(
-  day: string,
-  repoId: string,
+function orderForGraph(
   commits: readonly GitWorklogCommit[],
-  gapMinutes: number,
-): WorklogBlock[] {
-  const groups = new Map<string, GitWorklogCommit[]>();
-  for (const commit of commits) {
-    const key = `${commit.branchHint ?? ""}\u0000${authorKey(commit)}`;
-    const list = groups.get(key);
-    if (list) list.push(commit);
-    else groups.set(key, [commit]);
-  }
-  const blocks: WorklogBlock[] = [];
-  for (const [groupKey, list] of groups) {
-    const ascending = [...list].sort(
-      (a, b) => commitTimeMs(a) - commitTimeMs(b) || compareText(a.hash, b.hash),
-    );
-    let run: GitWorklogCommit[] = [];
-    const flush = () => {
-      if (run.length === 0) return;
-      const first = run[0];
-      blocks.push({
-        key: `${day}\u0000${repoId}\u0000${groupKey}\u0000${first.hash}`,
-        branchHint: first.branchHint,
-        hintSource: first.branchHint === null ? null : first.hintSource,
-        authorKey: authorKey(first),
-        commits: [...run].reverse(),
-        startMs: commitTimeMs(first),
-        endMs: commitTimeMs(run[run.length - 1]),
-        totals: sumChanges(run),
-      });
-      run = [];
-    };
-    for (const commit of ascending) {
-      const previous = run[run.length - 1];
-      if (previous && commitTimeMs(commit) - commitTimeMs(previous) >= gapMinutes * MINUTE_MS) {
-        flush();
-      }
-      run.push(commit);
+  parentsOf: (commit: GitWorklogCommit) => readonly string[],
+): GitWorklogCommit[] {
+  const sorted = [...commits].sort(newestFirst);
+  const inDay = new Set(sorted.map((commit) => commit.hash));
+  const waitingChildren = new Map<string, number>();
+  for (const commit of sorted) {
+    for (const parent of parentsOf(commit)) {
+      if (inDay.has(parent)) waitingChildren.set(parent, (waitingChildren.get(parent) ?? 0) + 1);
     }
-    flush();
   }
-  return blocks.sort(
-    (a, b) => b.endMs - a.endMs || b.startMs - a.startMs || compareText(a.key, b.key),
-  );
+  const ordered: GitWorklogCommit[] = [];
+  const done = new Set<string>();
+  while (ordered.length < sorted.length) {
+    const next =
+      sorted.find((commit) => !done.has(commit.hash) && !waitingChildren.get(commit.hash)) ??
+      sorted.find((commit) => !done.has(commit.hash));
+    if (!next) break;
+    done.add(next.hash);
+    ordered.push(next);
+    for (const parent of parentsOf(next)) {
+      const count = waitingChildren.get(parent);
+      if (count) waitingChildren.set(parent, count - 1);
+    }
+  }
+  return ordered;
 }
 
 export interface BuildTimelineOptions extends WorklogClock {
   /** リポを並べる順（manifest の順）。ここに無いリポは後ろに、識別子の昇順で並ぶ。 */
   repoOrder?: readonly string[];
+  /**
+   * 絞り込む前の全コミット。隠れたコミットを親に持つ行の線を、見えている祖先へつなぐのに使う。
+   * 省くと commits だけで線を引く。
+   */
+  allCommits?: readonly GitWorklogCommit[];
   gapMinutes?: number;
 }
 
-/** 全コミットを、日（新しい順）→ リポ → 作業ブロック → コミットの形にする。入力の順には依らない。 */
+/** 隠れた親を、見えている祖先（最初の親をたどる）に付け替える。窓の外まで行けば落とす。 */
+function createParentResolver(
+  visible: ReadonlySet<string>,
+  all: ReadonlyMap<string, GitWorklogCommit>,
+): (commit: GitWorklogCommit) => string[] {
+  const cache = new WeakMap<GitWorklogCommit, string[]>();
+  const resolve = (hash: string): string | null => {
+    let current: string | undefined = hash;
+    for (let steps = 0; current !== undefined && steps < 10_000; steps += 1) {
+      if (visible.has(current)) return current;
+      current = all.get(current)?.parents[0];
+    }
+    return null;
+  };
+  return (commit) => {
+    let parents = cache.get(commit);
+    if (!parents) {
+      parents = [];
+      for (const parent of commit.parents) {
+        const resolved = resolve(parent);
+        if (resolved !== null && !parents.includes(resolved)) parents.push(resolved);
+      }
+      cache.set(commit, parents);
+    }
+    return parents;
+  };
+}
+
+/**
+ * 見えているコミットを、日（新しい順）→ リポの列 → 枝の図つきの行にする。入力の順には依らない。
+ * 枝の図はリポごとに日をまたいで続けて引く（列の割り当ては前の日から持ち越す）。
+ */
 export function buildWorklogTimeline(
   commits: readonly GitWorklogCommit[],
   options: BuildTimelineOptions = {},
-): WorklogDay[] {
-  const gapMinutes = options.gapMinutes ?? WORK_BLOCK_GAP_MINUTES;
+): WorklogTimeline {
+  const gapMs = (options.gapMinutes ?? WORK_GAP_MINUTES) * MINUTE_MS;
   const repoRank = new Map((options.repoOrder ?? []).map((id, index) => [id, index]));
+  const byRepoRank = (a: string, b: string): number =>
+    (repoRank.get(a) ?? Number.MAX_SAFE_INTEGER) - (repoRank.get(b) ?? Number.MAX_SAFE_INTEGER) ||
+    compareText(a, b);
+  const visible = new Set(commits.map((commit) => `${commit.repo}\u0000${commit.hash}`));
+  const resolvers = new Map<string, (commit: GitWorklogCommit) => string[]>();
+  const resolverFor = (repoId: string) => {
+    let resolver = resolvers.get(repoId);
+    if (!resolver) {
+      const pool = (options.allCommits ?? commits).filter((commit) => commit.repo === repoId);
+      resolver = createParentResolver(
+        new Set(
+          pool
+            .filter((commit) => visible.has(`${repoId}\u0000${commit.hash}`))
+            .map((commit) => commit.hash),
+        ),
+        new Map(pool.map((commit) => [commit.hash, commit])),
+      );
+      resolvers.set(repoId, resolver);
+    }
+    return resolver;
+  };
+
   const byDay = new Map<string, Map<string, GitWorklogCommit[]>>();
   for (const commit of commits) {
     const { day } = worklogLocalTime(commitTimeMs(commit), options);
@@ -258,26 +584,117 @@ export function buildWorklogTimeline(
     if (list) list.push(commit);
     else repos.set(commit.repo, [commit]);
   }
-  return [...byDay.entries()]
+
+  const states = new Map<string, GraphState>();
+  const days = [...byDay.entries()]
     .sort((a, b) => compareText(b[0], a[0]))
     .map(([day, repos]): WorklogDay => {
-      const groups = [...repos.entries()]
-        .sort(
-          (a, b) =>
-            (repoRank.get(a[0]) ?? Number.MAX_SAFE_INTEGER) -
-              (repoRank.get(b[0]) ?? Number.MAX_SAFE_INTEGER) || compareText(a[0], b[0]),
-        )
-        .map(([repoId, list]): WorklogRepoGroup => ({
-          repoId,
-          blocks: buildBlocks(day, repoId, list, gapMinutes),
-          commitCount: list.length,
-        }));
+      const lanes = [...repos.entries()]
+        .sort((a, b) => byRepoRank(a[0], b[0]))
+        .map(([repoId, list]): WorklogLaneDay => {
+          const parentsOf = resolverFor(repoId);
+          let state = states.get(repoId);
+          if (!state) {
+            state = newGraphState();
+            states.set(repoId, state);
+          }
+          const graphState = state;
+          let previousMs: number | null = null;
+          const rows = orderForGraph(list, parentsOf).map((commit): WorklogLaneRow => {
+            const ms = commitTimeMs(commit);
+            const gapBefore = previousMs !== null && previousMs - ms >= gapMs;
+            previousMs = ms;
+            return {
+              commit,
+              graph: advanceGraph(graphState, commit.hash, parentsOf(commit)),
+              gapBefore,
+            };
+          });
+          return { repoId, rows, totals: sumChanges(list) };
+        });
       return {
         day,
-        repos: groups,
-        commitCount: groups.reduce((sum, group) => sum + group.commitCount, 0),
+        lanes,
+        commitCount: lanes.reduce((sum, lane) => sum + lane.rows.length, 0),
       };
     });
+  return {
+    days,
+    repoIds: [...new Set(commits.map((commit) => commit.repo))].sort(byRepoRank),
+  };
+}
+
+/** リポの今いる場所（HEAD の付いたコミットと、そこにあるローカルのブランチ）。窓の中に無ければ null。 */
+export interface WorklogHead {
+  hash: string;
+  /** HEAD と同じコミットにあるローカルのブランチ（1 つに決まるときだけ）。detached なら null。 */
+  branch: string | null;
+}
+
+/** 枝の名札（%D の名前）を、Git Graph のようにローカル・リモート・タグに分ける。 */
+export interface WorklogRefLabel {
+  kind: "head" | "branch" | "remote" | "tag";
+  name: string;
+  /** ローカルのブランチと同じコミットにあるリモート（`origin` など）。 */
+  remotes: string[];
+}
+
+const REMOTE_PREFIX = /^(origin|upstream)\//;
+
+export function refLabels(decorations: readonly string[]): WorklogRefLabel[] {
+  const tags = decorations
+    .filter((name) => name.startsWith("tag: "))
+    .map((name): WorklogRefLabel => ({ kind: "tag", name: name.slice(5), remotes: [] }));
+  const names = decorations.filter((name) => !name.startsWith("tag: ") && name !== "HEAD");
+  const remotes = names.filter((name) => REMOTE_PREFIX.test(name));
+  const locals = names.filter((name) => !REMOTE_PREFIX.test(name));
+  const head = decorations.includes("HEAD");
+  const currentBranch = head && locals.length === 1 ? locals[0] : null;
+  const labels: WorklogRefLabel[] = [];
+  if (head && currentBranch === null) labels.push({ kind: "head", name: "HEAD", remotes: [] });
+  const paired = new Set<string>();
+  for (const local of locals) {
+    const matching = remotes.filter((remote) => remote.replace(REMOTE_PREFIX, "") === local);
+    matching.forEach((remote) => paired.add(remote));
+    labels.push({
+      kind: local === currentBranch ? "head" : "branch",
+      name: local,
+      remotes: matching.map((remote) => remote.split("/")[0]),
+    });
+  }
+  for (const remote of remotes) {
+    if (!paired.has(remote)) labels.push({ kind: "remote", name: remote, remotes: [] });
+  }
+  return [...labels, ...tags];
+}
+
+/** 窓の中で HEAD の付いたコミットを探す（読み取った時点の作業場所）。 */
+export function findWorklogHead(commits: readonly GitWorklogCommit[]): WorklogHead | null {
+  const commit = commits.find((item) => item.decorations.includes("HEAD"));
+  if (!commit) return null;
+  const head = refLabels(commit.decorations).find((label) => label.kind === "head");
+  return { hash: commit.hash, branch: head && head.name !== "HEAD" ? head.name : null };
+}
+
+/** リポの列の幅（CSS の grid-template-columns）。注目した列を広く、ほかを細くする。 */
+export const LANE_WIDTH = { even: 340, focused: 640, narrow: 200 } as const;
+
+export function laneTemplate(
+  repoIds: readonly string[],
+  focusedRepoId: string | null,
+): { columns: string; minWidth: number } {
+  const focus = focusedRepoId !== null && repoIds.includes(focusedRepoId) ? focusedRepoId : null;
+  const tracks = repoIds.map((id) =>
+    focus === null
+      ? { css: `minmax(${LANE_WIDTH.even}px, 1fr)`, min: LANE_WIDTH.even }
+      : id === focus
+        ? { css: `minmax(${LANE_WIDTH.focused}px, 1fr)`, min: LANE_WIDTH.focused }
+        : { css: `${LANE_WIDTH.narrow}px`, min: LANE_WIDTH.narrow },
+  );
+  return {
+    columns: tracks.map((track) => track.css).join(" "),
+    minWidth: tracks.reduce((sum, track) => sum + track.min, 0),
+  };
 }
 
 // ---- 絞り込みと検索 -----------------------------------------------------------------
@@ -287,6 +704,8 @@ export interface WorklogFilter {
   repoIds: readonly string[];
   /** 空なら全作者（名寄せの鍵）。 */
   authorKeys: readonly string[];
+  /** 空なら全部。書いた AI の鍵（NO_AGENT_KEY は trailer の無いコミット）。 */
+  agentKeys: readonly string[];
   showMerges: boolean;
   query: string;
 }
@@ -294,6 +713,7 @@ export interface WorklogFilter {
 export const EMPTY_WORKLOG_FILTER: WorklogFilter = {
   repoIds: [],
   authorKeys: [],
+  agentKeys: [],
   showMerges: true,
   query: "",
 };
@@ -302,6 +722,7 @@ export function isWorklogFilterActive(filter: WorklogFilter): boolean {
   return (
     filter.repoIds.length > 0 ||
     filter.authorKeys.length > 0 ||
+    filter.agentKeys.length > 0 ||
     !filter.showMerges ||
     filter.query.trim() !== ""
   );
@@ -337,56 +758,19 @@ function searchText(commit: GitWorklogCommit): string {
 export function createWorklogMatcher(filter: WorklogFilter): (commit: GitWorklogCommit) => boolean {
   const repoIds = new Set(filter.repoIds);
   const authorKeys = new Set(filter.authorKeys);
+  const agentKeys = new Set(filter.agentKeys ?? []);
   const terms = filter.query.toLowerCase().split(/\s+/u).filter(Boolean);
   return (commit) => {
     if (!filter.showMerges && commit.isMerge) return false;
     if (repoIds.size > 0 && !repoIds.has(commit.repo)) return false;
     if (authorKeys.size > 0 && !authorKeys.has(authorKey(commit))) return false;
+    if (agentKeys.size > 0 && !commitAgentKeys(commit).some((key) => agentKeys.has(key))) {
+      return false;
+    }
     if (terms.length === 0) return true;
     const text = searchText(commit);
     return terms.every((term) => text.includes(term));
   };
-}
-
-/**
- * 束ね終えたタイムラインを絞り込む。作業ブロックの分け方は変えず、合わないコミットを抜き、
- * 空になったブロック・リポ・日を落とす（絞り込みでブロックの境目が動かない）。
- */
-export function filterWorklogTimeline(
-  days: readonly WorklogDay[],
-  filter: WorklogFilter,
-): WorklogDay[] {
-  if (!isWorklogFilterActive(filter)) return days as WorklogDay[];
-  const matches = createWorklogMatcher(filter);
-  const result: WorklogDay[] = [];
-  for (const day of days) {
-    const repos: WorklogRepoGroup[] = [];
-    for (const group of day.repos) {
-      const blocks: WorklogBlock[] = [];
-      for (const block of group.blocks) {
-        const commits = block.commits.filter(matches);
-        if (commits.length === 0) continue;
-        blocks.push(
-          commits.length === block.commits.length
-            ? block
-            : { ...block, commits, totals: sumChanges(commits) },
-        );
-      }
-      if (blocks.length === 0) continue;
-      repos.push({
-        repoId: group.repoId,
-        blocks,
-        commitCount: blocks.reduce((sum, block) => sum + block.commits.length, 0),
-      });
-    }
-    if (repos.length === 0) continue;
-    result.push({
-      day: day.day,
-      repos,
-      commitCount: repos.reduce((sum, group) => sum + group.commitCount, 0),
-    });
-  }
-  return result;
 }
 
 export function countTimelineCommits(days: readonly WorklogDay[]): number {
@@ -456,6 +840,40 @@ function isTokenBoundary(text: string, start: number, end: number): boolean {
   return !/[\w&!#/]$/.test(before) || /[\w.-]\/[\w.-]+$/.test(before);
 }
 
+/**
+ * 別リポの番号参照（`awai#125`・`mryk814/awai#125`）。読み取り器は拾わない（前が英数字なので）。
+ * 持ち主を省いた形は、`C#12`・`PKCS#7`・`UTF-8#1` を拾わないよう、小文字で始まる 3 文字以上の名前だけ。
+ */
+const CROSS_REPO_REF = /(?<![\w./#-])(?:([A-Za-z0-9][\w.-]*)\/)?([A-Za-z][\w.-]*)#(\d{1,9})(?!\w)/g;
+
+/**
+ * 別リポの番号参照の行き先。GitHub は同じホストの `{持ち主}/{名前}/issues/N`、GitLab は同じ名前空間の
+ * `{名前空間}/{名前}/-/issues/N`。持ち主を省いたら、いま見ているリポと同じ持ち主（名前空間）とみなす。
+ */
+export function buildCrossRepoUrl(
+  owner: string | null,
+  name: string,
+  id: number,
+  repo: WorklogLinkTarget | null | undefined,
+): string | null {
+  if (!repo?.baseUrl || !isHttpUrl(repo.baseUrl) || !Number.isSafeInteger(id) || id <= 0) {
+    return null;
+  }
+  if (owner === null && !/^[a-z][a-z0-9_.-]{2,}$/.test(name)) return null;
+  let base: URL;
+  try {
+    base = new URL(repo.baseUrl);
+  } catch {
+    return null;
+  }
+  const segments = base.pathname.split("/").filter(Boolean);
+  if (segments.length < 2) return null;
+  const namespace = owner ?? segments.slice(0, -1).join("/");
+  if (repo.hostKind === "github") return `${base.origin}/${namespace}/${name}/issues/${id}`;
+  if (repo.hostKind === "gitlab") return `${base.origin}/${namespace}/${name}/-/issues/${id}`;
+  return null;
+}
+
 /** 文（件名や本文）を、参照リンクとそれ以外に分ける。リンクにできない参照は素の文字に残す。 */
 export function linkifyWorklogText(
   text: string,
@@ -470,21 +888,36 @@ export function linkifyWorklogText(
     )
     // 長い原文から当てる（URL の中の `#12` を番号参照として切らない）。
     .sort((a, b) => b.reference.raw.length - a.reference.raw.length);
-  if (targets.length === 0 || text === "") return [{ text, href: null }];
+  if (text === "") return [{ text, href: null }];
 
   const hits: Array<{ start: number; end: number; href: string }> = [];
-  for (const { reference, href } of targets) {
-    let from = 0;
-    while (from <= text.length) {
-      const start = text.indexOf(reference.raw, from);
-      if (start < 0) break;
-      const end = start + reference.raw.length;
-      from = end;
-      if (hits.some((hit) => start < hit.end && end > hit.start)) continue;
-      if (reference.kind !== "url" && !isTokenBoundary(text, start, end)) continue;
-      hits.push({ start, end, href });
+  const overlaps = (start: number, end: number) =>
+    hits.some((hit) => start < hit.end && end > hit.start);
+  // URL → 別リポの参照 → 同じリポの番号の順に当てる（`mryk814/awai#23` の `#23` を今のリポの 23 にしない）。
+  const urls = targets.filter((target) => target.reference.kind === "url");
+  const others = targets.filter((target) => target.reference.kind !== "url");
+  const place = (list: typeof targets) => {
+    for (const { reference, href } of list) {
+      let from = 0;
+      while (from <= text.length) {
+        const start = text.indexOf(reference.raw, from);
+        if (start < 0) break;
+        const end = start + reference.raw.length;
+        from = end;
+        if (overlaps(start, end)) continue;
+        if (reference.kind !== "url" && !isTokenBoundary(text, start, end)) continue;
+        hits.push({ start, end, href });
+      }
     }
+  };
+  place(urls);
+  for (const match of text.matchAll(CROSS_REPO_REF)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const href = buildCrossRepoUrl(match[1] ?? null, match[2], Number(match[3]), repo);
+    if (href && !overlaps(start, end)) hits.push({ start, end, href });
   }
+  place(others);
   if (hits.length === 0) return [{ text, href: null }];
   hits.sort((a, b) => a.start - b.start);
   const segments: WorklogTextSegment[] = [];

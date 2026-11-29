@@ -114,139 +114,206 @@
   background: var(--git-log-author, var(--color-chart-6));
 }
 
-/* ---- タイムライン：日 → リポ → 作業ブロック → コミット ---- */
-.git-log-timeline {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
+/* ---- タイムライン：日（縦）× リポの列（横）。列の中は枝の図つきの行 ---- */
+/* 列を横に並べるので、この画面だけは本文の最大幅を外し、残りの高さを縦横に回る入れ物に渡す。
+   日の見出しと列の見出しを入れ物の中で止めるため、スクロールは入れ物が持つ。 */
+.page.git-log-page {
+  width: 100%;
+  height: 100%;
 }
-.git-log-day {
+.git-log-scroller {
+  flex: 1 1 auto;
+  min-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  overscroll-behavior: contain;
+}
+.git-log-board {
+  --git-log-lane-head-h: 40px;
   display: flex;
   flex-direction: column;
+}
+.git-log-lane-head {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: grid;
+  grid-template-columns: var(--git-log-lanes);
+  height: var(--git-log-lane-head-h);
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-surface);
+}
+.git-log-lane-title {
+  display: flex;
+  align-items: center;
   gap: var(--space-2);
+  min-width: 0;
+  padding: 0 var(--space-3);
+  border: 0;
+  border-left: 1px solid var(--color-border-subtle);
+  background: transparent;
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  text-align: left;
+  transition: background var(--duration-fast) var(--ease);
+}
+.git-log-lane-title:first-child {
+  border-left: 0;
+}
+.git-log-lane-title:hover {
+  background: var(--color-surface-muted);
+}
+.git-log-lane-title:active {
+  transform: none;
+}
+.git-log-lane-title:focus-visible {
+  outline: none;
+  box-shadow: inset var(--focus-ring);
+}
+.git-log-lane-title.is-focused {
+  background: var(--color-accent-subtle-bg);
+  color: var(--color-accent-strong);
+  box-shadow: inset 0 -3px 0 var(--color-accent);
+}
+.git-log-lane-title.is-narrow {
+  color: var(--color-text-secondary);
+}
+.git-log-lane-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.git-log-lane-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-normal);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.git-log-lane-branch > svg {
+  flex-shrink: 0;
+}
+.git-log-lane-title > .git-log-count {
+  margin-left: auto;
+}
+.git-log-lane-title.is-narrow .git-log-lane-branch {
+  display: none;
+}
+
+.git-log-day {
   /* 画面の外にある日は、配置と描画を省く（読み進めて日が溜まっても重くしない）。
      高さは一度描いた値を覚えさせ、スクロールの位置を動かさない。 */
   content-visibility: auto;
-  contain-intrinsic-size: auto 480px;
+  contain-intrinsic-size: auto 360px;
 }
-/* 日の見出しは読み進めても上に残す（いま何日を読んでいるかを見失わない）。 */
+/* 日の見出しは列の見出しの下に残し、文字は横に送っても左に残す（いま何日を読んでいるかを見失わない）。 */
 .git-log-day-head {
   position: sticky;
-  top: 0;
+  top: var(--git-log-lane-head-h);
   z-index: 2;
-  display: flex;
+  margin: 0;
+  padding: var(--space-2) 0 var(--space-1);
+  border-bottom: 1px solid var(--color-border-subtle);
+  background: var(--color-surface-subtle);
+  font-size: var(--text-base);
+}
+.git-log-day-label {
+  position: sticky;
+  left: 0;
+  display: inline-flex;
   align-items: baseline;
   gap: var(--space-2);
-  margin: 0;
-  padding: var(--space-2) var(--space-1) var(--space-1);
-  background: var(--color-bg);
-  font-size: var(--text-lg);
+  padding: 0 var(--space-3);
 }
 .git-log-day-relative {
   color: var(--color-accent-strong);
 }
-.git-log-repo {
+.git-log-day-lanes {
+  display: grid;
+  grid-template-columns: var(--git-log-lanes);
+}
+.git-log-lane-cell {
   min-width: 0;
-  padding: var(--space-2) var(--pad-card) var(--space-3);
+  padding: var(--space-1) var(--space-2) var(--space-3);
+  border-left: 1px solid var(--color-border-subtle);
 }
-.git-log-repo-head {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-2);
-  min-width: 0;
-  margin: 0;
-  font-size: var(--text-base);
+.git-log-lane-cell:first-child {
+  border-left: 0;
 }
-.git-log-repo-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.git-log-block {
-  margin-top: var(--space-2);
-  padding-left: var(--space-3);
-  border-left: 3px solid var(--git-log-author, var(--color-chart-6));
-}
-.git-log-block-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-1) var(--space-3);
-  min-height: 24px;
-  /* 右端の変更量を、下の行の変更量と同じ位置に揃える。 */
-  padding: 0 var(--space-1);
-  color: var(--color-text-secondary);
-  font-size: var(--text-xs);
-}
-.git-log-author {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  color: var(--color-text);
-  font-weight: var(--weight-medium);
-  white-space: nowrap;
-}
-.git-log-branch {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  min-width: 0;
-}
-.git-log-branch-name {
-  min-width: 0;
-  max-width: 320px;
-  overflow: hidden;
-  font-family: var(--font-mono);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.git-log-block-time {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.git-log-block-head > .git-log-change {
-  margin-left: auto;
-}
-.git-log-badge {
-  flex-shrink: 0;
-  padding: 0 var(--space-1);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background: var(--color-surface-subtle);
-  color: var(--color-text-secondary);
-  font-size: var(--text-xs);
-  font-weight: var(--weight-normal);
-  line-height: var(--lh-base);
-  white-space: nowrap;
-}
-.git-log-commits {
+.git-log-rows {
   margin: 0;
   padding: 0;
   list-style: none;
 }
-.git-log-commit-row {
+.git-log-row,
+.git-log-gap {
+  position: relative;
+  padding-left: calc(var(--git-log-graph-w) + var(--space-2));
+}
+.git-log-gap {
+  height: var(--space-3);
+}
+
+/* 枝の図。1 行目の高さ（30px）の中に点と曲がる線を描き、行が開いて高くなった分は縦の線で延ばす。
+   幅と高さは GitWorklogPage.tsx の GRAPH_COLUMN_PX・GRAPH_ROW_PX と揃える。 */
+.git-log-graph {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: var(--git-log-graph-w);
+  pointer-events: none;
+}
+.git-log-graph > svg {
+  display: block;
+  overflow: visible;
+}
+.git-log-graph path {
+  fill: none;
+  stroke-width: 2;
+}
+.git-log-graph circle {
+  stroke-width: 2;
+}
+.git-log-graph circle.is-head {
+  fill: var(--color-surface);
+}
+.git-log-graph-through {
+  position: absolute;
+  bottom: 0;
+  width: 2px;
+}
+
+.git-log-row-line {
   position: relative;
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: var(--space-3);
-  min-height: 32px;
+  gap: var(--space-2);
+  min-height: 30px;
   padding: 0 var(--space-1);
   border-radius: var(--radius-sm);
 }
-.git-log-commit-row:hover {
+.git-log-row-line:hover {
   background: var(--color-surface-muted);
 }
-.git-log-commit.is-open > .git-log-commit-row {
+.git-log-row.is-open > .git-log-row-line {
   background: var(--color-accent-subtle-bg);
 }
-.git-log-commit-toggle {
+.git-log-row-toggle {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-1);
-  min-height: 32px;
+  min-height: 30px;
   padding: 0;
   border: 0;
   border-radius: var(--radius-sm);
@@ -254,32 +321,43 @@
   color: var(--color-text-secondary);
 }
 /* 行のどこを押しても開く。件名の中のリンクだけは上に出して、リンクとして押せるようにする。 */
-.git-log-commit-toggle::after {
+.git-log-row-toggle::after {
   position: absolute;
   inset: 0;
   content: "";
 }
-.git-log-commit-toggle:active {
+.git-log-row-toggle:active {
   transform: none;
+}
+.git-log-row-toggle:focus-visible {
+  outline: none;
+}
+.git-log-row-toggle:focus-visible::after {
+  border-radius: var(--radius-sm);
+  box-shadow: var(--focus-ring);
 }
 .git-log-time {
   font-family: var(--font-mono);
-  font-size: var(--text-sm);
+  font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
 }
 .git-log-subject {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-.git-log-subject-text {
+  gap: var(--space-1);
   min-width: 0;
   overflow: hidden;
+}
+/* 名札が並んでも件名は 5 文字ぶん残し、先に名札の方を縮める。 */
+.git-log-subject-text {
+  flex: 1 1 auto;
+  min-width: 5em;
+  overflow: hidden;
+  font-size: var(--text-sm);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.git-log-commit.is-merge .git-log-subject-text {
+.git-log-row.is-merge .git-log-subject-text {
   color: var(--color-text-secondary);
 }
 .git-log-subject a,
@@ -300,11 +378,127 @@
   border-radius: var(--radius-sm);
   box-shadow: var(--focus-ring);
 }
+.git-log-badge {
+  flex-shrink: 0;
+  padding: 0 var(--space-1);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-subtle);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-normal);
+  line-height: var(--lh-base);
+  white-space: nowrap;
+}
+
+/* 枝の名札（Git Graph の形）。枠の色はその行の枝の色。今いる場所（HEAD）は太く塗り、
+   リモートだけの名札は点線、ローカルと同じ位置のリモートは名札の右に小さく添える。 */
+.git-log-ref {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 2px;
+  min-width: 2.5em;
+  max-width: 200px;
+  overflow: hidden;
+  padding: 0 var(--space-1);
+  border: 1px solid var(--git-log-ref);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 18px;
+  white-space: nowrap;
+}
+.git-log-ref > svg {
+  flex-shrink: 0;
+  color: var(--git-log-ref);
+}
+.git-log-ref-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.git-log-ref.is-head {
+  background: color-mix(in srgb, var(--git-log-ref) 16%, var(--color-surface));
+  font-weight: var(--weight-bold);
+}
+.git-log-ref.is-remote {
+  border-style: dashed;
+  color: var(--color-text-secondary);
+  font-style: italic;
+}
+.git-log-ref.is-tag {
+  border-color: var(--color-border-strong);
+}
+.git-log-ref.is-tag > svg {
+  color: var(--color-text-secondary);
+}
+.git-log-ref-more {
+  flex-shrink: 0;
+  color: var(--color-text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+.git-log-ref-remote {
+  margin-left: 2px;
+  padding-left: 4px;
+  border-left: 1px solid var(--git-log-ref);
+  color: var(--color-text-secondary);
+  font-style: italic;
+  font-weight: var(--weight-normal);
+}
+
+/* 書いた AI。色は AI（モデル）ごと。広げた列は名前まで、ほかの列は点だけ出し、絞り込みの点を凡例にする。 */
+.git-log-agents {
+  display: inline-flex;
+  gap: 2px;
+}
+.git-log-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--git-log-agent) 14%, transparent);
+  color: var(--git-log-agent);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  line-height: 18px;
+  white-space: nowrap;
+}
+.git-log-agent > .git-log-agent-dot {
+  display: none;
+}
+.git-log-agent-dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--git-log-agent, var(--color-text-tertiary));
+}
+.git-log-agent-dot.is-none {
+  border: 1px dashed var(--color-text-tertiary);
+  background: transparent;
+}
+.git-log-lane-cell:not(.is-focused) .git-log-agent {
+  padding: 0;
+  background: transparent;
+}
+.git-log-lane-cell:not(.is-focused) .git-log-agent > .git-log-agent-dot {
+  display: block;
+}
+.git-log-lane-cell:not(.is-focused) .git-log-agent-label {
+  display: none;
+}
+
+/* 変更量。数は追加を緑・削除を赤、棒は長さで量（対数）、色の割合で追加と削除の比を見せる。 */
 .git-log-change {
   display: inline-grid;
-  grid-template-columns: 40px 52px 44px;
+  grid-template-columns: 40px 48px 44px;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1);
   color: var(--color-text-secondary);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
@@ -316,6 +510,16 @@
   display: inline-block;
   color: var(--color-text-tertiary);
 }
+.git-log-change-added {
+  color: var(--color-success-strong);
+}
+.git-log-change-deleted {
+  color: var(--color-danger-strong);
+}
+.git-log-change-added.is-zero,
+.git-log-change-deleted.is-zero {
+  color: var(--color-text-tertiary);
+}
 .git-log-change-bar {
   height: 6px;
   border-radius: var(--radius-pill);
@@ -323,12 +527,45 @@
   overflow: hidden;
 }
 .git-log-change-bar > span {
-  display: block;
+  display: flex;
   height: 100%;
   min-width: 2px;
   border-radius: var(--radius-pill);
-  background: var(--color-text-secondary);
+  overflow: hidden;
 }
+.git-log-change-bar .is-added {
+  background: var(--color-success);
+}
+.git-log-change-bar .is-deleted {
+  flex: 1;
+  background: var(--color-danger);
+}
+
+/* 列の幅に合わせて、行に載せる物を減らす。同じ幅の列では棒を外して数を短くし（1.2k）、名札を縮める。
+   細い列は時刻・件名・AI の点だけにする。 */
+.git-log-lane-cell:not(.is-focused) .git-log-row-line {
+  gap: 6px;
+}
+.git-log-lane-cell:not(.is-focused) .git-log-change {
+  grid-template-columns: 36px 36px;
+  gap: 2px;
+}
+.git-log-lane-cell:not(.is-focused) .git-log-change-bar {
+  display: none;
+}
+.git-log-lane-cell:not(.is-focused) .git-log-ref {
+  max-width: 96px;
+}
+.git-log-lane-cell.is-narrow .git-log-row-line {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+.git-log-lane-cell.is-narrow :is(.git-log-change, .git-log-ref, .git-log-badge) {
+  display: none;
+}
+.git-log-lane-cell.is-narrow .git-log-row-line {
+  cursor: zoom-in;
+}
+
 .git-log-commit-detail {
   display: flex;
   flex-direction: column;
@@ -355,7 +592,7 @@
 }
 .git-log-meta > div {
   display: grid;
-  grid-template-columns: 96px minmax(0, 1fr);
+  grid-template-columns: 88px minmax(0, 1fr);
   align-items: baseline;
   gap: var(--space-2);
 }
@@ -380,9 +617,6 @@
   border: 1px solid var(--color-border-subtle);
   border-radius: var(--radius-sm);
   background: var(--color-surface);
-}
-.git-log-block-more {
-  margin-top: var(--space-1);
 }
 .git-log-more {
   height: var(--space-8);
@@ -503,16 +737,6 @@
   .git-log-result-count {
     margin-left: 0;
   }
-  /* 狭い幅では、変更量の棒を外して件名に幅を回す（数は残す）。 */
-  .git-log-change {
-    grid-template-columns: 52px 44px;
-  }
-  .git-log-change-bar {
-    display: none;
-  }
-  .git-log-commit-row {
-    gap: var(--space-2);
-  }
   .git-log-repo-entry-form {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
@@ -525,7 +749,8 @@
   .git-log-page .is-spinning {
     animation: none;
   }
-  .git-log-chip {
+  .git-log-chip,
+  .git-log-lane-title {
     transition: none;
   }
 }

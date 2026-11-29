@@ -3,10 +3,12 @@ import {
   IconAlertTriangle,
   IconChevronDown,
   IconChevronRight,
+  IconClipboardText,
   IconFolderPlus,
   IconGitBranch,
   IconRefresh,
   IconSearch,
+  IconTag,
   IconX,
 } from "@tabler/icons-react";
 
@@ -21,24 +23,33 @@ import { useGitWorklogStore } from "../../../stores/gitWorklogStore";
 import { Button, PageHeader } from "../components/common";
 import { useCurrentLocalDate } from "../lib/currentLocalDate";
 import {
-  WORK_BLOCK_COLLAPSED_VISIBLE,
-  WORK_BLOCK_COLLAPSE_THRESHOLD,
+  COMMIT_MESSAGE_RULE,
+  GRAPH_MAX_COLUMNS,
+  NO_AGENT_KEY,
   buildWorklogTimeline,
+  commitAgents,
   commitTimeMs,
   countTimelineCommits,
+  createWorklogMatcher,
   daysToRender,
-  filterWorklogTimeline,
+  displayBody,
+  findWorklogHead,
+  groupAgents,
   groupAuthors,
-  isIntegratedHint,
   isWorklogFilterActive,
+  laneTemplate,
   linkifyWorklogText,
   normalizeRepoPath,
+  refLabels,
   repoFolderName,
   worklogLocalTime,
-  type WorklogAuthor,
-  type WorklogBlock,
+  type GraphRow,
+  type GraphSegment,
+  type WorklogAgent,
   type WorklogChangeTotals,
   type WorklogDay,
+  type WorklogHead,
+  type WorklogLaneDay,
   type WorklogLinkTarget,
 } from "../lib/gitWorklogView";
 import type { PageProps } from "../types";
@@ -73,7 +84,20 @@ function changeWeight(lines: number): number {
   return Math.min(1, Math.log10(lines + 1) / 3.5);
 }
 
-function ChangeSize({ totals }: { totals: WorklogChangeTotals | null }) {
+/** 同じ幅の列で使う短い数（1,234 → 1.2k）。 */
+function shortCount(value: number): string {
+  if (value < 1000) return String(value);
+  if (value < 10_000) return `${(value / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  return `${Math.round(value / 1000)}k`;
+}
+
+function ChangeSize({
+  totals,
+  compact = false,
+}: {
+  totals: WorklogChangeTotals | null;
+  compact?: boolean;
+}) {
   if (!totals) {
     return (
       <span className="git-log-change is-empty" aria-label="変更量なし">
@@ -81,17 +105,27 @@ function ChangeSize({ totals }: { totals: WorklogChangeTotals | null }) {
       </span>
     );
   }
-  const weight = changeWeight(totals.added + totals.deleted);
+  const lines = totals.added + totals.deleted;
+  const width = Math.round(changeWeight(lines) * 100);
+  const addedShare = lines > 0 ? totals.added / lines : 0;
   return (
     <span
       className="git-log-change"
       title={`${totals.files} ファイル、${totals.added} 行追加、${totals.deleted} 行削除`}
     >
+      {/* 棒の長さは量（対数）、緑と赤の割合は追加と削除の比。 */}
       <span className="git-log-change-bar" aria-hidden="true">
-        <span style={{ width: `${Math.round(weight * 100)}%` }} />
+        <span style={{ width: `${width}%` }}>
+          <span className="is-added" style={{ width: `${addedShare * 100}%` }} />
+          <span className="is-deleted" />
+        </span>
       </span>
-      <span className="git-log-change-added">+{totals.added}</span>
-      <span className="git-log-change-deleted">−{totals.deleted}</span>
+      <span className={`git-log-change-added${totals.added === 0 ? " is-zero" : ""}`}>
+        +{compact ? shortCount(totals.added) : totals.added}
+      </span>
+      <span className={`git-log-change-deleted${totals.deleted === 0 ? " is-zero" : ""}`}>
+        −{compact ? shortCount(totals.deleted) : totals.deleted}
+      </span>
     </span>
   );
 }
@@ -124,223 +158,466 @@ function LinkedText({
   );
 }
 
+// ---- 枝の図 ----------------------------------------------------------------------
+
+/** 列の幅の種類：広げた列・同じ幅の列・細い列。行に載せる物と、枝の図の列の上限が変わる。 */
+type LaneMode = keyof typeof GRAPH_MAX_COLUMNS;
+
+/** 列 1 本の幅と、行の 1 行目の高さ（点はその真ん中）。CSS の .git-log-row-line と揃える。 */
+const GRAPH_COLUMN_PX = 14;
+const GRAPH_ROW_PX = 30;
+const GRAPH_MID_PX = GRAPH_ROW_PX / 2;
+
+const graphColor = (index: number): string => `var(--color-chart-${(index % 6) + 1})`;
+const columnX = (column: number, max: number): number =>
+  Math.min(column, max - 1) * GRAPH_COLUMN_PX + GRAPH_COLUMN_PX / 2;
+
+function segmentPath(segment: GraphSegment, y1: number, y2: number, max: number): string {
+  const x1 = columnX(segment.from, max);
+  const x2 = columnX(segment.to, max);
+  if (x1 === x2) return `M${x1} ${y1}L${x2} ${y2}`;
+  const mid = (y1 + y2) / 2;
+  return `M${x1} ${y1}C${x1} ${mid} ${x2} ${mid} ${x2} ${y2}`;
+}
+
+/** 行の下へ続く線（行が開いて高くなっても、次の行まで途切れさせない）。 */
+function GraphThrough({
+  segments,
+  top,
+  max,
+}: {
+  segments: readonly GraphSegment[];
+  top: number;
+  max: number;
+}) {
+  return (
+    <>
+      {segments.map((segment) => (
+        <span
+          key={segment.from}
+          className="git-log-graph-through"
+          style={{
+            left: columnX(segment.from, max) - 1,
+            top,
+            background: graphColor(segment.color),
+          }}
+        />
+      ))}
+    </>
+  );
+}
+
+/** 行の上から入ってくる列（作業の切れ目の間に、そのまま線を通す）。 */
+function columnsAbove(graph: GraphRow): GraphSegment[] {
+  const seen = new Map<number, GraphSegment>();
+  for (const segment of graph.top) {
+    if (!seen.has(segment.from)) seen.set(segment.from, { ...segment, to: segment.from });
+  }
+  return [...seen.values()];
+}
+
+function GraphGutter({ graph, hollow, max }: { graph: GraphRow; hollow: boolean; max: number }) {
+  const width = Math.min(graph.width, max) * GRAPH_COLUMN_PX;
+  const x = columnX(graph.column, max);
+  return (
+    <span className="git-log-graph" aria-hidden="true">
+      <svg width={width} height={GRAPH_ROW_PX} viewBox={`0 0 ${width} ${GRAPH_ROW_PX}`}>
+        {graph.top.map((segment, index) => (
+          <path
+            key={`t${index}`}
+            d={segmentPath(segment, 0, GRAPH_MID_PX, max)}
+            style={{ stroke: graphColor(segment.color) }}
+          />
+        ))}
+        {graph.bottom.map((segment, index) => (
+          <path
+            key={`b${index}`}
+            d={segmentPath(segment, GRAPH_MID_PX, GRAPH_ROW_PX, max)}
+            style={{ stroke: graphColor(segment.color) }}
+          />
+        ))}
+        <circle
+          cx={x}
+          cy={GRAPH_MID_PX}
+          r={hollow ? 4 : 4.5}
+          className={hollow ? "is-head" : undefined}
+          style={{
+            stroke: graphColor(graph.color),
+            fill: hollow ? undefined : graphColor(graph.color),
+          }}
+        />
+      </svg>
+      <GraphThrough segments={graph.through} top={GRAPH_ROW_PX} max={max} />
+    </span>
+  );
+}
+
+// ---- 1 行 -------------------------------------------------------------------------
+
+/** 名札を出す順。名前の分かる今の場所・ローカルのブランチを先に、決めきれない HEAD は最後に。 */
+const REF_PRIORITY = { head: 0, branch: 1, tag: 2, remote: 3 } as const;
+/** 1 行に出す名札の数（列の幅ごと）。残りは「+N」にまとめ、名前は title で読める。 */
+const REF_LIMIT: Record<LaneMode, number> = { focused: 3, even: 1, narrow: 0 };
+
+function RefLabels({
+  decorations,
+  color,
+  limit,
+}: {
+  decorations: readonly string[];
+  color: number;
+  limit: number;
+}) {
+  const labels = refLabels(decorations).sort(
+    (a, b) =>
+      Number(a.name === "HEAD") - Number(b.name === "HEAD") ||
+      REF_PRIORITY[a.kind] - REF_PRIORITY[b.kind],
+  );
+  if (labels.length === 0 || limit === 0) return null;
+  const hidden = labels.slice(limit);
+  return (
+    <>
+      {labels.slice(0, limit).map((label) => (
+        <span
+          key={`${label.kind}:${label.name}`}
+          className={`git-log-ref is-${label.kind}`}
+          style={{ "--git-log-ref": graphColor(color) } as CSSProperties}
+          title={
+            label.kind === "head"
+              ? `今いる場所（HEAD）${label.name === "HEAD" ? "" : `: ${label.name}`}`
+              : label.kind === "remote"
+                ? `リモートのブランチ ${label.name}`
+                : label.kind === "tag"
+                  ? `タグ ${label.name}`
+                  : `ブランチ ${label.name}${label.remotes.length ? `（${label.remotes.join("・")} と同じ位置）` : ""}`
+          }
+        >
+          {label.kind === "tag" ? (
+            <IconTag size={11} aria-hidden="true" />
+          ) : label.kind !== "remote" && label.name !== "HEAD" ? (
+            <IconGitBranch size={11} aria-hidden="true" />
+          ) : null}
+          <span className="git-log-ref-name">{label.name}</span>
+          {label.remotes.map((remote) => (
+            <span key={remote} className="git-log-ref-remote">
+              {remote}
+            </span>
+          ))}
+        </span>
+      ))}
+      {hidden.length > 0 && (
+        <span
+          className="git-log-ref-more"
+          title={hidden.map((label) => label.name).join("、")}
+        >{`+${hidden.length}`}</span>
+      )}
+    </>
+  );
+}
+
+function AgentBadge({ agent }: { agent: WorklogAgent }) {
+  return (
+    <span
+      className="git-log-agent"
+      title={`書いた AI: ${agent.name}`}
+      style={{ "--git-log-agent": graphColor(agent.colorIndex) } as CSSProperties}
+    >
+      <span className="git-log-agent-dot" aria-hidden="true" />
+      <span className="git-log-agent-label">{agent.label}</span>
+    </span>
+  );
+}
+
 const CommitRow = memo(function CommitRow({
   commit,
+  graph,
+  gapBefore,
+  mode,
   target,
   copyHash,
+  onActivate,
 }: {
   commit: GitWorklogCommit;
+  graph: GraphRow;
+  gapBefore: boolean;
+  mode: LaneMode;
   target: WorklogLinkTarget | undefined;
   copyHash(hash: string): void;
+  onActivate(): void;
 }) {
   const [open, setOpen] = useState(false);
   const { time } = worklogLocalTime(commitTimeMs(commit));
-  const refNames = [...new Set([...commit.decorations, ...commit.branches])];
+  const agents = commitAgents(commit);
+  const body = open ? displayBody(commit.body) : "";
+  const isHead = commit.decorations.includes("HEAD");
+  const max = GRAPH_MAX_COLUMNS[mode];
   return (
-    <li className={`git-log-commit${commit.isMerge ? " is-merge" : ""}${open ? " is-open" : ""}`}>
-      <div className="git-log-commit-row">
-        <button
-          type="button"
-          className="git-log-commit-toggle"
-          aria-expanded={open}
-          aria-label={`${time} ${commit.subject || "（件名なし）"}`}
-          onClick={() => setOpen((current) => !current)}
-        >
-          {open ? (
-            <IconChevronDown size={14} aria-hidden="true" />
-          ) : (
-            <IconChevronRight size={14} aria-hidden="true" />
-          )}
-          <span className="git-log-time">{time}</span>
-        </button>
-        <span className="git-log-subject">
-          {commit.isMerge && <span className="git-log-badge">マージ</span>}
-          {commit.isRevert && <span className="git-log-badge">打ち消し</span>}
-          {commit.cherryPickedFrom && <span className="git-log-badge">cherry-pick</span>}
-          <span className="git-log-subject-text">
-            {commit.subject ? (
-              <LinkedText text={commit.subject} commit={commit} target={target} />
-            ) : (
-              "（件名なし）"
-            )}
+    <>
+      {/* 作業の切れ目（前の行から 60 分以上さかのぼる）。線は切らずに間だけ空ける。 */}
+      {gapBefore && (
+        <li className="git-log-gap" aria-hidden="true">
+          <span className="git-log-graph">
+            <GraphThrough segments={columnsAbove(graph)} top={0} max={max} />
           </span>
-        </span>
-        <ChangeSize totals={commit.changes} />
-      </div>
-      {open && (
-        <div className="git-log-commit-detail">
-          {commit.body && (
-            <p className="git-log-body">
-              <LinkedText text={commit.body} commit={commit} target={target} />
-              {commit.bodyTruncated && <span className="git-log-truncated">（以下省略）</span>}
-            </p>
-          )}
-          <dl className="git-log-meta">
-            <div>
-              <dt>ハッシュ</dt>
-              <dd>
-                <code>{commit.hash}</code>
-                <button
-                  type="button"
-                  className="text-button compact"
-                  onClick={() => copyHash(commit.hash)}
-                >
-                  コピー
-                </button>
-              </dd>
-            </div>
-            {refNames.length > 0 && (
-              <div>
-                <dt>参照</dt>
-                <dd className="git-log-ref-names">
-                  {refNames.map((name) => (
-                    <code key={name}>{name}</code>
-                  ))}
-                </dd>
-              </div>
-            )}
-            {commit.revertedHash && (
-              <div>
-                <dt>打ち消し先</dt>
-                <dd>
-                  <code>{commit.revertedHash}</code>
-                </dd>
-              </div>
-            )}
-            {commit.cherryPickedFrom && (
-              <div>
-                <dt>cherry-pick 元</dt>
-                <dd>
-                  <code>{commit.cherryPickedFrom}</code>
-                </dd>
-              </div>
-            )}
-            {commit.changes && (
-              <div>
-                <dt>変更</dt>
-                <dd>
-                  {commit.changes.files} ファイル（+{commit.changes.added} −{commit.changes.deleted}
-                  {commit.changes.binary > 0 ? `、バイナリ ${commit.changes.binary}` : ""}）
-                </dd>
-              </div>
-            )}
-          </dl>
-        </div>
+        </li>
       )}
-    </li>
+      <li className={`git-log-row${commit.isMerge ? " is-merge" : ""}${open ? " is-open" : ""}`}>
+        <GraphGutter graph={graph} hollow={isHead} max={max} />
+        <div className="git-log-row-line">
+          <button
+            type="button"
+            className="git-log-row-toggle"
+            aria-expanded={open}
+            aria-label={`${time} ${commit.subject || "（件名なし）"}`}
+            onClick={() => {
+              setOpen((current) => !current);
+              onActivate();
+            }}
+          >
+            <span className="git-log-time">{time}</span>
+          </button>
+          <span className="git-log-subject">
+            <RefLabels
+              decorations={commit.decorations}
+              color={graph.color}
+              limit={REF_LIMIT[mode]}
+            />
+            {commit.isRevert && <span className="git-log-badge">打ち消し</span>}
+            {commit.cherryPickedFrom && <span className="git-log-badge">cherry-pick</span>}
+            <span className="git-log-subject-text" title={commit.subject}>
+              {commit.subject ? (
+                <LinkedText text={commit.subject} commit={commit} target={target} />
+              ) : (
+                "（件名なし）"
+              )}
+            </span>
+          </span>
+          <span className="git-log-agents">
+            {agents.map((agent) => (
+              <AgentBadge key={agent.key} agent={agent} />
+            ))}
+          </span>
+          <ChangeSize totals={commit.changes} compact={mode !== "focused"} />
+        </div>
+        {open && (
+          <div className="git-log-commit-detail">
+            {body && (
+              <p className="git-log-body">
+                <LinkedText text={body} commit={commit} target={target} />
+                {commit.bodyTruncated && <span className="git-log-truncated">（以下省略）</span>}
+              </p>
+            )}
+            <dl className="git-log-meta">
+              <div>
+                <dt>ハッシュ</dt>
+                <dd>
+                  <code>{commit.hash}</code>
+                  <button
+                    type="button"
+                    className="text-button compact"
+                    onClick={() => copyHash(commit.hash)}
+                  >
+                    コピー
+                  </button>
+                </dd>
+              </div>
+              {agents.length > 0 && (
+                <div>
+                  <dt>書いた AI</dt>
+                  <dd>{agents.map((agent) => agent.name).join("、")}</dd>
+                </div>
+              )}
+              {commit.branches.length > 0 && (
+                <div>
+                  <dt>ブランチ</dt>
+                  <dd className="git-log-ref-names">
+                    {commit.branches.map((name) => (
+                      <code key={name}>{name}</code>
+                    ))}
+                  </dd>
+                </div>
+              )}
+              {commit.revertedHash && (
+                <div>
+                  <dt>打ち消し先</dt>
+                  <dd>
+                    <code>{commit.revertedHash}</code>
+                  </dd>
+                </div>
+              )}
+              {commit.cherryPickedFrom && (
+                <div>
+                  <dt>cherry-pick 元</dt>
+                  <dd>
+                    <code>{commit.cherryPickedFrom}</code>
+                  </dd>
+                </div>
+              )}
+              {commit.changes && (
+                <div>
+                  <dt>変更</dt>
+                  <dd>
+                    {commit.changes.files} ファイル（
+                    <span className="git-log-change-added">+{commit.changes.added}</span>{" "}
+                    <span className="git-log-change-deleted">−{commit.changes.deleted}</span>
+                    {commit.changes.binary > 0 ? `、バイナリ ${commit.changes.binary}` : ""}）
+                  </dd>
+                </div>
+              )}
+            </dl>
+          </div>
+        )}
+      </li>
+    </>
   );
 });
 
-const BlockView = memo(function BlockView({
-  block,
-  author,
+// ---- リポの列 ---------------------------------------------------------------------
+
+const LaneCell = memo(function LaneCell({
+  lane,
   target,
+  focused,
+  narrow,
   copyHash,
+  focus,
 }: {
-  block: WorklogBlock;
-  author: WorklogAuthor | undefined;
+  lane: WorklogLaneDay;
   target: WorklogLinkTarget | undefined;
+  focused: boolean;
+  narrow: boolean;
   copyHash(hash: string): void;
+  focus(repoId: string): void;
 }) {
-  const [showAll, setShowAll] = useState(false);
-  const collapsible = block.commits.length > WORK_BLOCK_COLLAPSE_THRESHOLD;
-  const commits =
-    collapsible && !showAll ? block.commits.slice(0, WORK_BLOCK_COLLAPSED_VISIBLE) : block.commits;
-  const start = worklogLocalTime(block.startMs).time;
-  const end = worklogLocalTime(block.endMs).time;
-  const integrated = isIntegratedHint(block.hintSource);
+  const mode: LaneMode = focused ? "focused" : narrow ? "narrow" : "even";
+  const graphWidth =
+    Math.min(Math.max(1, ...lane.rows.map((row) => row.graph.width)), GRAPH_MAX_COLUMNS[mode]) *
+    GRAPH_COLUMN_PX;
+  const activate = useCallback(() => {
+    if (narrow) focus(lane.repoId);
+  }, [narrow, focus, lane.repoId]);
   return (
-    <section
-      className="git-log-block"
-      style={
-        {
-          "--git-log-author": `var(--color-chart-${(author?.colorIndex ?? 5) + 1})`,
-        } as CSSProperties
-      }
+    <div
+      className={`git-log-lane-cell${focused ? " is-focused" : ""}${narrow ? " is-narrow" : ""}`}
+      style={{ "--git-log-graph-w": `${graphWidth}px` } as CSSProperties}
     >
-      <header className="git-log-block-head">
-        <span className="git-log-author">
-          <span className="git-log-author-dot" aria-hidden="true" />
-          {author?.name ?? "不明"}
-        </span>
-        <span className={`git-log-branch${integrated ? " is-integrated" : ""}`}>
-          {block.branchHint && (
-            <>
-              <IconGitBranch size={13} aria-hidden="true" />
-              <span className="git-log-branch-name">{block.branchHint}</span>
-            </>
-          )}
-          {integrated && <span className="git-log-badge">統合済み</span>}
-        </span>
-        {/* 1 件だけのブロックは、時刻も変更量も下の行と同じなので見出しに重ねない。 */}
-        {start !== end && <span className="git-log-block-time">{`${start}–${end}`}</span>}
-        {block.commits.length > 1 && <ChangeSize totals={block.totals} />}
-      </header>
-      <ul className="git-log-commits">
-        {commits.map((commit) => (
-          <CommitRow key={commit.hash} commit={commit} target={target} copyHash={copyHash} />
+      <ol className="git-log-rows">
+        {lane.rows.map((row) => (
+          <CommitRow
+            key={row.commit.hash}
+            commit={row.commit}
+            graph={row.graph}
+            gapBefore={row.gapBefore}
+            mode={mode}
+            target={target}
+            copyHash={copyHash}
+            onActivate={activate}
+          />
         ))}
-      </ul>
-      {collapsible && (
-        <button
-          type="button"
-          className="text-button compact git-log-block-more"
-          aria-expanded={showAll}
-          onClick={() => setShowAll((current) => !current)}
-        >
-          {showAll
-            ? "たたむ"
-            : `ほか ${block.commits.length - WORK_BLOCK_COLLAPSED_VISIBLE} 件を表示`}
-        </button>
-      )}
-    </section>
+      </ol>
+    </div>
   );
 });
 
 const DaySection = memo(function DaySection({
   day,
   today,
+  repoIds,
+  focusedRepoId,
   repoById,
-  authorByKey,
   copyHash,
+  focus,
 }: {
   day: WorklogDay;
   today: string;
+  repoIds: readonly string[];
+  focusedRepoId: string | null;
   repoById: Map<string, GitWorklogManifestRepo>;
-  authorByKey: Map<string, WorklogAuthor>;
   copyHash(hash: string): void;
+  focus(repoId: string): void;
 }) {
   const label = dayLabel(day.day, today);
+  const laneById = new Map(day.lanes.map((lane) => [lane.repoId, lane]));
   return (
     <section className="git-log-day" aria-label={label.main}>
       <h2 className="git-log-day-head">
-        {label.relative && <span className="git-log-day-relative">{label.relative}</span>}
-        <span>{label.main}</span>
-        <span className="git-log-count">{day.commitCount} 件</span>
+        <span className="git-log-day-label">
+          {label.relative && <span className="git-log-day-relative">{label.relative}</span>}
+          <span>{label.main}</span>
+          <span className="git-log-count">{day.commitCount} 件</span>
+        </span>
       </h2>
-      {day.repos.map((group) => {
-        const repo = repoById.get(group.repoId);
-        return (
-          <section key={group.repoId} className="git-log-repo panel">
-            <h3 className="git-log-repo-head">
-              <span className="git-log-repo-name">{repo?.name || group.repoId}</span>
-              <span className="git-log-count">{group.commitCount} 件</span>
-            </h3>
-            {group.blocks.map((block) => (
-              <BlockView
-                key={block.key}
-                block={block}
-                author={authorByKey.get(block.authorKey)}
-                target={repo}
-                copyHash={copyHash}
-              />
-            ))}
-          </section>
-        );
-      })}
+      <div className="git-log-day-lanes">
+        {repoIds.map((repoId) => {
+          const lane = laneById.get(repoId);
+          if (!lane) return <div key={repoId} className="git-log-lane-cell is-empty" />;
+          return (
+            <LaneCell
+              key={repoId}
+              lane={lane}
+              target={repoById.get(repoId)}
+              focused={focusedRepoId === repoId}
+              narrow={focusedRepoId !== null && focusedRepoId !== repoId}
+              copyHash={copyHash}
+              focus={focus}
+            />
+          );
+        })}
+      </div>
     </section>
   );
 });
+
+function LaneHeader({
+  repoIds,
+  focusedRepoId,
+  repoById,
+  headByRepo,
+  countByRepo,
+  focus,
+}: {
+  repoIds: readonly string[];
+  focusedRepoId: string | null;
+  repoById: Map<string, GitWorklogManifestRepo>;
+  headByRepo: Map<string, WorklogHead>;
+  countByRepo: Map<string, number>;
+  focus(repoId: string): void;
+}) {
+  return (
+    <div className="git-log-lane-head" role="group" aria-label="リポの列">
+      {repoIds.map((repoId) => {
+        const repo = repoById.get(repoId);
+        const head = headByRepo.get(repoId);
+        const focused = focusedRepoId === repoId;
+        return (
+          <button
+            key={repoId}
+            type="button"
+            data-repo-id={repoId}
+            className={`git-log-lane-title${focused ? " is-focused" : ""}${
+              focusedRepoId !== null && !focused ? " is-narrow" : ""
+            }`}
+            aria-pressed={focused}
+            title={focused ? "全部の列を同じ幅に戻す" : "この列を広げて読む"}
+            onClick={() => focus(repoId)}
+          >
+            <span className="git-log-lane-name">{repo?.name || repoId}</span>
+            {head?.branch && (
+              <span
+                className="git-log-lane-branch"
+                title={`今いるブランチ（HEAD）: ${head.branch}`}
+              >
+                <IconGitBranch size={12} aria-hidden="true" />
+                {head.branch}
+              </span>
+            )}
+            <span className="git-log-count">{countByRepo.get(repoId) ?? 0}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 // ---- 対象リポの登録 -----------------------------------------------------------------
 
@@ -611,6 +888,8 @@ export function GitWorklogPage({ setToast }: PageProps) {
   const filter = useGitWorklogStore((state) => state.filter);
   const setFilter = useGitWorklogStore((state) => state.setFilter);
   const resetFilter = useGitWorklogStore((state) => state.resetFilter);
+  const focusedRepoChoice = useGitWorklogStore((state) => state.focusedRepoId);
+  const setFocusedRepo = useGitWorklogStore((state) => state.setFocusedRepo);
   const connect = useGitWorklogStore((state) => state.connect);
   const update = useGitWorklogStore((state) => state.update);
   const writeConfig = useGitWorklogStore((state) => state.writeConfig);
@@ -639,18 +918,67 @@ export function GitWorklogPage({ setToast }: PageProps) {
     [manifestRepos],
   );
   const authors = useMemo(() => groupAuthors(commits ?? []), [commits]);
-  const authorByKey = useMemo(
-    () => new Map(authors.map((author) => [author.key, author])),
-    [authors],
+  const agents = useMemo(() => groupAgents(commits ?? []), [commits]);
+  const filterActive = isWorklogFilterActive(filter);
+  const visibleCommits = useMemo(
+    () => (filterActive ? (commits ?? []).filter(createWorklogMatcher(filter)) : (commits ?? [])),
+    [commits, filter, filterActive],
   );
   const timeline = useMemo(
-    () => buildWorklogTimeline(commits ?? [], { repoOrder: manifestRepos.map((repo) => repo.id) }),
-    [commits, manifestRepos],
+    () =>
+      buildWorklogTimeline(visibleCommits, {
+        repoOrder: manifestRepos.map((repo) => repo.id),
+        allCommits: commits ?? [],
+      }),
+    [visibleCommits, commits, manifestRepos],
   );
-  const visibleDays = useMemo(() => filterWorklogTimeline(timeline, filter), [timeline, filter]);
+  const visibleDays = timeline.days;
   const visibleCount = useMemo(() => countTimelineCommits(visibleDays), [visibleDays]);
   const totalCount = commits?.length ?? 0;
-  const filterActive = isWorklogFilterActive(filter);
+  const countByRepo = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const commit of visibleCommits)
+      counts.set(commit.repo, (counts.get(commit.repo) ?? 0) + 1);
+    return counts;
+  }, [visibleCommits]);
+  const headByRepo = useMemo(() => {
+    const byRepo = new Map<string, GitWorklogCommit[]>();
+    for (const commit of commits ?? []) {
+      const list = byRepo.get(commit.repo);
+      if (list) list.push(commit);
+      else byRepo.set(commit.repo, [commit]);
+    }
+    const heads = new Map<string, WorklogHead>();
+    for (const [repoId, list] of byRepo) {
+      const head = findWorklogHead(list);
+      if (head) heads.set(repoId, head);
+    }
+    return heads;
+  }, [commits]);
+
+  // 広げる列は、その列が今の絞り込みで見えているときだけ効かせる（隠れた列を広げたままにしない）。
+  const focusedRepoId =
+    focusedRepoChoice !== null && timeline.repoIds.includes(focusedRepoChoice)
+      ? focusedRepoChoice
+      : null;
+  const lanes = laneTemplate(timeline.repoIds, focusedRepoId);
+  const focus = useCallback(
+    (repoId: string) =>
+      setFocusedRepo(useGitWorklogStore.getState().focusedRepoId === repoId ? null : repoId),
+    [setFocusedRepo],
+  );
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  // 広げた列が画面の外なら、横に送って見せる（幅が変わった後の配置で測る）。
+  useEffect(() => {
+    if (!focusedRepoId) return;
+    const frame = window.requestAnimationFrame(() => {
+      const title = scrollerRef.current?.querySelector<HTMLElement>(
+        `[data-repo-id="${CSS.escape(focusedRepoId)}"]`,
+      );
+      title?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [focusedRepoId]);
 
   // 描く量は、並べる物（絞り込み・射影）が変わったら最初の分へ戻る。
   const [budget, setBudget] = useState({ source: visibleDays, commits: RENDER_STEP_COMMITS });
@@ -673,7 +1001,8 @@ export function GitWorklogPage({ setToast }: PageProps) {
           }));
         }
       },
-      { rootMargin: "800px 0px" },
+      // 縦横に回る入れ物の中で読み進めるので、入れ物を基準に先読みする。
+      { root: scrollerRef.current, rootMargin: "800px 0px" },
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
@@ -686,7 +1015,7 @@ export function GitWorklogPage({ setToast }: PageProps) {
     (target) => target.outcome === "failed" && target.error,
   )?.error;
 
-  function toggle(key: "repoIds" | "authorKeys", value: string) {
+  function toggle(key: "repoIds" | "authorKeys" | "agentKeys", value: string) {
     const current = filter[key];
     setFilter({
       [key]: current.includes(value)
@@ -731,11 +1060,27 @@ export function GitWorklogPage({ setToast }: PageProps) {
       .copyText(hash)
       .then(() => setToastRef.current("ハッシュをコピーしました。", "success"));
   }, []);
+  function copyRule() {
+    void workspaceApi
+      .copyText(COMMIT_MESSAGE_RULE)
+      .then(() =>
+        setToast("コミットメッセージの書き方をコピーしました。エージェントに渡せます。", "success"),
+      )
+      .catch((error) => setToast(`コピーできませんでした。${errorText(error)}`, "danger"));
+  }
 
   const showTimeline = totalCount > 0;
   return (
     <div className="page git-log-page">
       <PageHeader route="git-log">
+        <Button
+          variant="ghost"
+          onClick={copyRule}
+          title="参照と書いた AI がこの画面で読める、コミットメッセージの書き方をコピーします"
+        >
+          <IconClipboardText size={15} aria-hidden="true" />
+          書き方をコピー
+        </Button>
         <Button variant="secondary" onClick={() => void update()} disabled={running || !hasRepos}>
           <IconRefresh
             size={15}
@@ -837,6 +1182,36 @@ export function GitWorklogPage({ setToast }: PageProps) {
               ))}
             </div>
           )}
+          {agents.length > 1 && (
+            <div className="git-log-chips" role="group" aria-label="書いた AI で絞り込み">
+              {agents.map((agent) => (
+                <button
+                  key={agent.key}
+                  type="button"
+                  className={`git-log-chip${filter.agentKeys.includes(agent.key) ? " is-active" : ""}`}
+                  aria-pressed={filter.agentKeys.includes(agent.key)}
+                  title={
+                    agent.key === NO_AGENT_KEY
+                      ? "Co-Authored-By で書いた AI を残していないコミット"
+                      : agent.name
+                  }
+                  onClick={() => toggle("agentKeys", agent.key)}
+                >
+                  <span
+                    className={`git-log-agent-dot${agent.key === NO_AGENT_KEY ? " is-none" : ""}`}
+                    style={
+                      agent.colorIndex >= 0
+                        ? ({ "--git-log-agent": graphColor(agent.colorIndex) } as CSSProperties)
+                        : undefined
+                    }
+                    aria-hidden="true"
+                  />
+                  {agent.label}
+                  <span className="git-log-count">{agent.commitCount}</span>
+                </button>
+              ))}
+            </div>
+          )}
           {authors.length > 1 && (
             <div className="git-log-chips" role="group" aria-label="作者で絞り込み">
               {authors.map((author) => (
@@ -901,18 +1276,38 @@ export function GitWorklogPage({ setToast }: PageProps) {
           </Button>
         </div>
       ) : (
-        <div className="git-log-timeline">
-          {renderedDays.map((day) => (
-            <DaySection
-              key={day.day}
-              day={day}
-              today={today}
+        <div className="git-log-scroller" ref={scrollerRef}>
+          <div
+            className="git-log-board"
+            style={
+              {
+                "--git-log-lanes": lanes.columns,
+                minWidth: `${lanes.minWidth}px`,
+              } as CSSProperties
+            }
+          >
+            <LaneHeader
+              repoIds={timeline.repoIds}
+              focusedRepoId={focusedRepoId}
               repoById={repoById}
-              authorByKey={authorByKey}
-              copyHash={copyHash}
+              headByRepo={headByRepo}
+              countByRepo={countByRepo}
+              focus={focus}
             />
-          ))}
-          {hasMoreDays && <div ref={sentinelRef} className="git-log-more" aria-hidden="true" />}
+            {renderedDays.map((day) => (
+              <DaySection
+                key={day.day}
+                day={day}
+                today={today}
+                repoIds={timeline.repoIds}
+                focusedRepoId={focusedRepoId}
+                repoById={repoById}
+                copyHash={copyHash}
+                focus={focus}
+              />
+            ))}
+            {hasMoreDays && <div ref={sentinelRef} className="git-log-more" aria-hidden="true" />}
+          </div>
         </div>
       )}
     </div>

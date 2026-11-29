@@ -21,6 +21,9 @@ interface GitWorklogState {
   filter: WorklogFilter;
   setFilter(patch: Partial<WorklogFilter>): void;
   resetFilter(): void;
+  /** 広げて読むリポの列（null なら全部の列を同じ幅で並べる）。絞り込みと同じく画面を離れても保つ。 */
+  focusedRepoId: string | null;
+  setFocusedRepo(repoId: string | null): void;
   /**
    * 画面を出すときに呼ぶ。今ある射影をすぐ読み、裏の更新を頼み、更新が終わったら読み直す。
    * 返り値は購読の解除。
@@ -72,6 +75,8 @@ export const useGitWorklogStore = create<GitWorklogState>((set, get) => {
     filter: EMPTY_WORKLOG_FILTER,
     setFilter: (patch) => set((state) => ({ filter: { ...state.filter, ...patch } })),
     resetFilter: () => set({ filter: EMPTY_WORKLOG_FILTER }),
+    focusedRepoId: null,
+    setFocusedRepo: (repoId) => set({ focusedRepoId: repoId }),
     connect() {
       if (get().loadState === "idle") set({ loadState: "loading" });
       void readProjection();

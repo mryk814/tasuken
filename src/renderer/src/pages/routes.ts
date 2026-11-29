@@ -151,7 +151,7 @@ export const ROUTE_DEFINITIONS = {
     id: "git-log",
     label: "git 作業ログ",
     description:
-      "登録したリポのコミットを、日・リポ・作業のまとまりごとに並べます。要約や分類はせず、書かれたままを読みます。",
+      "登録したリポのコミットを、日ごとに、リポを横に並べた列と枝の図で並べます。列の見出しを押すとその列を広げます。要約や分類はせず、書かれたままを読みます。",
     icon: IconGitCommit,
     semanticRole: "view",
     availability: "always",

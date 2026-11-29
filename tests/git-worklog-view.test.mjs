@@ -2,18 +2,24 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  COMMIT_MESSAGE_RULE,
   EMPTY_WORKLOG_FILTER,
+  NO_AGENT_KEY,
   authorKey,
+  buildCrossRepoUrl,
   buildReferenceUrl,
   buildWorklogTimeline,
-  countTimelineCommits,
+  commitAgents,
   createWorklogMatcher,
   daysToRender,
-  filterWorklogTimeline,
+  displayBody,
+  findWorklogHead,
+  groupAgents,
   groupAuthors,
-  isIntegratedHint,
+  laneTemplate,
   linkifyWorklogText,
   normalizeRepoPath,
+  refLabels,
   repoFolderName,
   worklogLocalTime,
 } from "../src/renderer/src/features/workspace/lib/gitWorklogView.ts";
@@ -48,9 +54,6 @@ function commit(fields = {}) {
     ...fields,
   };
 }
-
-const subjects = (block) => block.commits.map((item) => item.subject);
-
 // ---- 日と時刻 ---------------------------------------------------------------------
 
 test("作者日時は、指定した時差の日と時刻で読む", () => {
@@ -62,123 +65,149 @@ test("作者日時は、指定した時差の日と時刻で読む", () => {
   });
 });
 
-// ---- 作業ブロック -------------------------------------------------------------------
+// ---- 日 × リポの列と、枝の図 -----------------------------------------------------------
 
-test("同じ日・同じリポの中で、ブランチの手がかりと作者でまとめる", () => {
-  const days = buildWorklogTimeline(
-    [
-      commit({ subject: "a", authorDate: "2026-11-27T10:00:00+09:00" }),
-      commit({
-        subject: "b",
-        authorDate: "2026-11-27T10:10:00+09:00",
-        branchHint: "feature/x",
-        hintSource: "unique",
-      }),
-      commit({ subject: "c", authorDate: "2026-11-27T10:20:00+09:00" }),
-      commit({
-        subject: "d",
-        authorDate: "2026-11-27T10:30:00+09:00",
-        authorName: "佐藤 花子",
-        authorEmail: "hanako@example.com",
-      }),
-    ],
+const h = (n) => String(n).padStart(40, "0");
+/** 番号 n のコミット。親は番号で渡す。 */
+function node(n, parents, time, fields = {}) {
+  return commit({
+    hash: h(n),
+    parents: parents.map(h),
+    authorDate: `2026-11-27T${time}:00+09:00`,
+    ...fields,
+  });
+}
+const numbers = (laneDay) => laneDay.rows.map((row) => Number(row.commit.hash));
+const columnsOf = (laneDay) => laneDay.rows.map((row) => row.graph.column);
+const seg = (from, to) => ({ from, to });
+const shapeOf = (segments) => segments.map(({ from, to }) => seg(from, to));
+
+test("一本道の履歴は 1 列。先端は上から線を引かず、根は下へ線を引かない", () => {
+  const timeline = buildWorklogTimeline(
+    [node(1, [], "10:00"), node(3, [2], "12:00"), node(2, [1], "11:00")],
     JST,
   );
-  assert.equal(days.length, 1);
-  assert.equal(days[0].repos.length, 1);
-  const blocks = days[0].repos[0].blocks;
-  // 新しい順（ブロックの最後のコミットの時刻）。
-  assert.deepEqual(blocks.map(subjects), [["d"], ["c", "a"], ["b"]]);
+  const lane = timeline.days[0].lanes[0];
+  assert.deepEqual(numbers(lane), [3, 2, 1]);
+  assert.deepEqual(columnsOf(lane), [0, 0, 0]);
+  assert.deepEqual(shapeOf(lane.rows[0].graph.top), []);
+  assert.deepEqual(shapeOf(lane.rows[0].graph.bottom), [seg(0, 0)]);
+  assert.deepEqual(shapeOf(lane.rows[1].graph.top), [seg(0, 0)]);
+  assert.deepEqual(shapeOf(lane.rows[2].graph.bottom), []);
   assert.deepEqual(
-    blocks.map((block) => [block.branchHint, block.authorKey]),
-    [
-      ["main", "hanako@example.com"],
-      ["main", "taro@example.com"],
-      ["feature/x", "taro@example.com"],
-    ],
+    lane.rows.map((row) => row.graph.width),
+    [1, 1, 1],
   );
 });
 
-test("隣り合うコミットが 60 分以上空いたら別の作業ブロックにする（59 分は同じ）", () => {
-  const days = buildWorklogTimeline(
+test("分かれたブランチは右の列に出て、マージで本線へ戻る（本線は左の列のまま）", () => {
+  const timeline = buildWorklogTimeline(
     [
-      commit({ subject: "朝1", authorDate: "2026-11-27T09:00:00+09:00" }),
-      commit({ subject: "朝2", authorDate: "2026-11-27T09:59:00+09:00" }),
-      commit({ subject: "昼1", authorDate: "2026-11-27T10:59:00+09:00" }),
-      commit({ subject: "昼2", authorDate: "2026-11-27T11:10:00+09:00" }),
+      node(1, [], "09:00"),
+      node(2, [1], "10:00"),
+      node(3, [1], "10:30"),
+      node(4, [2, 3], "11:00", { isMerge: true, changes: null }),
     ],
     JST,
   );
-  const blocks = days[0].repos[0].blocks;
-  assert.deepEqual(blocks.map(subjects), [
-    ["昼2", "昼1"],
-    ["朝2", "朝1"],
-  ]);
-  assert.equal(blocks[1].startMs, Date.parse("2026-11-27T09:00:00+09:00"));
-  assert.equal(blocks[1].endMs, Date.parse("2026-11-27T09:59:00+09:00"));
+  const lane = timeline.days[0].lanes[0];
+  assert.deepEqual(numbers(lane), [4, 3, 2, 1]);
+  assert.deepEqual(columnsOf(lane), [0, 1, 0, 0]);
+  // マージは本線（最初の親）へまっすぐ、取り込んだ親へ右へ曲がる。
+  assert.deepEqual(shapeOf(lane.rows[0].graph.bottom), [seg(0, 0), seg(0, 1)]);
+  // 本線の 2 は、根 1 を待つ右の列を左へ寄せて閉じる。
+  assert.deepEqual(shapeOf(lane.rows[2].graph.bottom), [seg(0, 0), seg(1, 0)]);
+  assert.deepEqual(shapeOf(lane.rows[3].graph.top), [seg(0, 0)]);
+  // 枝の色は列を開いたときに決まり、線の途中で変わらない。
+  assert.notEqual(lane.rows[1].graph.color, lane.rows[0].graph.color);
+  assert.equal(lane.rows[2].graph.color, lane.rows[0].graph.color);
 });
 
-test("間隔は同じまとまりの中で測る（別の作者のコミットが間にあっても分けない）", () => {
-  const days = buildWorklogTimeline(
-    [
-      commit({ subject: "太郎1", authorDate: "2026-11-27T09:00:00+09:00" }),
-      commit({
-        subject: "花子",
-        authorDate: "2026-11-27T09:20:00+09:00",
-        authorEmail: "hanako@example.com",
-      }),
-      commit({ subject: "太郎2", authorDate: "2026-11-27T09:40:00+09:00" }),
-    ],
+test("子は親より上に並ぶ（rebase で作者日時が親より古くても線が上へ戻らない）", () => {
+  const timeline = buildWorklogTimeline(
+    [node(1, [], "14:00"), node(2, [1], "09:00"), node(3, [2], "09:30")],
     JST,
   );
-  assert.deepEqual(days[0].repos[0].blocks.map(subjects), [["太郎2", "太郎1"], ["花子"]]);
+  const lane = timeline.days[0].lanes[0];
+  assert.deepEqual(numbers(lane), [3, 2, 1]);
+  assert.deepEqual(columnsOf(lane), [0, 0, 0]);
+  // 時刻が先へ進む行には切れ目を入れない。
+  assert.deepEqual(
+    lane.rows.map((row) => row.gapBefore),
+    [false, false, false],
+  );
 });
 
-test("束ねは決定的で、入力の順に依らない", () => {
-  const commits = [];
-  for (let index = 0; index < 40; index += 1) {
-    commits.push(
-      commit({
-        subject: `c${index}`,
-        repo: index % 3 === 0 ? "gitlab.example.com/g/p" : "github.com/me/app",
-        authorDate: new Date(
-          Date.parse("2026-11-20T00:00:00Z") + index * 47 * 60_000,
-        ).toISOString(),
-        authorEmail: index % 4 === 0 ? "hanako@example.com" : "taro@example.com",
-        branchHint: index % 5 === 0 ? null : "main",
-        hintSource: index % 5 === 0 ? null : "default-lineage",
-      }),
-    );
-  }
+test("同じリポで 60 分以上さかのぼる行の前に、作業の切れ目を入れる（59 分は入れない）", () => {
+  const timeline = buildWorklogTimeline(
+    [node(1, [], "09:00"), node(2, [1], "10:00"), node(3, [2], "10:59")],
+    JST,
+  );
+  assert.deepEqual(
+    timeline.days[0].lanes[0].rows.map((row) => row.gapBefore),
+    [false, false, true],
+  );
+});
+
+test("枝の図は日をまたいで続く（前の日の行は上から線を受ける）", () => {
+  const timeline = buildWorklogTimeline(
+    [node(1, [], "10:00", { authorDate: "2026-11-26T10:00:00+09:00" }), node(2, [1], "10:00")],
+    JST,
+  );
+  assert.deepEqual(
+    timeline.days.map((day) => day.day),
+    ["2026-11-27", "2026-11-26"],
+  );
+  assert.deepEqual(shapeOf(timeline.days[0].lanes[0].rows[0].graph.bottom), [seg(0, 0)]);
+  assert.deepEqual(shapeOf(timeline.days[1].lanes[0].rows[0].graph.top), [seg(0, 0)]);
+});
+
+test("絞り込みで隠れたコミットを親に持つ行は、見えている祖先へ線をつなぐ", () => {
+  const all = [node(1, [], "09:00"), node(2, [1], "10:00"), node(3, [2], "11:00")];
+  const visible = [all[0], all[2]];
+  const joined = buildWorklogTimeline(visible, { ...JST, allCommits: all }).days[0].lanes[0];
+  assert.deepEqual(numbers(joined), [3, 1]);
+  assert.deepEqual(shapeOf(joined.rows[0].graph.bottom), [seg(0, 0)]);
+  assert.deepEqual(shapeOf(joined.rows[1].graph.top), [seg(0, 0)]);
+  // 全部のコミットを渡さなければ、親の見えない線はそこで終わる。
+  const cut = buildWorklogTimeline(visible, JST).days[0].lanes[0];
+  assert.deepEqual(shapeOf(cut.rows[0].graph.bottom), []);
+  assert.deepEqual(shapeOf(cut.rows[1].graph.top), []);
+});
+
+test("並びと図は決定的で、入力の順に依らない", () => {
+  const commits = [
+    node(1, [], "09:00"),
+    node(2, [1], "10:00"),
+    node(3, [1], "10:00"),
+    node(4, [2, 3], "11:00", { isMerge: true }),
+    node(5, [], "11:00", { repo: "other" }),
+  ];
   const expected = buildWorklogTimeline(commits, JST);
-  const shuffled = [...commits].sort((a, b) =>
-    a.hash.at(-1) + a.hash < b.hash.at(-1) + b.hash ? -1 : 1,
-  );
-  assert.deepEqual(buildWorklogTimeline(shuffled, JST), expected);
   assert.deepEqual(buildWorklogTimeline([...commits].reverse(), JST), expected);
-  assert.equal(countTimelineCommits(expected), 40);
+  assert.deepEqual(
+    buildWorklogTimeline([commits[2], commits[4], commits[0], commits[3], commits[1]], JST),
+    expected,
+  );
 });
 
-test("日は新しい順、リポは manifest の順に並ぶ", () => {
-  const days = buildWorklogTimeline(
+test("日は新しい順、リポの列は manifest の順（コミットのあるリポだけ）", () => {
+  const timeline = buildWorklogTimeline(
     [
       commit({ repo: "b", authorDate: "2026-11-26T10:00:00+09:00" }),
       commit({ repo: "a", authorDate: "2026-11-27T10:00:00+09:00" }),
       commit({ repo: "b", authorDate: "2026-11-27T11:00:00+09:00" }),
       commit({ repo: "z-unlisted", authorDate: "2026-11-27T12:00:00+09:00" }),
     ],
-    { ...JST, repoOrder: ["b", "a"] },
+    { ...JST, repoOrder: ["b", "c-empty", "a"] },
   );
+  assert.deepEqual(timeline.repoIds, ["b", "a", "z-unlisted"]);
   assert.deepEqual(
-    days.map((day) => [day.day, day.repos.map((group) => group.repoId)]),
+    timeline.days.map((day) => [day.day, day.lanes.map((lane) => lane.repoId), day.commitCount]),
     [
-      ["2026-11-27", ["b", "a", "z-unlisted"]],
-      ["2026-11-26", ["b"]],
+      ["2026-11-27", ["b", "a", "z-unlisted"], 3],
+      ["2026-11-26", ["b"], 1],
     ],
-  );
-  assert.deepEqual(
-    days.map((day) => day.commitCount),
-    [3, 1],
   );
 });
 
@@ -188,17 +217,16 @@ test("日をまたぐ作業は日ごとに分かれる（日の境目は読む�
     commit({ subject: "次の日", authorDate: "2026-11-27T00:10:00+09:00" }),
   ];
   assert.deepEqual(
-    buildWorklogTimeline(commits, JST).map((day) => day.day),
+    buildWorklogTimeline(commits, JST).days.map((day) => day.day),
     ["2026-11-27", "2026-11-26"],
   );
-  // UTC で読めば同じ日の 1 ブロック。
   const utc = buildWorklogTimeline(commits, { utcOffsetMinutes: 0 });
-  assert.equal(utc.length, 1);
-  assert.equal(utc[0].repos[0].blocks.length, 1);
+  assert.equal(utc.days.length, 1);
+  assert.equal(utc.days[0].lanes[0].rows.length, 2);
 });
 
-test("ブロックの変更量はマージを数えない（マージは変更量を持たない）", () => {
-  const days = buildWorklogTimeline(
+test("列の 1 日の変更量はマージを数えない（マージは変更量を持たない）", () => {
+  const timeline = buildWorklogTimeline(
     [
       commit({ authorDate: "2026-11-27T10:00:00+09:00" }),
       commit({ authorDate: "2026-11-27T10:05:00+09:00", isMerge: true, changes: null }),
@@ -209,23 +237,133 @@ test("ブロックの変更量はマージを数えない（マージは変更�
     ],
     JST,
   );
-  assert.deepEqual(days[0].repos[0].blocks[0].totals, { files: 4, added: 15, deleted: 9 });
+  assert.deepEqual(timeline.days[0].lanes[0].totals, { files: 4, added: 15, deleted: 9 });
 });
 
-test("手がかりが無い・マージの件名から逆算した手がかりは、統合済みとして扱う", () => {
-  assert.equal(isIntegratedHint(null), true);
-  assert.equal(isIntegratedHint("merge-subject"), true);
-  assert.equal(isIntegratedHint("default-lineage"), false);
-  assert.equal(isIntegratedHint("unique"), false);
-  const days = buildWorklogTimeline(
+test("列の幅：注目が無ければ同じ幅、注目した列だけ広く、ほかは細く", () => {
+  const even = laneTemplate(["a", "b", "c"], null);
+  assert.equal(even.columns, "minmax(340px, 1fr) minmax(340px, 1fr) minmax(340px, 1fr)");
+  assert.equal(even.minWidth, 1020);
+  const focused = laneTemplate(["a", "b", "c"], "b");
+  assert.equal(focused.columns, "200px minmax(640px, 1fr) 200px");
+  assert.equal(focused.minWidth, 1040);
+  // 見えていない列に注目していたら、同じ幅に戻す。
+  assert.deepEqual(laneTemplate(["a", "b"], "gone"), laneTemplate(["a", "b"], null));
+});
+
+test("枝の名札：HEAD の付いたブランチ・同じ位置のリモート・リモートだけ・タグに分ける", () => {
+  assert.deepEqual(refLabels(["HEAD", "main", "origin/main", "tag: v0.1.98"]), [
+    { kind: "head", name: "main", remotes: ["origin"] },
+    { kind: "tag", name: "v0.1.98", remotes: [] },
+  ]);
+  // ローカルのブランチが 2 つあれば、HEAD がどちらかは決められないので HEAD を別に出す。
+  assert.deepEqual(
+    refLabels(["HEAD", "claude/x", "main"]).map((label) => [label.kind, label.name]),
     [
-      commit({ branchHint: null, hintSource: null }),
-      commit({ branchHint: null, hintSource: null }),
+      ["head", "HEAD"],
+      ["branch", "claude/x"],
+      ["branch", "main"],
     ],
-    JST,
   );
-  assert.equal(days[0].repos[0].blocks.length, 1);
-  assert.equal(days[0].repos[0].blocks[0].branchHint, null);
+  assert.deepEqual(refLabels(["origin/feature"]), [
+    { kind: "remote", name: "origin/feature", remotes: [] },
+  ]);
+  assert.deepEqual(refLabels([]), []);
+  const head = node(9, [], "12:00", { decorations: ["HEAD", "main", "origin/main"] });
+  assert.deepEqual(findWorklogHead([node(8, [], "13:00"), head]), { hash: h(9), branch: "main" });
+  assert.equal(findWorklogHead([node(8, [], "13:00")]), null);
+});
+
+// ---- 書いた AI ---------------------------------------------------------------------
+
+test("書いた AI は Co-Authored-By の trailer から読む（人の共著者は数えない）", () => {
+  const body = [
+    "本文",
+    "",
+    "Co-authored-by: Hanako <hanako@example.com>",
+    "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>",
+    "co-authored-by: Cursor <cursoragent@cursor.com>",
+  ].join("\n");
+  assert.deepEqual(
+    commitAgents(commit({ body })).map((agent) => [agent.family, agent.label, agent.key]),
+    [
+      ["claude", "Opus 5.5", "claude:opus 5.5"],
+      ["cursor", "Cursor", "cursor:cursor"],
+    ],
+  );
+  assert.deepEqual(
+    commitAgents(commit({ body: "Co-Authored-By: Codex gpt-5.5 <noreply@openai.com>" })).map(
+      (agent) => agent.label,
+    ),
+    ["Codex gpt-5.5"],
+  );
+  assert.deepEqual(
+    commitAgents(commit({ body: "Co-Authored-By: OpenCode <noreply@opencode.ai>" })).map(
+      (agent) => agent.label,
+    ),
+    ["OpenCode"],
+  );
+  assert.deepEqual(commitAgents(commit({ body: "trailer なし" })), []);
+});
+
+test("本文の表示から AI の trailer だけを外す（人の共著者と他の trailer は残す）", () => {
+  const body = [
+    "なぜ変えたか",
+    "",
+    "Signed-off-by: me <me@example.com>",
+    "Co-authored-by: Hanako <hanako@example.com>",
+    "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>",
+  ].join("\n");
+  assert.equal(
+    displayBody(body),
+    "なぜ変えたか\n\nSigned-off-by: me <me@example.com>\nCo-authored-by: Hanako <hanako@example.com>",
+  );
+  assert.equal(displayBody("Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"), "");
+});
+
+test("AI ごとの件数は多い順、trailer の無いコミットは最後にまとめ、AI で絞り込める", () => {
+  const opus = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>";
+  const fable = "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>";
+  const items = [
+    commit({ subject: "o1", body: opus }),
+    commit({ subject: "o2", body: opus }),
+    commit({ subject: "f1", body: fable }),
+    commit({ subject: "n1" }),
+  ];
+  assert.deepEqual(
+    groupAgents(items).map((agent) => [agent.key, agent.commitCount]),
+    [
+      ["claude:opus 5.5", 2],
+      ["claude:fable 5.2", 1],
+      [NO_AGENT_KEY, 1],
+    ],
+  );
+  const pick = (agentKeys) =>
+    items
+      .filter(createWorklogMatcher({ ...EMPTY_WORKLOG_FILTER, agentKeys }))
+      .map((item) => item.subject);
+  assert.deepEqual(pick(["claude:fable 5.2"]), ["f1"]);
+  assert.deepEqual(pick([NO_AGENT_KEY, "claude:fable 5.2"]), ["f1", "n1"]);
+  // trailer のあるコミットが 1 件も無ければ、AI の絞り込みは出さない。
+  assert.deepEqual(groupAgents([commit({})]), []);
+});
+
+test("コピーする書き方の見本は、この画面が読める形になっている", () => {
+  const lines = COMMIT_MESSAGE_RULE.split("\n").filter((line) =>
+    /co-authored-by:/i.test(line.trim()),
+  );
+  assert.equal(lines.length, 3);
+  for (const line of lines) {
+    const filled = line.trim().replace("<モデル名>", "Model 1");
+    assert.equal(commitAgents(commit({ body: filled })).length, 1, filled);
+  }
+  assert.match(
+    linkifyWorklogText(COMMIT_MESSAGE_RULE, [], github)
+      .filter((segment) => segment.href)
+      .map((segment) => segment.href)
+      .join(" "),
+    /https:\/\/github\.com\/mryk814\/awai\/issues\/125/,
+  );
 });
 
 // ---- 作者の名寄せ -------------------------------------------------------------------
@@ -293,60 +431,6 @@ test("リポ・作者・マージの表示・検索で絞り込む", () => {
   assert.deepEqual(pick({ query: "feature/docs" }), ["docs"]);
   assert.deepEqual(pick({ query: items[2].hash }), ["Fix parser"]);
   assert.deepEqual(pick({ query: "どこにも無い語" }), []);
-});
-
-test("絞り込みは作業ブロックの境目を動かさず、空になった日・リポ・ブロックを落とす", () => {
-  const days = buildWorklogTimeline(
-    [
-      commit({ subject: "a1", repo: "a", authorDate: "2026-11-27T09:00:00+09:00" }),
-      commit({
-        subject: "merge",
-        repo: "a",
-        authorDate: "2026-11-27T09:30:00+09:00",
-        isMerge: true,
-        changes: null,
-      }),
-      commit({ subject: "a2", repo: "a", authorDate: "2026-11-27T10:00:00+09:00" }),
-      commit({ subject: "b1", repo: "b", authorDate: "2026-11-27T10:00:00+09:00" }),
-      commit({ subject: "old", repo: "b", authorDate: "2026-11-20T10:00:00+09:00" }),
-    ],
-    JST,
-  );
-  // 条件が無ければ同じ物を返す（描き直しを起こさない）。
-  assert.equal(filterWorklogTimeline(days, EMPTY_WORKLOG_FILTER), days);
-
-  const noMerges = filterWorklogTimeline(days, { ...EMPTY_WORKLOG_FILTER, showMerges: false });
-  // マージを抜くと a1 と a2 は 60 分空くが、ブロックは分かれない。
-  assert.deepEqual(noMerges[0].repos[0].blocks.map(subjects), [["a2", "a1"]]);
-  assert.equal(noMerges[0].repos[0].blocks[0].key, days[0].repos[0].blocks[0].key);
-  assert.equal(noMerges[0].commitCount, 3);
-
-  const onlyB = filterWorklogTimeline(days, { ...EMPTY_WORKLOG_FILTER, repoIds: ["b"] });
-  assert.deepEqual(
-    onlyB.map((day) => [day.day, day.repos.map((group) => group.repoId), day.commitCount]),
-    [
-      ["2026-11-27", ["b"], 1],
-      ["2026-11-20", ["b"], 1],
-    ],
-  );
-  const searched = filterWorklogTimeline(days, { ...EMPTY_WORKLOG_FILTER, query: "old" });
-  assert.deepEqual(
-    searched.map((day) => day.day),
-    ["2026-11-20"],
-  );
-  assert.deepEqual(filterWorklogTimeline(days, { ...EMPTY_WORKLOG_FILTER, query: "無い" }), []);
-});
-
-test("絞り込んだブロックの変更量は、見えているコミットの合計", () => {
-  const days = buildWorklogTimeline(
-    [
-      commit({ subject: "keep", changes: { files: 1, added: 1, deleted: 1, binary: 0 } }),
-      commit({ subject: "drop", changes: { files: 9, added: 9, deleted: 9, binary: 0 } }),
-    ],
-    JST,
-  );
-  const filtered = filterWorklogTimeline(days, { ...EMPTY_WORKLOG_FILTER, query: "keep" });
-  assert.deepEqual(filtered[0].repos[0].blocks[0].totals, { files: 1, added: 1, deleted: 1 });
 });
 
 test("描く日数は、件数が足りる所まで（日の途中では切らない）", () => {
@@ -460,4 +544,26 @@ test("同じ場所の clone は、区切りと大文字小文字が違っても�
   assert.notEqual(normalizeRepoPath("C:\\Repos\\App"), normalizeRepoPath("C:\\Repos\\App2"));
   assert.equal(repoFolderName("C:\\Repos\\App\\"), "App");
   assert.equal(repoFolderName("/home/me/proj"), "proj");
+});
+
+test("別リポの番号参照（awai#125・持ち主付き）は、同じホストのそのリポへつなぐ", () => {
+  const links = (text, refs = []) =>
+    linkifyWorklogText(text, refs, github)
+      .filter((segment) => segment.href)
+      .map((segment) => [segment.text, segment.href]);
+  assert.deepEqual(links("引き継ぎ試験（awai#125）の残件"), [
+    ["awai#125", "https://github.com/me/awai/issues/125"],
+  ]);
+  // 読み取り器が `#23` を番号参照として拾っていても、今のリポの 23 にはしない。
+  assert.deepEqual(links("mryk814/teqtek#6 に追記", [number(6)]), [
+    ["mryk814/teqtek#6", "https://github.com/mryk814/teqtek/issues/6"],
+  ]);
+  // 言語名・規格名・大文字始まりは、持ち主を省いた形では当てない。
+  assert.deepEqual(links("C#12 と PKCS#7 と UTF-8#1 と ab#3"), []);
+  assert.equal(
+    buildCrossRepoUrl(null, "proj2", 5, gitlab),
+    "https://gitlab.example.com/group/sub/proj2/-/issues/5",
+  );
+  assert.equal(buildCrossRepoUrl(null, "awai", 1, unknown), null);
+  assert.equal(buildCrossRepoUrl(null, "awai", 0, github), null);
 });
