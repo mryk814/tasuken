@@ -276,8 +276,11 @@ export function compareText(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** 生レコード1件をコミット行（キーの順序は契約）にする。 */
-export function buildCommitLine(record, { repoId, hint }) {
+/**
+ * 生レコード1件をコミット行（キーの順序は契約）にする。
+ * changes を渡せばそれを使う（前の出力から引き継いだ numstat の集計）。省けば record.numstat から数える。
+ */
+export function buildCommitLine(record, { repoId, hint, changes }) {
   const { subject, body, bodyTruncated, fullBody } = splitMessage(record.message);
   const isMerge = record.parents.length >= 2;
   const { isRevert, revertedHash } = detectRevert(subject, fullBody);
@@ -301,7 +304,7 @@ export function buildCommitLine(record, { repoId, hint }) {
     revertedHash,
     cherryPickedFrom: detectCherryPick(fullBody),
     // マージは差分を持たせない（個別コミットと二重計上されて作業量の実感が狂う）。
-    changes: isMerge ? null : parseNumstat(record.numstat),
+    changes: isMerge ? null : (changes ?? parseNumstat(record.numstat)),
     refs: extractReferences(subject + "\n" + fullBody),
   };
 }

@@ -7,7 +7,7 @@
 //   --config  対象リポの明示リスト。{ "windowDays"?: 90, "repos": [{ "path", "name"?, "hostKind"?, "baseUrl"? }] }
 //   --out     manifest.json と repos/*.jsonl を書く場所（置き場は呼び出し側が決める）
 //   --days    対象期間（既定は設定の windowDays、無ければ 90 日）。--since は開始日を直接指定
-//   --force   参照ダイジェストが一致していても全リポを再生成する
+//   --force   参照ダイジェストが一致していても全リポを再生成する（前の出力の numstat も使わず git から取り直す）
 //   --now     生成時刻の差し替え（試験用。同じ入力から同じ出力を出すために使う）
 //
 // 標準出力に実行の要約を JSON 1行で出す。1つのリポが壊れていても終了コードは 0（manifest に status=error を記録）。

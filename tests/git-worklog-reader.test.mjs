@@ -350,6 +350,38 @@ test("同じ入力からは生成時刻を除いて常に同じバイト列が�
   );
 });
 
+test("numstat は前の出力からハッシュで引き継ぎ、新しいコミットの分だけ計算する。強制では取り直す", () => {
+  const base = path.join(root, "reuse");
+  const repo = path.join(base, "proj");
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, ["init", "-q", "-b", "main"]);
+  const first = commitFile(repo, "a.txt", lines(3, "a"), "最初", "2026-11-01T10:00:00+09:00");
+  const config = path.join(base, "config.json");
+  writeConfig(config, [{ path: repo }]);
+  const out = path.join(base, "out");
+  const runReuse = (options = {}) =>
+    runWorklog({ configPath: config, outDir: out, now: NOW, ...options });
+  const repoEntry = runReuse().manifest.repos[0];
+  const changesOf = () =>
+    new Map(readLines(out, repoEntry).map((line) => [line.hash, line.changes]));
+
+  // 前の出力の集計を書き換えておくと、git から取り直したか引き継いだかを見分けられる。
+  const marked = { files: 9, added: 99, deleted: 9, binary: 0 };
+  fs.writeFileSync(
+    path.join(out, repoEntry.file),
+    readLines(out, repoEntry)
+      .map((line) => JSON.stringify({ ...line, changes: marked }) + "\n")
+      .join(""),
+  );
+  const second = commitFile(repo, "b.txt", lines(2, "b"), "次", "2026-11-02T10:00:00+09:00");
+  assert.deepEqual(runReuse().summary.generated, [repoEntry.id]);
+  assert.deepEqual(changesOf().get(first), marked);
+  assert.deepEqual(changesOf().get(second), { files: 1, added: 2, deleted: 0, binary: 0 });
+
+  runReuse({ force: true });
+  assert.deepEqual(changesOf().get(first), { files: 1, added: 3, deleted: 0, binary: 0 });
+});
+
 function commitFileAfter(directory, file, content) {
   commitFile(directory, file, content, "後から足した", "2026-11-11T10:00:00+09:00");
 }
