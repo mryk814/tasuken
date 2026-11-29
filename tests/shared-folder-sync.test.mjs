@@ -1217,6 +1217,8 @@ test("各端末は公開の進みを status.json に置き、進みが無けれ�
       syncShape: aiItemPacketFlags.at(-1).shape_sha256,
       // 同期フォルダの引っ越し（段 5・#813）に対応する版の印。引っ越しの検証ゲートが見る。
       capabilities: ["sync-relocation"],
+      // 差分の目印（#841）を持つ最初の連番。本体が、台帳に無い差分を足す境目に使う。
+      opIdsSince: 1,
     });
 
     now = T0 + 5 * MINUTE;

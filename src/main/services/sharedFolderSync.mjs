@@ -163,8 +163,6 @@ function failureState(error) {
       return "blocked";
     case SYNC_SEQUENCE_ROLLBACK:
       return "blocked";
-    case SYNC_CONFIRMATION_MISMATCH:
-      return "blocked";
     case SYNC_FOLDER_RELOCATED:
       return "blocked";
     case SYNC_PACKET_WAITING:
@@ -270,6 +268,8 @@ export class SharedFolderSyncService {
     this.designation = null;
     // この起動の間に見た一番新しい世代。古い写しに戻された指定を信じないために使う。
     this.highestEpochSeen = 0;
+    // 確定の受け渡し（#841）を止めている理由。記録の同期は止めない。
+    this.confirmationError = null;
   }
 
   /**
@@ -539,6 +539,7 @@ export class SharedFolderSyncService {
       lastAutoRepublished: this.healStats.republished,
       unconvertedWaitings: this.unconvertedWaitings,
       unconfirmedCount: this.repository.syncUnconfirmedCount(),
+      confirmationError: this.confirmationError ?? "",
       authority: this.authority(),
     };
   }
@@ -617,11 +618,12 @@ export class SharedFolderSyncService {
       const deviceScan = this.runtime.tracksPeerFreshness
         ? await this.scanDevices(directory)
         : null;
-      const incoming = await this.receiveChanges(directory).finally(() =>
-        this.updateFreshness(deviceScan),
-      );
-      // 差分の目印（#841）：前の本体を含む確定の知らせを読み、本体なら未確定に連番を振って知らせる。
-      await this.exchangeConfirmations(directory);
+      const incoming = await this.receiveChanges(directory).finally(async () => {
+        this.updateFreshness(deviceScan);
+        // 差分の目印（#841）。取り込みがどこかの端末の欠けで止まった回も、そこまでの分を確定する
+        // （一台の欠けで全員の確定を止めない）。失敗しても投げない（記録の同期を止めない）。
+        await this.exchangeConfirmations(directory);
+      });
       // Database changes are already committed, even if a photo arrives later.
       if (incoming.applied || incoming.conflicts || attachments.received)
         this.notifyWorkspaceChanged();
@@ -781,6 +783,7 @@ export class SharedFolderSyncService {
       DEVICE_STATUS_FILE,
     );
     const temporaryPath = `${filePath}.${process.pid}.${now}.tmp`;
+    const opIdsSince = this.repository.syncOpIdsSince();
     const value = {
       format: "tasken-device-status",
       formatVersion: 1,
@@ -793,6 +796,8 @@ export class SharedFolderSyncService {
       ...(this.runtime.publishesSyncShape ? { syncShape: currentSyncShape } : {}),
       // 同期フォルダの引っ越し（段 5）に対応する版の印。引っ越しの検証ゲートが全端末分を見る。
       ...(this.runtime.relocatableFromApp ? { capabilities: [SYNC_RELOCATION_CAPABILITY] } : {}),
+      // 差分の目印（#841）を持つ最初の連番。本体が、前の版の間に取り込んで台帳に無い差分を足す境目。
+      ...(opIdsSince ? { opIdsSince } : {}),
     };
     try {
       await fs.promises.writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
@@ -973,24 +978,42 @@ export class SharedFolderSyncService {
   }
 
   /**
-   * 差分の目印（#754 設計の確定 6・#841）の受け渡し。
-   * 1. ほかの端末のフォルダの確定の知らせ（confirmations/）を、ファイル名の順に読んで台帳に入れる。
-   *    今の指定より新しい世代の知らせは、指定を読めるまで待つ（読んだ位置を進めない）。
-   *    台帳と食い違えば（同じ差分に別の連番・同じ連番に別の差分）止める（blocked）。
-   * 2. この端末が本体なら、未確定の差分に連番を振り、知らせを自分のフォルダに書き出す。
-   *    書けなかった分は、次の回にもう一度書く（台帳の published_at で分かる）。
-   * 指定が分からない間（未指定・読めない・古い世代）は、どちらもしない。
+   * 差分の目印（#754 設計の確定 6・#841）の受け渡し。同期の回の取り込みの後に呼ぶ。
+   * 1. 本体でなくなっていたら、振ったのに書き出していない連番を未確定に戻す。
+   * 2. 確定の知らせ（各端末の confirmations/。自分の物も含む）をファイル名の順に読み、台帳に入れる。
+   *    自分の物も読むのは、DB を控えから戻した本体が、書き出し済みの連番を取り戻してから振るため。
+   *    - 今の指定より新しい世代の知らせは、指定を読めるまで待つ。今の世代は本体からの物だけを受ける。
+   *    - 前の世代の知らせは、この世代が引き継いだ連番（handoverSeq）までだけを受ける。
+   *    - 1 から途切れずに知っている連番の次より先から始まるファイルは、前のファイルが届くまで待つ。
+   * 3. この端末が本体なら、前の版の間に取り込んだ差分を台帳に足し、未確定に連番を振り、書き出す。
+   * 指定が分からない間（未指定・読めない・古い世代）は何もしない。
+   *
+   * 確定は記録の中身を変えない上乗せの値なので、ここの失敗（知らせの食い違い・読み書きの失敗）では
+   * 記録の同期を止めない。失敗は confirmationError に残して画面に出し、次の回にもう一度試す。
    */
   async exchangeConfirmations(directory) {
-    const authority = this.authority();
-    if (authority.reason !== "designated" && authority.reason !== "other") return;
-    await this.readConfirmations(directory, authority);
-    if (!authority.primary) return;
-    this.repository.confirmPendingSyncOps({
-      epoch: authority.epoch,
-      primaryDeviceId: this.repository.deviceId,
-    });
-    await this.publishConfirmations(directory);
+    try {
+      const authority = this.authority();
+      if (authority.reason !== "designated" && authority.reason !== "other") return;
+      if (!authority.primary)
+        this.repository.revertUnpublishedSyncConfirmations(this.repository.deviceId);
+      await this.readConfirmations(directory, authority);
+      if (authority.primary) {
+        await this.backfillPeerOps(directory);
+        this.repository.confirmPendingSyncOps({
+          epoch: authority.epoch,
+          primaryDeviceId: this.repository.deviceId,
+          startAfter: authority.handoverSeq,
+        });
+        await this.publishConfirmations(directory);
+      }
+      this.confirmationError = null;
+    } catch (error) {
+      const message = syncErrorMessage(error);
+      if (message !== this.confirmationError)
+        console.error(`[tasken-sync] 確定の受け渡しを止めました: ${message}`);
+      this.confirmationError = message;
+    }
   }
 
   async readConfirmations(directory, authority) {
@@ -1001,51 +1024,91 @@ export class SharedFolderSyncService {
     } catch {
       return;
     }
+    const sources = [];
     for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name === this.repository.deviceId) continue;
-      const source = entry.name;
-      const confirmationDirectory = path.join(devicesRoot, source, SYNC_CONFIRMATION_DIRECTORY);
-      let names = [];
+      if (!entry.isDirectory()) continue;
+      const confirmationDirectory = path.join(devicesRoot, entry.name, SYNC_CONFIRMATION_DIRECTORY);
       try {
-        names = (await fs.promises.readdir(confirmationDirectory))
+        const names = (await fs.promises.readdir(confirmationDirectory))
           .filter((name) => SYNC_CONFIRMATION_FILE_PATTERN.test(name))
           .sort();
+        if (names.length) sources.push({ source: entry.name, confirmationDirectory, names });
       } catch {
+        // 知らせを書いたことの無い端末。
+      }
+    }
+    // 前の本体の知らせが届くのを、次の本体の知らせが待つことがある。進みが無くなるまで回す。
+    for (let pass = 0; pass < sources.length + 1; pass += 1) {
+      let progressed = false;
+      for (const item of sources) {
+        if (await this.readConfirmationSource(item, authority)) progressed = true;
+      }
+      if (!progressed) break;
+    }
+  }
+
+  /** 1 つの端末の知らせを、読める所まで読む。1 つでも読んだら true。 */
+  async readConfirmationSource({ source, confirmationDirectory, names }, authority) {
+    let progressed = false;
+    for (const name of names) {
+      if (name <= this.repository.syncConfirmationsReadThrough(source)) continue;
+      const match = SYNC_CONFIRMATION_FILE_PATTERN.exec(name);
+      const epoch = Number(match[1]);
+      const first = Number(match[2]);
+      if (epoch > authority.epoch) break;
+      if (epoch === authority.epoch && source !== authority.primaryDeviceId) break;
+      const acceptThrough = epoch < authority.epoch ? authority.handoverSeq || Infinity : Infinity;
+      // 前の世代の本体が、引き継ぎより後に振っただけのファイルは読まずに越える。
+      if (first > acceptThrough) {
+        this.repository.setSyncConfirmationsReadThrough(source, name);
         continue;
       }
-      const readThrough = this.repository.syncConfirmationsReadThrough(source);
-      for (const name of names) {
-        if (name <= readThrough) continue;
-        const epoch = Number(name.slice(0, 6));
-        // 今の指定より新しい世代は、その指定を読めてから受ける。今の世代なら本体からの物だけ。
-        if (epoch > authority.epoch) break;
-        if (epoch === authority.epoch && source !== authority.primaryDeviceId) break;
-        let value;
-        try {
-          value = await readJson(path.join(confirmationDirectory, name));
-        } catch {
-          // 同期ソフトがまだ運び終えていない。次の回に読む。
-          break;
-        }
-        if (
-          value?.format !== "tasken-sync-confirmations" ||
-          value?.formatVersion !== 1 ||
-          value?.workspaceId !== this.repository.workspaceId ||
-          value?.primaryDeviceId !== source ||
-          value?.epoch !== epoch ||
-          !Array.isArray(value?.entries)
-        ) {
-          throw codedError(
-            `${source} の確定の知らせ ${name} の形が不正です。`,
-            SYNC_CONFIRMATION_MISMATCH,
-          );
-        }
-        this.repository.applySyncConfirmations(value.entries, {
-          epoch,
-          primaryDeviceId: source,
-        });
-        this.repository.setSyncConfirmationsReadThrough(source, name);
+      // 途切れた先から始まるファイルは、前のファイルが届くまで待つ（先に読むと、読んだ位置が
+      // 進んで、後から届いた前のファイルを二度と読まない）。
+      if (first > this.repository.syncContiguousConfirmedSeq() + 1) break;
+      let value;
+      try {
+        value = await readJson(path.join(confirmationDirectory, name));
+      } catch {
+        // 同期ソフトがまだ運び終えていない。次の回に読む。
+        break;
       }
+      if (
+        value?.format !== "tasken-sync-confirmations" ||
+        value?.formatVersion !== 1 ||
+        value?.workspaceId !== this.repository.workspaceId ||
+        value?.primaryDeviceId !== source ||
+        value?.epoch !== epoch ||
+        !Array.isArray(value?.entries)
+      ) {
+        throw codedError(
+          `${source} の確定の知らせ ${name} の形が不正です。`,
+          SYNC_CONFIRMATION_MISMATCH,
+        );
+      }
+      this.repository.applySyncConfirmations(value.entries, {
+        epoch,
+        primaryDeviceId: source,
+        acceptThrough,
+      });
+      this.repository.setSyncConfirmationsReadThrough(source, name);
+      progressed = true;
+    }
+    return progressed;
+  }
+
+  /**
+   * 本体として、ほかの端末の差分のうち、目印を持つのに台帳に無い物（本体が前の版で動いていた
+   * 間に取り込んだ物）を足す。範囲は、その端末が status.json に出す目印の始まり（opIdsSince）
+   * から、この端末が取り込んだ所まで。
+   */
+  async backfillPeerOps(directory) {
+    const scan = await this.scanDevices(directory);
+    if (!scan) return;
+    for (const id of scan.ids) {
+      const since = this.knownStatuses.get(id)?.opIdsSince;
+      if (!Number.isSafeInteger(since) || since < 1) continue;
+      this.repository.ensureSyncOpsRange(id, since, this.repository.syncCursor(id));
     }
   }
 

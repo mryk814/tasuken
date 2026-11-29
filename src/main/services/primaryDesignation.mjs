@@ -27,7 +27,9 @@ function isPositiveInteger(value) {
  * - valid: primaryDeviceId と epoch。
  * - invalid: 形が壊れている、または別の Workspace の物。
  * - unreadable: 読めない（同期ソフトが掴んでいる・オンライン専用で中身が来ていない等）。
- * @returns {Promise<{ state: "absent" | "invalid" | "unreadable" } | { state: "valid", primaryDeviceId: string, epoch: number }>}
+ * handoverSeq は、この世代の本体が引き継いだ確定の連番の最大（#843 の引っ越しが書く。世代 1 は 0）。
+ * 新しい本体はこれより上から振り、前の世代の本体がこれより上に振った知らせは受けない。
+ * @returns {Promise<{ state: "absent" | "invalid" | "unreadable" } | { state: "valid", primaryDeviceId: string, epoch: number, handoverSeq: number }>}
  */
 export async function readPrimaryDesignation(directory, workspaceId) {
   let text;
@@ -51,22 +53,35 @@ export async function readPrimaryDesignation(directory, workspaceId) {
     value.workspaceId !== workspaceId ||
     typeof value.primaryDeviceId !== "string" ||
     !value.primaryDeviceId ||
-    !isPositiveInteger(value.epoch)
+    !isPositiveInteger(value.epoch) ||
+    (value.handoverSeq !== undefined &&
+      !(Number.isSafeInteger(value.handoverSeq) && value.handoverSeq >= 0))
   ) {
     return { state: "invalid" };
   }
-  return { state: "valid", primaryDeviceId: value.primaryDeviceId, epoch: value.epoch };
+  return {
+    state: "valid",
+    primaryDeviceId: value.primaryDeviceId,
+    epoch: value.epoch,
+    handoverSeq: value.handoverSeq ?? 0,
+  };
 }
 
 /**
  * 本体の指定を書く。一時ファイルに書いてから名前を変えて差し替える（途中の形を他の端末に見せない）。
  * 世代は巻き戻さない：今あるファイルの epoch 以下では書かない。
  */
-export async function writePrimaryDesignation(directory, { workspaceId, primaryDeviceId, epoch }) {
+export async function writePrimaryDesignation(
+  directory,
+  { workspaceId, primaryDeviceId, epoch, handoverSeq = 0 },
+) {
   if (typeof primaryDeviceId !== "string" || !primaryDeviceId) {
     throw new Error("本体にする端末を指定してください。");
   }
   if (!isPositiveInteger(epoch)) throw new Error("本体の指定の世代番号が不正です。");
+  if (!Number.isSafeInteger(handoverSeq) || handoverSeq < 0) {
+    throw new Error("本体の指定の引き継ぎの連番が不正です。");
+  }
   const current = await readPrimaryDesignation(directory, workspaceId);
   if (current.state === "unreadable") {
     throw new Error("同期フォルダの本体の指定を読めないため、書き換えを止めました。");
@@ -84,6 +99,7 @@ export async function writePrimaryDesignation(directory, { workspaceId, primaryD
     workspaceId,
     primaryDeviceId,
     epoch,
+    handoverSeq,
   };
   try {
     await fs.promises.writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
@@ -92,7 +108,7 @@ export async function writePrimaryDesignation(directory, { workspaceId, primaryD
     await fs.promises.rm(temporaryPath, { force: true }).catch(() => {});
     throw error;
   }
-  return { state: "valid", primaryDeviceId, epoch };
+  return { state: "valid", primaryDeviceId, epoch, handoverSeq };
 }
 
 /**
@@ -107,18 +123,25 @@ export async function writePrimaryDesignation(directory, { workspaceId, primaryD
  * @param {{ syncEnabled: boolean, designation: { state: string, primaryDeviceId?: string, epoch?: number } | null, deviceId: string, highestEpochSeen?: number }} input
  */
 export function syncAuthority({ syncEnabled, designation, deviceId, highestEpochSeen = 0 }) {
-  if (!syncEnabled) return { primary: true, reason: "standalone", primaryDeviceId: "", epoch: 0 };
+  const none = { primaryDeviceId: "", epoch: 0, handoverSeq: 0 };
+  if (!syncEnabled) return { primary: true, reason: "standalone", ...none };
   if (!designation || designation.state === "unreadable" || designation.state === "invalid") {
-    return { primary: false, reason: "unknown", primaryDeviceId: "", epoch: 0 };
+    return { primary: false, reason: "unknown", ...none };
   }
   if (designation.state === "absent") {
-    return { primary: false, reason: "undesignated", primaryDeviceId: "", epoch: 0 };
+    return { primary: false, reason: "undesignated", ...none };
   }
-  const { primaryDeviceId = "", epoch = 0 } = designation;
+  const { primaryDeviceId = "", epoch = 0, handoverSeq = 0 } = designation;
   if (epoch < highestEpochSeen) {
     // 古い世代の指定先は信じないので出さない（表などで古い本体を本体として見せない）。
-    return { primary: false, reason: "superseded", primaryDeviceId: "", epoch };
+    return { primary: false, reason: "superseded", primaryDeviceId: "", epoch, handoverSeq: 0 };
   }
   const primary = Boolean(deviceId) && primaryDeviceId === deviceId;
-  return { primary, reason: primary ? "designated" : "other", primaryDeviceId, epoch };
+  return {
+    primary,
+    reason: primary ? "designated" : "other",
+    primaryDeviceId,
+    epoch,
+    handoverSeq,
+  };
 }

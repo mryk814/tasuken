@@ -22,6 +22,7 @@ test("判定: 同期フォルダの指定と自分の端末 ID だけで決ま�
     reason: "standalone",
     primaryDeviceId: "",
     epoch: 0,
+    handoverSeq: 0,
   });
   assert.equal(
     syncAuthority({ syncEnabled: true, designation: valid("device-a"), deviceId: "device-a" })
@@ -38,6 +39,7 @@ test("判定: 同期フォルダの指定と自分の端末 ID だけで決ま�
     reason: "other",
     primaryDeviceId: "device-b",
     epoch: 2,
+    handoverSeq: 0,
   });
   for (const state of ["absent", "invalid", "unreadable"]) {
     const result = syncAuthority({ syncEnabled: true, designation: { state }, deviceId: "a" });
@@ -104,6 +106,7 @@ test("同期フォルダを作った端末が世代 1 の本体になり、参�
       state: "valid",
       primaryDeviceId: world.first.database.deviceId,
       epoch: 1,
+      handoverSeq: 0,
     });
     assert.equal(world.first.service.status().authority.primary, true);
     assert.equal(world.first.service.status().authority.reason, "designated");

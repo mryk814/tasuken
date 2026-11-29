@@ -10,6 +10,7 @@ import {
   SYNC_CONFIRMATION_FILE_PATTERN,
   SYNC_PACKET_FILE_PATTERN,
 } from "../src/main/services/sharedFolderSync.mjs";
+import { writePrimaryDesignation } from "../src/main/services/primaryDesignation.mjs";
 
 // 差分の目印（#754 設計の確定 6・#841）：op_id＋base_seq と、本体の確定の知らせ（ACK）。
 // 架空の端末・Workspace・同期フォルダだけで確かめる。
@@ -194,13 +195,146 @@ test("確定の知らせが台帳と食い違えば（二重の採番）、同�
   fs.writeFileSync(
     path.join(
       directory,
-      `${name.slice(0, 7)}${String(first.seq + 1000).padStart(12, "0")}-${String(first.seq + 1000).padStart(12, "0")}.json`,
+      `${name.slice(0, 7)}${String(first.seq).padStart(12, "0")}-${String(first.seq + 1000).padStart(12, "0")}.json`,
     ),
     JSON.stringify(forged),
   );
-  await assert.rejects(
-    other.service.syncNow(),
-    (error) => error.code === "SYNC_CONFIRMATION_MISMATCH",
-  );
-  assert.equal(other.service.sourceStatus().state, "blocked");
+  // 確定は記録の中身を変えない上乗せなので、食い違いで記録の同期は止めない。受け渡しだけを止めて出す。
+  other.database.save("task", task("task-b", "食い違いの後も届く"));
+  await other.service.syncNow();
+  assert.match(other.service.status().confirmationError, /別の確定の連番/);
+  assert.equal(other.service.status().state, "idle");
+  assert.equal(other.database.syncConfirmedSeq(first.opId), first.seq, "台帳は書き換えない");
+  await primary.service.syncNow();
+  assert.equal(primary.database.get("task", "task-b").title, "食い違いの後も届く");
+});
+
+test("後の知らせのファイルが先に届いても、前のファイルを待って読み落とさない", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  await primary.service.configure(world.shared);
+  await other.service.configure(world.shared);
+  other.database.save("task", task("t1", "1"));
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  const directory = path.join(world.shared, "devices", primary.database.deviceId, "confirmations");
+  const [f1] = confirmationFiles(world.shared, primary.database.deviceId).sort().slice(-1);
+  primary.database.save("task", task("t2", "2"));
+  await primary.service.syncNow();
+  // 同期ソフトが後のファイルを先に運んだ状況：前のファイルを一度退ける。
+  const held = path.join(world.root, "held.json");
+  fs.renameSync(path.join(directory, f1), held);
+  await other.service.syncNow();
+  fs.renameSync(held, path.join(directory, f1));
+  await other.service.syncNow();
+  const opT1 = other.database.db
+    .prepare("SELECT op_id FROM sync_op_ledger WHERE entity_id = 't1'")
+    .get().op_id;
+  assert.equal(other.database.syncConfirmedSeq(opT1), primary.database.syncConfirmedSeq(opT1));
+  assert.equal(other.service.status().unconfirmedCount, 0);
+  assert.equal(other.service.status().confirmationError, "");
+});
+
+test("本体でなくなった端末は、書き出していない連番を外し、新しい本体の連番と食い違わない", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  await primary.service.configure(world.shared);
+  await other.service.configure(world.shared);
+  other.database.save("task", task("o1", "o1"));
+  await other.service.syncNow();
+  // 本体の知らせの置き場をファイルで塞ぎ、書き出しを失敗させる（振った連番は手元にだけ残る）。
+  const directory = path.join(world.shared, "devices", primary.database.deviceId, "confirmations");
+  fs.rmSync(directory, { recursive: true, force: true });
+  fs.writeFileSync(directory, "blocker");
+  primary.database.save("task", task("p2", "p2"));
+  await primary.service.syncNow();
+  assert.notEqual(primary.service.status().confirmationError, "");
+  fs.rmSync(directory);
+  // 書き出せないうちに、本体が other へ移る（世代 2）。
+  await writePrimaryDesignation(world.shared, {
+    workspaceId: primary.database.workspaceId,
+    primaryDeviceId: other.database.deviceId,
+    epoch: 2,
+  });
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  for (const device of [primary, other])
+    assert.equal(device.service.status().confirmationError, "");
+  const seqs = (database) =>
+    database.db
+      .prepare(
+        "SELECT entity_id, seq FROM sync_op_ledger WHERE entity_id IN ('o1', 'p2') ORDER BY entity_id",
+      )
+      .all();
+  assert.deepEqual(seqs(primary.database), seqs(other.database));
+  assert.ok(seqs(other.database).every((row) => row.seq > 0));
+});
+
+test("DB を控えから戻した本体は、書き出し済みの連番を取り戻してから振り、振り直さない", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  const third = world.open("third");
+  for (const device of [primary, other, third]) await device.service.configure(world.shared);
+  for (const device of [primary, other, third]) await device.service.syncNow();
+  const backup = path.join(world.root, "primary-backup.sqlite");
+  await primary.database.db.backup(backup);
+  other.database.save("task", task("oa", "oa"));
+  await other.service.syncNow();
+  third.database.save("task", task("qa", "qa"));
+  await third.service.syncNow();
+  await primary.service.syncNow();
+  await other.service.syncNow();
+  const before = other.database.db
+    .prepare(
+      "SELECT entity_id, seq FROM sync_op_ledger WHERE entity_id IN ('oa', 'qa') ORDER BY entity_id",
+    )
+    .all();
+  assert.ok(before.every((row) => row.seq > 0));
+  // 控えへ戻す（受け取っただけで自分の差分は出していないので、連番の後戻りの検知には掛からない）。
+  primary.database.db.close();
+  const dbPath = path.join(world.root, "primary", "research-desk.sqlite");
+  for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(dbPath + suffix, { force: true });
+  fs.copyFileSync(backup, dbPath);
+  const restored = world.open("primary");
+  await restored.service.syncNow();
+  const after = restored.database.db
+    .prepare(
+      "SELECT entity_id, seq FROM sync_op_ledger WHERE entity_id IN ('oa', 'qa') ORDER BY entity_id",
+    )
+    .all();
+  assert.deepEqual(after, before);
+  await other.service.syncNow();
+  assert.equal(other.service.status().confirmationError, "");
+});
+
+test("本体が前の版の間に取り込んで台帳に無い差分も、作った端末の目印の始まりから足して確定する", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  await primary.service.configure(world.shared);
+  await other.service.configure(world.shared);
+  // 本体がまだ決まっていない間に（採番されない）、other の差分を本体になる端末が取り込む。
+  const designationPath = path.join(world.shared, "tasken-primary.json");
+  fs.rmSync(designationPath);
+  other.database.save("task", task("old-1", "前の版の本体が取り込んだ"));
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  // 前の版だった（台帳に入れなかった）状況を作る：本体になる端末の台帳から other の行を消す。
+  primary.database.db
+    .prepare("DELETE FROM sync_op_ledger WHERE device_id = ?")
+    .run(other.database.deviceId);
+  await writePrimaryDesignation(world.shared, {
+    workspaceId: primary.database.workspaceId,
+    primaryDeviceId: primary.database.deviceId,
+    epoch: 2,
+  });
+  await primary.service.syncNow();
+  await other.service.syncNow();
+  assert.equal(other.service.status().unconfirmedCount, 0);
+  assert.equal(other.service.status().confirmationError, "");
 });

@@ -468,6 +468,8 @@ export interface SharedSyncStatus {
   unconvertedWaitings: UnconvertedWaitings | null;
   /** この端末が作った差分のうち、本体の確定（連番）がまだ届いていない数（#841）。 */
   unconfirmedCount: number;
+  /** 確定の受け渡しを止めている理由（知らせの食い違い・読み書きの失敗）。無ければ空。記録の同期は続く。 */
+  confirmationError: string;
   /** この端末の同期権限（#838）。同期フォルダの本体の指定と自分の端末 ID を、その場で比べた結果。 */
   authority: SyncAuthority;
 }
@@ -484,6 +486,8 @@ export interface SyncAuthority {
   primaryDeviceId: string;
   /** 本体の指定の世代番号。指定が無ければ 0。 */
   epoch: number;
+  /** この世代の本体が引き継いだ確定の連番の最大（#841・#843）。無ければ 0。 */
+  handoverSeq: number;
 }
 
 /** 同期フォルダに参加している端末（自分を含む。#840）。status.json が読めない端末は null の欄がある。 */
