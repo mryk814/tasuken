@@ -29,6 +29,7 @@ import {
   gitLogMonthOf,
   renderGitLogIndex,
   renderGitLogMonths,
+  type GitLogGap,
   type GitWorklogExportClock,
 } from "../../shared/gitWorklogExport.ts";
 import type {
@@ -67,8 +68,14 @@ interface MonthState {
   month: string;
   /** どこから貯めているか（最初に見た対象期間の始まり）。 */
   coverFrom: string;
+  /** 最後に見た射影の時点（manifest の generatedAt）。次の回の期間の始まりがこれより後なら、間が抜けている。 */
+  coveredUntil: string;
+  /** 書き手が期間より長く止まって、読めなかった間。 */
+  gaps: GitLogGap[];
   commits: GitWorklogCommit[];
 }
+
+const FOLDERS_STATE_FILE = "folders.json";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -137,12 +144,76 @@ function readMonthState(
       typeof parsed.coverFrom === "string" &&
       Array.isArray(parsed.commits)
     ) {
-      return parsed as unknown as MonthState;
+      return {
+        ...(parsed as unknown as MonthState),
+        coveredUntil: typeof parsed.coveredUntil === "string" ? parsed.coveredUntil : "",
+        gaps: Array.isArray(parsed.gaps) ? (parsed.gaps as GitLogGap[]) : [],
+      };
     }
   } catch {
     // 無い・壊れた貯めは、無いものとして扱う（欠けた月はファイルを減らさない決まりが守る）。
   }
   return null;
+}
+
+function readFoldersState(stateDirectory: string, fs: typeof nodeFs): Record<string, string> {
+  try {
+    const parsed: unknown = JSON.parse(
+      fs.readFileSync(path.join(stateDirectory, FOLDERS_STATE_FILE), "utf8"),
+    );
+    if (isRecord(parsed)) {
+      return Object.fromEntries(
+        Object.entries(parsed).filter(
+          (entry): entry is [string, string] => typeof entry[1] === "string",
+        ),
+      );
+    }
+  } catch {
+    // 無ければ空。
+  }
+  return {};
+}
+
+/**
+ * 台帳も端末の貯めも失ったときに、フォルダにある月のファイルの前置き（repo_id）から割り当てを立て直す。
+ * 割り当てを空から作り直すと、同じ名前のリポで前のリポのフォルダを取り上げて上書きするため。
+ * 読むのは、割り当ての無いリポがあって、割り当ての無いフォルダがあるときだけ（ふだんはクラウドの
+ * ファイルを読まない）。
+ */
+function recoverFolders(
+  directory: string,
+  repoIds: ReadonlySet<string>,
+  known: Map<string, string>,
+  fs: typeof nodeFs,
+): void {
+  const missing = [...repoIds].filter((id) => !known.has(id));
+  if (missing.length === 0) return;
+  const taken = new Set([...known.values()].map((name) => name.toLowerCase()));
+  let folders: string[];
+  try {
+    folders = fs
+      .readdirSync(directory, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+      .map((entry) => entry.name)
+      .filter((name) => !taken.has(name.toLowerCase()));
+  } catch {
+    return;
+  }
+  for (const folder of folders) {
+    try {
+      const newest = fs
+        .readdirSync(path.join(directory, folder))
+        .filter((name) => MONTH_FILE.test(name))
+        .sort()
+        .pop();
+      if (!newest) continue;
+      const head = fs.readFileSync(path.join(directory, folder, newest), "utf8").slice(0, 800);
+      const repoId = /^repo_id: "([^"]+)"$/m.exec(head)?.[1];
+      if (repoId && missing.includes(repoId) && !known.has(repoId)) known.set(repoId, folder);
+    } catch {
+      // 読めないフォルダは飛ばす。
+    }
+  }
 }
 
 /** ファイル 1 つをその場で書く。プロファイルの下（同期フォルダの外）なので一時ファイル＋rename を使う。 */
@@ -215,8 +286,21 @@ export async function writeGitLogExport({
 
   const ledger = readLedger(directory, fs);
   const before = JSON.stringify(ledger);
-  const folders = gitLogFolders(repos, new Map(Object.entries(ledger.folders)));
+  // フォルダの割り当ては、端末の貯め → 同期フォルダの台帳 → 月のファイルの前置き、の順で引き継ぐ。
+  // どれか 1 つが残っていれば、同じ名前のリポで前のリポのフォルダを取り上げない。
+  const localFolders = readFoldersState(stateDirectory, fs);
+  const knownFolders = new Map(Object.entries({ ...ledger.folders, ...localFolders }));
+  recoverFolders(directory, new Set(repos.map((repo) => repo.id)), knownFolders, fs);
+  const folders = gitLogFolders(repos, knownFolders);
   for (const [repoId, folder] of folders) ledger.folders[repoId] = folder;
+  const nextLocalFolders = { ...localFolders, ...Object.fromEntries(folders) };
+  if (JSON.stringify(nextLocalFolders) !== JSON.stringify(localFolders)) {
+    writeLocalAtomic(
+      path.join(stateDirectory, FOLDERS_STATE_FILE),
+      JSON.stringify(nextLocalFolders, null, 2) + "\n",
+      fs,
+    );
+  }
 
   // 今の射影を、リポ×月に分ける。
   const repoIds = new Set(repos.map((repo) => repo.id));
@@ -234,32 +318,47 @@ export async function writeGitLogExport({
     group.commits.push(commit);
   }
 
-  // 貯めた物と合わせる（同じハッシュは今の射影の方。中身は増えるだけ）。
+  // 貯めた物と合わせる。期間の中は今の射影が正（rebase・amend で git から消えたコミットは書き出しからも
+  // 消す）。貯めからは、期間より前のコミット（射影から外れた履歴）だけを足す。
+  const windowMs = Date.parse(manifest.windowStart);
+  // 射影を作った時点。読めなければ空（抜けを判じない）。
+  const coveredUntil = Number.isNaN(Date.parse(manifest.generatedAt)) ? "" : manifest.generatedAt;
   const merged: GitWorklogCommit[] = [];
   const coverFrom = new Map<string, string>();
+  const gaps = new Map<string, GitLogGap[]>();
   const knownBefore = new Set<string>();
+  const pendingStates = new Map<string, MonthState>();
   for (const [key, group] of current) {
     const stored = readMonthState(stateDirectory, group.repoId, group.month, fs);
     if (stored) knownBefore.add(key);
-    const byHash = new Map((stored?.commits ?? []).map((commit) => [commit.hash, commit]));
+    const byHash = new Map(
+      (stored?.commits ?? [])
+        .filter((commit) => !(commitMs(commit) >= windowMs))
+        .map((commit) => [commit.hash, commit]),
+    );
     for (const commit of group.commits) byHash.set(commit.hash, commit);
     const commits = [...byHash.values()].sort(
       (a, b) => commitMs(a) - commitMs(b) || (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0),
     );
     const from = stored ? earlier(stored.coverFrom, manifest.windowStart) : manifest.windowStart;
+    // 前に見た時点より後から期間が始まる＝書き手が期間より長く止まっていて、その間を読めなかった。
+    const monthGaps = [...(stored?.gaps ?? [])];
+    const lastSeenMs = Date.parse(stored?.coveredUntil ?? "");
+    if (stored && !Number.isNaN(lastSeenMs) && lastSeenMs < windowMs) {
+      monthGaps.push({ from: stored.coveredUntil, to: manifest.windowStart });
+    }
     coverFrom.set(key, from);
+    gaps.set(key, monthGaps);
     merged.push(...commits);
-    const next: MonthState = {
+    pendingStates.set(key, {
       schema: STATE_SCHEMA,
       repoId: group.repoId,
       month: group.month,
       coverFrom: from,
+      coveredUntil,
+      gaps: monthGaps,
       commits,
-    };
-    const content = JSON.stringify(next) + "\n";
-    if (!stored || JSON.stringify(stored) + "\n" !== content) {
-      writeLocalAtomic(statePath(stateDirectory, group.repoId, group.month), content, fs);
-    }
+    });
   }
 
   const months = renderGitLogMonths({
@@ -267,6 +366,7 @@ export async function writeGitLogExport({
     repos,
     windowStart: manifest.windowStart,
     coverFrom,
+    gaps,
     folders,
     knownRepoNames: manifest.repos.map((repo) => repo.name),
     utcOffsetMinutes,
@@ -303,7 +403,7 @@ export async function writeGitLogExport({
   const encoder = new TextEncoder();
   for (const month of months) {
     // 貯めた物が無いのにファイルがある欠けた月は、前の中身（台帳を失う前・別の端末が書いた完全な月）を
-    // 減らさないよう上書きしない。
+    // 減らさないよう上書きしない。貯めも書かない（書くと次の回に「貯めがある」として上書きしてしまう）。
     const key = `${month.repoId}\u0000${month.month}`;
     if (
       month.partial &&
@@ -311,6 +411,15 @@ export async function writeGitLogExport({
       fs.existsSync(path.join(directory, ...month.relative.split("/")))
     ) {
       continue;
+    }
+    // 貯めを先に書く（同期フォルダの書き込みが落ちても、次の回に貯めから書き直せる）。
+    const state = pendingStates.get(key);
+    if (state) {
+      const stored = readMonthState(stateDirectory, state.repoId, state.month, fs);
+      const content = JSON.stringify(state) + "\n";
+      if (!stored || JSON.stringify(stored) + "\n" !== content) {
+        writeLocalAtomic(statePath(stateDirectory, state.repoId, state.month), content, fs);
+      }
     }
     await writeIfChanged(month.relative, encoder.encode(month.markdown));
     const twin = taskenViewDocxTwinOf(month.relative);

@@ -205,6 +205,12 @@ export function gitLogMonthOf(
   return Number.isNaN(ms) ? null : monthKeyOf(localParts(ms, clock));
 }
 
+/** 書き手が期間より長く止まって、読めなかった間（from〜to のコミットは載っていないかもしれない）。 */
+export interface GitLogGap {
+  from: string;
+  to: string;
+}
+
 export interface GitLogMonthFile {
   /** `{リポのフォルダ}/{YYYY-MM}.md` */
   relative: string;
@@ -224,6 +230,8 @@ export interface RenderGitLogInput extends GitWorklogExportClock {
   windowStart: string;
   /** 月ごとに、どこから貯めているか（`{リポの識別子}\u0000{YYYY-MM}` → 時点）。書き手が端末に持つ。 */
   coverFrom?: ReadonlyMap<string, string>;
+  /** 月ごとの、書き手が期間より長く止まって読めなかった間（書き手が端末に持つ）。 */
+  gaps?: ReadonlyMap<string, readonly GitLogGap[]>;
   /** 前に決めたフォルダの割り当て（gitLogFolders の existing）。 */
   folders?: ReadonlyMap<string, string>;
   /** 登録したリポの名前。持ち主を省いた別リポの参照（awai#125）は、これに当たるときだけ URL にする。 */
@@ -281,6 +289,8 @@ export function renderGitLogMonths(input: RenderGitLogInput): GitLogMonthFile[] 
     const lines = [
       "---",
       `repo: ${yamlText(repo.name || repo.id)}`,
+      // 割り当てを失ったときに、フォルダとリポの対応を立て直す手がかり（書き手が読む）。
+      `repo_id: ${yamlText(repo.id)}`,
       `month: ${yamlText(month)}`,
       ...(repo.remoteUrl ? [`remote: ${yamlText(repo.remoteUrl)}`] : []),
       `commit_count: ${items.length}`,
@@ -296,6 +306,13 @@ export function renderGitLogMonths(input: RenderGitLogInput): GitLogMonthFile[] 
       lines.push(
         "",
         `この月は、書き出しを始めた時点の対象期間（${coverFrom.slice(0, 10)} 以降）のコミットだけを含む。`,
+      );
+    }
+    const monthGaps = input.gaps?.get(`${repo.id}\u0000${month}`) ?? [];
+    for (const gap of monthGaps) {
+      lines.push(
+        "",
+        `${gap.from.slice(0, 10)} から ${gap.to.slice(0, 10)} までは書き出しが止まっていたので、この間のコミットが抜けているかもしれない。`,
       );
     }
     let currentDay = "";

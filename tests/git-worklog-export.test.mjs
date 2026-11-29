@@ -223,11 +223,17 @@ function places() {
   };
 }
 
-function projection(commits, windowStart = "2026-10-01T00:00:00.000Z", repos = [repo()]) {
+function projection(
+  commits,
+  windowStart = "2026-10-01T00:00:00.000Z",
+  repos = [repo()],
+  // 射影を作った時点。既定は、期間の始まりから 90 日後（期間いっぱいを読めている）。
+  generatedAt = new Date(Date.parse(windowStart) + 90 * 86_400_000).toISOString(),
+) {
   return {
     state: "ready",
     updating: false,
-    manifest: { schemaVersion: 1, generatedAt: "", windowStart, repos, duplicates: [] },
+    manifest: { schemaVersion: 1, generatedAt, windowStart, repos, duplicates: [] },
     commits,
     skippedLines: 0,
   };
@@ -416,4 +422,101 @@ test("書き出しは、ルートが無い・View の書き手でない・入れ
   assert.equal(ok.directory, gitLogDirectory(root));
   assert.equal(ok.directory, path.join(root, "Logs", "git"));
   assert.ok(ok.written > 0);
+});
+
+// ---- 再レビューの指摘（#880） -------------------------------------------------------------
+
+/** 1 つの書き手（同じ貯め・同じ書き出し先）で、射影を変えて何回か書く。 */
+function writer(directory, stateDirectory) {
+  return (commits, windowStart, generatedAt) =>
+    writeGitLogExport({
+      ...JST,
+      directory,
+      stateDirectory,
+      config: chosen(),
+      projection: projection(commits, windowStart, undefined, generatedAt),
+    });
+}
+
+test("守った欠けた月は、2 回目の更新でも中身を減らさない（貯めも書かない）", async () => {
+  const { directory, stateDirectory } = places();
+  fs.mkdirSync(path.join(directory, "app"), { recursive: true });
+  const complete = "別の端末が書いた完全な 9 月（9/3 を含む）\n";
+  fs.writeFileSync(path.join(directory, "app/2026-09.md"), complete);
+  // 貯めの無い新しい書き手が、9/10 から始まる射影で 2 回動く。
+  const write = writer(directory, stateDirectory);
+  const late = commit({ authorDate: "2026-09-25T10:00:00+09:00" });
+  await write([late], "2026-09-10T00:00:00.000Z");
+  await write([late], "2026-09-10T00:00:00.000Z");
+  assert.equal(fs.readFileSync(path.join(directory, "app/2026-09.md"), "utf8"), complete);
+});
+
+test("期間の中は今の射影が正：rebase・amend で消えたコミットは書き出しからも消える", async () => {
+  const { directory, stateDirectory } = places();
+  const write = writer(directory, stateDirectory);
+  const before = commit({ subject: "画面を直す", authorDate: "2026-11-10T10:00:00+09:00" });
+  const after = { ...before, hash: "c".repeat(40) };
+  await write([before], "2026-10-01T00:00:00.000Z");
+  await write([after], "2026-10-01T00:00:00.000Z");
+  const november = fs.readFileSync(path.join(directory, "app/2026-11.md"), "utf8");
+  assert.match(november, /^commit_count: 1$/m);
+  assert.doesNotMatch(november, new RegExp(before.hash.slice(0, 8)));
+});
+
+test("台帳を失っても、端末の貯めか月のファイルの前置きからフォルダの割り当てを引き継ぐ", async () => {
+  const a = repo({ id: "github.com/a/app", path: "C:/src/a" });
+  const b = repo({ id: "github.com/b/app", path: "C:/src/b" });
+  const entry = (p) => ({ path: p, name: null, hostKind: null, baseUrl: null, syncExport: true });
+  const both = { windowDays: null, repos: [entry("C:/src/a"), entry("C:/src/b")] };
+  const onlyB = { windowDays: null, repos: [entry("C:/src/b")] };
+  const fromB = commit({
+    repo: b.id,
+    subject: "b の仕事",
+    authorDate: "2026-11-02T10:00:00+09:00",
+  });
+  const fromA = commit({
+    repo: a.id,
+    subject: "a の仕事",
+    authorDate: "2026-11-03T10:00:00+09:00",
+  });
+  const { directory, stateDirectory } = places();
+  const run = (state, commits, repos, config) =>
+    writeGitLogExport({
+      ...JST,
+      directory,
+      stateDirectory: state,
+      config,
+      projection: projection(commits, undefined, repos),
+    });
+  // b だけを出していた頃に b が app/ を取る。
+  await run(stateDirectory, [fromB], [b], onlyB);
+  // 台帳を失い、a も足した：端末の貯めの割り当てで、b は app/ のまま。
+  fs.rmSync(path.join(directory, GIT_LOG_LEDGER_FILE));
+  await run(stateDirectory, [fromA, fromB], [a, b], both);
+  assert.match(fs.readFileSync(path.join(directory, "app/2026-11.md"), "utf8"), /b の仕事/);
+  // 台帳も貯めも無い端末（書き手を替えた）でも、月のファイルの前置き（repo_id）から立て直す。
+  fs.rmSync(path.join(directory, GIT_LOG_LEDGER_FILE));
+  await run(places().stateDirectory, [fromA, fromB], [a, b], both);
+  assert.match(fs.readFileSync(path.join(directory, "app/2026-11.md"), "utf8"), /b の仕事/);
+  assert.match(fs.readFileSync(path.join(directory, "app-2/2026-11.md"), "utf8"), /a の仕事/);
+});
+
+test("書き手が期間より長く止まった間は、月のファイルに抜けとして書く", async () => {
+  const { directory, stateDirectory } = places();
+  const write = writer(directory, stateDirectory);
+  // 9/5 に作った射影まで貯め、次は 9/20 から始まる射影（9/5〜9/20 を読めていない）。
+  await write(
+    [commit({ authorDate: "2026-09-02T10:00:00+09:00" })],
+    "2026-08-31T15:00:00.000Z",
+    "2026-09-05T00:00:00.000Z",
+  );
+  await write(
+    [commit({ authorDate: "2026-09-25T10:00:00+09:00" })],
+    "2026-09-20T00:00:00.000Z",
+    "2026-11-29T00:00:00.000Z",
+  );
+  assert.match(
+    fs.readFileSync(path.join(directory, "app/2026-09.md"), "utf8"),
+    /2026-09-05 から 2026-09-20 までは書き出しが止まっていた/,
+  );
 });
