@@ -17,7 +17,7 @@ import {
   linkifyWorklogText,
   type WorklogLinkTarget,
 } from "./gitWorklogMessage.ts";
-import type { GitWorklogCommit, GitWorklogManifestRepo } from "./ipc/contracts.ts";
+import type { GitWorklogCommit, GitWorklogManifestRepo } from "./gitWorklogTypes.ts";
 
 const WEEKDAYS = ["日", "月", "火", "水", "木", "金", "土"];
 const MINUTE_MS = 60_000;

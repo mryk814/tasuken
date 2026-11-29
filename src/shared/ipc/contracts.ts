@@ -49,6 +49,7 @@ import type {
 } from "../slideTimelineExport";
 import type { WebArtifactExecutionPolicy } from "../webArtifact.mjs";
 import type { RootRelativePathRef } from "../rootRelativePath.mjs";
+import type { GitWorklogCommit, GitWorklogManifest } from "../gitWorklogTypes.ts";
 import type { CommandEnvelope, CommandReceipt } from "../applicationCommand";
 import type {
   AudioCaptureCancelRequest,
@@ -661,60 +662,14 @@ export interface GitWorklogConfigState {
   error: string | null;
 }
 
-/** manifest のリポ 1 件。status=error のリポはコミットを持たず、error に理由がある（git が無い、パスが無い等）。 */
-export interface GitWorklogManifestRepo {
-  id: string;
-  name: string;
-  path: string;
-  remoteUrl: string | null;
-  hostKind: string;
-  baseUrl: string | null;
-  defaultBranch: string | null;
-  status: "ok" | "error";
-  error: string | null;
-  commitCount: number;
-}
-
-export interface GitWorklogManifest {
-  schemaVersion: number;
-  generatedAt: string;
-  windowStart: string;
-  repos: GitWorklogManifestRepo[];
-  /** 同じリポを別の場所に clone して登録したもの。代表 1 つに畳んだ残り。 */
-  duplicates: Array<{ id: string; path: string; duplicateOf: string }>;
-}
-
-export interface GitWorklogReference {
-  /** number: #12、mr: !12、url: 生の URL。 */
-  kind: string;
-  raw: string;
-  id: number | string | null;
-}
-
-/** コミット 1 件。読み取り器の行（1 行 1 コミット）のうち、本体が知っている項目だけ（未知の項目は捨てる）。 */
-export interface GitWorklogCommit {
-  repo: string;
-  hash: string;
-  parents: string[];
-  authorDate: string;
-  commitDate: string;
-  authorName: string;
-  authorEmail: string;
-  branchHint: string | null;
-  branches: string[];
-  hintSource: string | null;
-  decorations: string[];
-  subject: string;
-  body: string;
-  bodyTruncated: boolean;
-  isMerge: boolean;
-  isRevert: boolean;
-  revertedHash: string | null;
-  cherryPickedFrom: string | null;
-  /** マージは null（個別コミットと二重に数えない）。 */
-  changes: { files: number; added: number; deleted: number; binary: number } | null;
-  refs: GitWorklogReference[];
-}
+// 射影の形（manifest・コミット）は src/shared/gitWorklogTypes.ts が持つ（画面と書き出しの共通の読み方が
+// shared から使うため。shared は ipc に依存できない）。IPC の呼び手はここから使える。
+export type {
+  GitWorklogCommit,
+  GitWorklogManifest,
+  GitWorklogManifestRepo,
+  GitWorklogReference,
+} from "../gitWorklogTypes.ts";
 
 /**
  * View が読む射影（#835）。更新の最中に読むと、更新の前の射影が返る（updating=true）。

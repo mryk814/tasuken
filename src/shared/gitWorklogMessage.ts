@@ -12,7 +12,7 @@ import type {
   GitWorklogCommit,
   GitWorklogManifestRepo,
   GitWorklogReference,
-} from "./ipc/contracts.ts";
+} from "./gitWorklogTypes.ts";
 
 /**
  * コミットを書いた AI。作者（git の author）はどのリポでも本人なので、誰が書いたかは
