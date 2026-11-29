@@ -61,7 +61,8 @@ export const aiChecklistItemInputSchema = z
   .strict();
 
 /**
- * AIが直接変えてよいTaskの欄（許可リスト）。完了・再開・削除は`action`で行う。委任の欄（intended_executor・依頼文）は\n * 理由を伝えて断るためだけに残す（#755 束10b から書かない。DELEGATION_RETIRED）。
+ * AIが直接変えてよいTaskの欄（許可リスト）。完了・再開・削除は`action`で行う。委任の欄（intended_executor・依頼文）は
+ * 理由を伝えて断るためだけに残す（#755 束10b から書かない。DELEGATION_RETIRED）。
  * 状態・AIの出所・作業の記録・繰り返し・画像・リポジトリの紐付けは受けない。
  */
 export const aiTaskEditSchema = z

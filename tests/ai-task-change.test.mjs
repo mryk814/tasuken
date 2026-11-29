@@ -306,11 +306,15 @@ test("委任は断り、前の版で委任して作業中のTaskも直接直せ�
   assert.equal(edited.task.title, "四半期の資料（直した）");
   assert.equal(db.get("task", task.id).work_state, "in_progress");
   assert.equal(db.get("task", task.id).intended_executor, "ai_agent");
+  // 完了は本人に頼むことが分かる、汎用でない断りにする（保存まで進めない）。
   const stuck = db.get("task", task.id);
-  await assert.rejects(
+  const completeRefused = await refused(
     core.changeTask(change(stuck, { action: "complete", changes: undefined, said: "終わり" })),
+    "COMPLETE_IN_DESKTOP",
   );
-  assert.equal(db.get("task", task.id).state, "todo");
+  assert.match(completeRefused.message, /本人がTasken Desktopの画面で完了/);
+  assert.match(String(completeRefused.toPublicError?.().next_action ?? ""), /Desktopの画面で完了/);
+  assert.deepEqual(db.get("task", task.id), stuck);
   const plain = humanTask(db, "task-complete");
   const completed = await core.changeTask(
     change(plain, { action: "complete", completion_note: "済み", said: "これ終わった" }),
