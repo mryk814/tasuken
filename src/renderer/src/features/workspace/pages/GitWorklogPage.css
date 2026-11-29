@@ -106,13 +106,6 @@
   color: var(--color-accent-strong);
   font-weight: var(--weight-medium);
 }
-.git-log-author-dot {
-  flex-shrink: 0;
-  width: 8px;
-  height: 8px;
-  border-radius: var(--radius-pill);
-  background: var(--git-log-author, var(--color-chart-6));
-}
 
 /* ---- タイムライン：日（縦）× リポの列（横）。列の中は枝の図つきの行 ---- */
 /* 列を横に並べるので、この画面だけは本文の最大幅を外し、残りの高さを縦横に回る入れ物に渡す。
@@ -478,10 +471,6 @@
   border-radius: var(--radius-pill);
   background: var(--git-log-agent, var(--color-text-tertiary));
 }
-.git-log-agent-dot.is-none {
-  border: 1px dashed var(--color-text-tertiary);
-  background: transparent;
-}
 .git-log-lane-cell:not(.is-focused) .git-log-agent {
   padding: 0;
   background: transparent;
@@ -575,13 +564,100 @@
   border-radius: var(--radius-md);
   background: var(--color-surface-subtle);
 }
+/* 本文：書き方の見出し（なぜ・判断・技術メモ・確かめたこと・確かめていないこと）は、種類ごとの色の枠に入れる。
+   色だけに頼らず、枠の頭に見出しの語を出す。 */
 .git-log-body {
-  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
   font-size: var(--text-sm);
+  line-height: 1.6;
   overflow-wrap: anywhere;
-  white-space: pre-wrap;
+}
+.git-log-body-text {
+  margin: 0;
+  white-space: pre-line;
+}
+.git-log-body-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding-left: 1.25em;
+}
+.git-log-body-list .git-log-body-list {
+  margin-top: 2px;
+  color: var(--color-text-secondary);
+}
+.git-log-body-list > li::marker {
+  color: var(--git-log-section-line, var(--color-text-tertiary));
+}
+.git-log-body code {
+  padding: 0 3px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-muted);
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+.git-log-body-code {
+  margin: 0;
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-muted);
+  overflow-x: auto;
+  white-space: pre;
+}
+.git-log-body-code code {
+  padding: 0;
+  background: none;
+}
+.git-log-body-section {
+  --git-log-section-line: var(--color-border-strong);
+  --git-log-section-bd: var(--color-border-subtle);
+  --git-log-section-text: var(--color-text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-1) var(--space-3) var(--space-2);
+  border: 1px solid var(--git-log-section-bd);
+  border-left: 3px solid var(--git-log-section-line);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+.git-log-body-section.is-why {
+  --git-log-section-line: var(--color-info);
+  --git-log-section-bd: var(--color-info-bd);
+  --git-log-section-text: var(--color-info-strong);
+}
+.git-log-body-section.is-decision {
+  --git-log-section-line: var(--color-accent);
+  --git-log-section-bd: var(--color-accent-subtle-bd);
+  --git-log-section-text: var(--color-accent-strong);
+}
+.git-log-body-section.is-tech {
+  --git-log-section-line: var(--color-chart-5);
+  --git-log-section-bd: color-mix(in srgb, var(--color-chart-5) 35%, var(--color-surface));
+  --git-log-section-text: var(--color-chart-5);
+}
+.git-log-body-section.is-verified {
+  --git-log-section-line: var(--color-success);
+  --git-log-section-bd: var(--color-success-bd);
+  --git-log-section-text: var(--color-success-strong);
+}
+.git-log-body-section.is-unverified {
+  --git-log-section-line: var(--color-warning);
+  --git-log-section-bd: var(--color-warning-bd);
+  --git-log-section-text: var(--color-warning-strong);
+}
+.git-log-body-label {
+  margin: 0;
+  color: var(--git-log-section-text);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-bold);
+  line-height: 20px;
 }
 .git-log-truncated {
+  margin: 0;
   color: var(--color-text-secondary);
 }
 .git-log-meta {

@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  COMMIT_MESSAGE_EXAMPLE,
   COMMIT_MESSAGE_RULE,
+  COMMIT_SECTIONS,
   EMPTY_WORKLOG_FILTER,
-  NO_AGENT_KEY,
-  authorKey,
   buildCrossRepoUrl,
   buildReferenceUrl,
   buildWorklogTimeline,
@@ -14,11 +14,10 @@ import {
   daysToRender,
   displayBody,
   findWorklogHead,
-  groupAgents,
-  groupAuthors,
   laneTemplate,
   linkifyWorklogText,
   normalizeRepoPath,
+  parseWorklogBody,
   refLabels,
   repoFolderName,
   worklogLocalTime,
@@ -360,94 +359,33 @@ test("本文の表示から AI の trailer だけを外す（人の共著者と�
   assert.equal(displayBody("Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"), "");
 });
 
-test("AI ごとの件数は多い順、trailer の無いコミットは最後にまとめ、AI で絞り込める", () => {
-  const opus = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>";
-  const fable = "Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>";
-  const items = [
-    commit({ subject: "o1", body: opus }),
-    commit({ subject: "o2", body: opus }),
-    commit({ subject: "f1", body: fable }),
-    commit({ subject: "n1" }),
-  ];
-  assert.deepEqual(
-    groupAgents(items).map((agent) => [agent.key, agent.commitCount]),
-    [
-      ["claude:opus 5.5", 2],
-      ["claude:fable 5.2", 1],
-      [NO_AGENT_KEY, 1],
-    ],
-  );
-  const pick = (agentKeys) =>
-    items
-      .filter(createWorklogMatcher({ ...EMPTY_WORKLOG_FILTER, agentKeys }))
-      .map((item) => item.subject);
-  assert.deepEqual(pick(["claude:fable 5.2"]), ["f1"]);
-  assert.deepEqual(pick([NO_AGENT_KEY, "claude:fable 5.2"]), ["f1", "n1"]);
-  // trailer のあるコミットが 1 件も無ければ、AI の絞り込みは出さない。
-  assert.deepEqual(groupAgents([commit({})]), []);
-});
-
 test("コピーする書き方の見本は、この画面が読める形になっている", () => {
+  // trailer の見本（3 つの道具と、例の 1 行）は、どれも書いた AI として読める。
   const lines = COMMIT_MESSAGE_RULE.split("\n").filter((line) =>
     /co-authored-by:/i.test(line.trim()),
   );
-  assert.equal(lines.length, 3);
+  assert.equal(lines.length, 4);
   for (const line of lines) {
     const filled = line.trim().replace("<モデル名>", "Model 1");
     assert.equal(commitAgents(commit({ body: filled })).length, 1, filled);
   }
-  assert.match(
-    linkifyWorklogText(COMMIT_MESSAGE_RULE, [], github)
-      .filter((segment) => segment.href)
-      .map((segment) => segment.href)
-      .join(" "),
-    /https:\/\/github\.com\/mryk814\/awai\/issues\/125/,
-  );
-});
-
-// ---- 作者の名寄せ -------------------------------------------------------------------
-
-test("作者はメールで名寄せする（大文字小文字・表記ゆれの名前を 1 人にする）", () => {
-  const authors = groupAuthors([
-    commit({ authorName: "Taro", authorEmail: "Taro@Example.com" }),
-    commit({ authorName: "山田 太郎", authorEmail: "taro@example.com" }),
-    commit({ authorName: "山田 太郎", authorEmail: " taro@example.com " }),
-    commit({ authorName: "佐藤 花子", authorEmail: "hanako@example.com" }),
-  ]);
+  // 例の本文は、書き方に挙げた見出しが全部、その順で節になる。
+  const body = displayBody(COMMIT_MESSAGE_EXAMPLE.split("\n").slice(2).join("\n"));
+  const sections = parseWorklogBody(body);
   assert.deepEqual(
-    authors.map((author) => [author.key, author.name, author.commitCount]),
-    [
-      ["taro@example.com", "山田 太郎", 3],
-      ["hanako@example.com", "佐藤 花子", 1],
-    ],
+    sections.map((section) => section.kind),
+    COMMIT_SECTIONS.map((section) => section.kind),
   );
-});
-
-test("メールの無い作者は名前でまとめる", () => {
-  assert.equal(authorKey({ authorEmail: "", authorName: "Bot" }), "name:bot");
-  assert.equal(authorKey({ authorEmail: "", authorName: "" }), "unknown");
-  const authors = groupAuthors([
-    commit({ authorEmail: "", authorName: "Bot" }),
-    commit({ authorEmail: "", authorName: "bot" }),
-  ]);
-  assert.equal(authors.length, 1);
-  assert.equal(authors[0].commitCount, 2);
-});
-
-test("作者の色は件数の順位に依らず、同じ人は同じ色のまま", () => {
-  const taro = () => commit({ authorEmail: "taro@example.com" });
-  const hanako = () => commit({ authorEmail: "hanako@example.com", authorName: "佐藤 花子" });
-  const colors = (commits) =>
-    Object.fromEntries(groupAuthors(commits).map((author) => [author.key, author.colorIndex]));
-  const before = colors([taro(), taro(), hanako()]);
-  const after = colors([taro(), hanako(), hanako(), hanako()]);
-  assert.deepEqual(after, before);
-  assert.notEqual(before["taro@example.com"], before["hanako@example.com"]);
+  for (const section of sections) {
+    assert.equal(section.blocks.length, 1, section.label);
+    assert.equal(section.blocks[0].type, "list", section.label);
+  }
+  assert.match(COMMIT_MESSAGE_RULE, /<持ち主>\/<リポ名>#123/);
 });
 
 // ---- 絞り込みと検索 -----------------------------------------------------------------
 
-test("リポ・作者・マージの表示・検索で絞り込む", () => {
+test("リポ・マージの表示・検索で絞り込む", () => {
   const items = [
     commit({ subject: "設定画面を直す", repo: "a" }),
     commit({ subject: "Merge branch 'feature/x'", repo: "a", isMerge: true, changes: null }),
@@ -460,7 +398,6 @@ test("リポ・作者・マージの表示・検索で絞り込む", () => {
       .map((c) => c.subject);
   assert.equal(pick({}).length, 4);
   assert.deepEqual(pick({ repoIds: ["b"] }), ["Fix parser", "docs"]);
-  assert.deepEqual(pick({ authorKeys: ["hanako@example.com"] }), ["Fix parser"]);
   assert.deepEqual(pick({ showMerges: false }).includes("Merge branch 'feature/x'"), false);
   // 件名と本文の両方を見る。大文字小文字は区別しない。
   assert.deepEqual(pick({ query: "設定" }), ["設定画面を直す", "docs"]);

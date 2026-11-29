@@ -27,7 +27,6 @@ import { useCurrentLocalDate } from "../lib/currentLocalDate";
 import {
   COMMIT_MESSAGE_RULE,
   GRAPH_MAX_COLUMNS,
-  NO_AGENT_KEY,
   buildWorklogTimeline,
   commitAgents,
   commitTimeMs,
@@ -36,18 +35,19 @@ import {
   daysToRender,
   displayBody,
   findWorklogHead,
-  groupAgents,
-  groupAuthors,
   isWorklogFilterActive,
   laneTemplate,
   linkifyWorklogText,
   normalizeRepoPath,
+  parseWorklogBody,
   refLabels,
   repoFolderName,
   worklogLocalTime,
   type GraphRow,
   type GraphSegment,
   type WorklogAgent,
+  type WorklogBodyBlock,
+  type WorklogBodyList,
   type WorklogChangeTotals,
   type WorklogDay,
   type WorklogHead,
@@ -157,6 +157,95 @@ function LinkedText({
         ),
       )}
     </>
+  );
+}
+
+// ---- 本文（見出しの節・箇条書き） ------------------------------------------------------
+
+interface TextContext {
+  commit: GitWorklogCommit;
+  target: WorklogLinkTarget | undefined;
+}
+
+/** 文の中の `コード` を分け、残りを参照リンクにする。 */
+function InlineText({ text, commit, target }: TextContext & { text: string }) {
+  // 捕まえる組つきの split なので、奇数番目が `…` の中身。
+  const parts = text.split(/`([^`\n]+)`/);
+  return (
+    <>
+      {parts.map((part, index) =>
+        index % 2 === 1 ? (
+          <code key={index}>{part}</code>
+        ) : part ? (
+          <LinkedText key={index} text={part} commit={commit} target={target} />
+        ) : null,
+      )}
+    </>
+  );
+}
+
+function BodyList({ list, ...context }: TextContext & { list: WorklogBodyList }) {
+  const items = list.items.map((item, index) => (
+    <li key={index}>
+      <InlineText text={item.text} {...context} />
+      {item.children && <BodyList list={item.children} {...context} />}
+    </li>
+  ));
+  return list.ordered ? (
+    <ol className="git-log-body-list">{items}</ol>
+  ) : (
+    <ul className="git-log-body-list">{items}</ul>
+  );
+}
+
+function BodyBlocks({ blocks, ...context }: TextContext & { blocks: readonly WorklogBodyBlock[] }) {
+  return (
+    <>
+      {blocks.map((block, index) =>
+        block.type === "list" ? (
+          <BodyList key={index} list={block} {...context} />
+        ) : block.type === "code" ? (
+          <pre key={index} className="git-log-body-code">
+            <code>{block.text}</code>
+          </pre>
+        ) : (
+          <p key={index} className="git-log-body-text">
+            <InlineText text={block.text} {...context} />
+          </p>
+        ),
+      )}
+    </>
+  );
+}
+
+/**
+ * コミットの本文。書き方（COMMIT_MESSAGE_RULE）の見出しは、種類ごとに色を分けた枠に入れる。
+ * 見出しの無い本文（前の記録）は、箇条書きだけを箇条書きとして出す。
+ */
+function CommitBody({
+  body,
+  truncated,
+  ...context
+}: TextContext & { body: string; truncated: boolean }) {
+  const sections = useMemo(() => parseWorklogBody(body), [body]);
+  return (
+    <div className="git-log-body">
+      {sections.map((section, index) =>
+        section.label === null ? (
+          <BodyBlocks key={index} blocks={section.blocks} {...context} />
+        ) : (
+          <section
+            key={index}
+            className={`git-log-body-section is-${section.kind ?? "other"}`}
+            aria-label={section.label}
+          >
+            <h3 className="git-log-body-label">{section.label}</h3>
+            <BodyBlocks blocks={section.blocks} {...context} />
+          </section>
+        ),
+      )}
+      {truncated && <p className="git-log-truncated">（以下省略）</p>}
+    </div>
   );
 }
 
@@ -410,10 +499,12 @@ const CommitRow = memo(function CommitRow({
         {open && (
           <div className="git-log-commit-detail">
             {body && (
-              <p className="git-log-body">
-                <LinkedText text={body} commit={commit} target={target} />
-                {commit.bodyTruncated && <span className="git-log-truncated">（以下省略）</span>}
-              </p>
+              <CommitBody
+                body={body}
+                truncated={commit.bodyTruncated}
+                commit={commit}
+                target={target}
+              />
             )}
             <dl className="git-log-meta">
               {/* 行の時刻はコミット日時。rebase などで書いた時刻と違えば、書いた時刻も出す。 */}
@@ -1006,8 +1097,6 @@ export function GitWorklogPage({ setToast }: PageProps) {
     const knownRepos = new Set(manifestRepos.map((repo) => repo.name.toLowerCase()));
     return new Map(manifestRepos.map((repo) => [repo.id, { ...repo, knownRepos }]));
   }, [manifestRepos]);
-  const authors = useMemo(() => groupAuthors(commits ?? []), [commits]);
-  const agents = useMemo(() => groupAgents(commits ?? []), [commits]);
   const filterActive = isWorklogFilterActive(filter);
   const visibleCommits = useMemo(
     () => (filterActive ? (commits ?? []).filter(createWorklogMatcher(filter)) : (commits ?? [])),
@@ -1104,12 +1193,12 @@ export function GitWorklogPage({ setToast }: PageProps) {
     (target) => target.outcome === "failed" && target.error,
   )?.error;
 
-  function toggle(key: "repoIds" | "authorKeys" | "agentKeys", value: string) {
-    const current = filter[key];
+  function toggleRepo(repoId: string) {
+    const current = filter.repoIds;
     setFilter({
-      [key]: current.includes(value)
-        ? current.filter((item) => item !== value)
-        : [...current, value],
+      repoIds: current.includes(repoId)
+        ? current.filter((item) => item !== repoId)
+        : [...current, repoId],
     });
   }
 
@@ -1168,7 +1257,7 @@ export function GitWorklogPage({ setToast }: PageProps) {
         <Button
           variant="ghost"
           onClick={copyRule}
-          title="参照と書いた AI がこの画面で読める、コミットメッセージの書き方をコピーします"
+          title="見出しと箇条書きを、この画面が色分けして読める書き方をコピーします（エージェントに渡す）"
         >
           <IconClipboardText size={15} aria-hidden="true" />
           書き方をコピー
@@ -1268,61 +1357,9 @@ export function GitWorklogPage({ setToast }: PageProps) {
                   type="button"
                   className={`git-log-chip${filter.repoIds.includes(repo.id) ? " is-active" : ""}`}
                   aria-pressed={filter.repoIds.includes(repo.id)}
-                  onClick={() => toggle("repoIds", repo.id)}
+                  onClick={() => toggleRepo(repo.id)}
                 >
                   {repo.name}
-                </button>
-              ))}
-            </div>
-          )}
-          {agents.length > 1 && (
-            <div className="git-log-chips" role="group" aria-label="書いた AI で絞り込み">
-              {agents.map((agent) => (
-                <button
-                  key={agent.key}
-                  type="button"
-                  className={`git-log-chip${filter.agentKeys.includes(agent.key) ? " is-active" : ""}`}
-                  aria-pressed={filter.agentKeys.includes(agent.key)}
-                  title={
-                    agent.key === NO_AGENT_KEY
-                      ? "Co-Authored-By で書いた AI を残していないコミット"
-                      : agent.name
-                  }
-                  onClick={() => toggle("agentKeys", agent.key)}
-                >
-                  <span
-                    className={`git-log-agent-dot${agent.key === NO_AGENT_KEY ? " is-none" : ""}`}
-                    style={
-                      agent.colorIndex >= 0
-                        ? ({ "--git-log-agent": graphColor(agent.colorIndex) } as CSSProperties)
-                        : undefined
-                    }
-                    aria-hidden="true"
-                  />
-                  {agent.label}
-                  <span className="git-log-count">{agent.commitCount}</span>
-                </button>
-              ))}
-            </div>
-          )}
-          {authors.length > 1 && (
-            <div className="git-log-chips" role="group" aria-label="作者で絞り込み">
-              {authors.map((author) => (
-                <button
-                  key={author.key}
-                  type="button"
-                  className={`git-log-chip${filter.authorKeys.includes(author.key) ? " is-active" : ""}`}
-                  aria-pressed={filter.authorKeys.includes(author.key)}
-                  title={author.email || undefined}
-                  style={
-                    {
-                      "--git-log-author": `var(--color-chart-${author.colorIndex + 1})`,
-                    } as CSSProperties
-                  }
-                  onClick={() => toggle("authorKeys", author.key)}
-                >
-                  <span className="git-log-author-dot" aria-hidden="true" />
-                  {author.name}
                 </button>
               ))}
             </div>

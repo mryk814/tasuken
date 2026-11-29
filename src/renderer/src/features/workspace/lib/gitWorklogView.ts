@@ -9,7 +9,7 @@
  * - 解釈（要約・自動分類）は入れない。ここで作るのは並べ方と束ね方だけ。
  */
 
-import { commitAgents, type WorklogAgent } from "../../../../../shared/gitWorklogMessage.ts";
+import { COMMIT_SECTIONS } from "../../../../../shared/gitWorklogBody.ts";
 import type { GitWorklogCommit } from "../../../../../shared/ipc/contracts";
 
 export {
@@ -23,11 +23,18 @@ export {
   type WorklogLinkTarget,
   type WorklogTextSegment,
 } from "../../../../../shared/gitWorklogMessage.ts";
-
-/** 作者の色（カテゴリ色 chart-1〜6）の数。 */
-export const AUTHOR_COLOR_COUNT = 6;
+export {
+  COMMIT_SECTIONS,
+  parseWorklogBody,
+  type WorklogBodyBlock,
+  type WorklogBodyItem,
+  type WorklogBodyList,
+  type WorklogBodySection,
+  type WorklogSectionKind,
+} from "../../../../../shared/gitWorklogBody.ts";
 
 const MINUTE_MS = 60_000;
+const compareText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 export interface WorklogClock {
   /**
@@ -75,129 +82,63 @@ export function worklogLocalTime(ms: number, clock: WorklogClock = {}): WorklogL
   };
 }
 
-// ---- 作者の名寄せ ------------------------------------------------------------------
+// ---- コミットメッセージの書き方（画面の「書き方をコピー」） ----------------------------------
 
-export interface WorklogAuthor {
-  /** 名寄せの鍵。メール（小文字）。メールが無い作者は名前。 */
-  key: string;
-  /** 表示する名前。同じメールで名前が複数あれば、いちばん多く使われた名前。 */
-  name: string;
-  email: string;
-  commitCount: number;
-  /** カテゴリ色の番号（0〜AUTHOR_COLOR_COUNT-1）。 */
-  colorIndex: number;
-}
+/** 書き方の見本。試験でこの見本を読み、全部の見出しが節になることを確かめる。 */
+export const COMMIT_MESSAGE_EXAMPLE = `一覧の絞り込みをリポだけにする (#12)
 
-/** 作者をまとめる鍵。メールの大文字小文字と前後の空白の違いは同じ人として扱う。 */
-export function authorKey(commit: Pick<GitWorklogCommit, "authorEmail" | "authorName">): string {
-  const email = commit.authorEmail.trim().toLowerCase();
-  if (email) return email;
-  const name = commit.authorName.trim();
-  return name ? `name:${name.toLowerCase()}` : "unknown";
-}
+なぜ：
+- 作者と AI のチップは使われず、よく使うリポの選択が埋もれていた。
 
-const compareText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+判断：
+- 検索とマージの表示は残した。保存する絞り込みの形から作者と AI を外した。
+- 採らなかった案：作者のチップを折りたたむ（使わない物が残るだけになる）。
 
-/**
- * 作者をメールで名寄せする。並びはコミットの多い順（同数は鍵の昇順）。
- * 色は鍵の昇順で割り当てる。件数の順位で割り当てると、日々の件数の入れ替わりで同じ人の色が変わる。
- */
-export function groupAuthors(commits: readonly GitWorklogCommit[]): WorklogAuthor[] {
-  const byKey = new Map<
-    string,
-    { email: string; count: number; names: Map<string, { count: number; latest: number }> }
-  >();
-  for (const commit of commits) {
-    const key = authorKey(commit);
-    let entry = byKey.get(key);
-    if (!entry) {
-      entry = { email: commit.authorEmail.trim(), count: 0, names: new Map() };
-      byKey.set(key, entry);
-    }
-    entry.count += 1;
-    const name = commit.authorName.trim();
-    if (!name) continue;
-    const used = entry.names.get(name) ?? { count: 0, latest: 0 };
-    used.count += 1;
-    used.latest = Math.max(used.latest, commitTimeMs(commit));
-    entry.names.set(name, used);
-  }
-  const colorOf = new Map(
-    [...byKey.keys()].sort(compareText).map((key, index) => [key, index % AUTHOR_COLOR_COUNT]),
-  );
-  return [...byKey.entries()]
-    .map(([key, entry]): WorklogAuthor => {
-      const name = [...entry.names.entries()].sort(
-        (a, b) => b[1].count - a[1].count || b[1].latest - a[1].latest || compareText(a[0], b[0]),
-      )[0]?.[0];
-      return {
-        key,
-        name: name || entry.email || "不明",
-        email: entry.email,
-        commitCount: entry.count,
-        colorIndex: colorOf.get(key) ?? 0,
-      };
-    })
-    .sort((a, b) => b.commitCount - a.commitCount || compareText(a.key, b.key));
-}
+技術メモ：
+- 課題：1 文字打つごとに全件を数え直して重い → やり方：打ち終わりを 220ms 待ってから絞る。
 
-// ---- 書いた AI（Co-Authored-By の trailer） ------------------------------------------------
+確かめたこと：
+- \`npm test -- tests/view.test.mjs\` が通った。
+- 画面でリポを 2 つ選び、列が 2 本になるのを見た。
+
+確かめていないこと：
+- 1,000 件を超えるリポでの速さ。
+
+Co-Authored-By: Claude <モデル名> <noreply@anthropic.com>`;
 
 /**
- * 他のエージェントへ渡すコミットメッセージの書き方（画面の「書き方をコピー」）。
- * ここに書いた形を、この画面が読む（parseAgent・CROSS_REPO_REF・読み取り器の参照抽出）。
+ * 他のエージェントへ渡すコミットメッセージの書き方。ここに書いた形を、この画面が読む
+ * （見出しと箇条書きは parseWorklogBody、書いた AI は parseAgent、別リポの参照は CROSS_REPO_REF）。
+ * 特定の持ち主やリポの名前は入れない（どのリポのエージェントにも渡すので）。
  */
-export const COMMIT_MESSAGE_RULE = `コミットメッセージの書き方（Tasken の git 作業ログが、参照と書いた AI を読み取れる形）
-- 1 行目: 何を変えたかを日本語の 1 文で。issue・PR があれば末尾に (#123)。
-- 2 行目は空ける。本文には、なぜ変えたか・判断・確かめたことを書く。
-- 別のリポの issue は、持ち主付きで mryk814/awai#125 と書く（同じリポなら #123 だけ）。
-- 最後に空行を 1 つ置き、書いた AI を trailer で 1 行残す（必須。道具とモデルの名前、メール）:
+export const COMMIT_MESSAGE_RULE = `# コミットメッセージの書き方
+
+Tasken の git 作業ログは、この形のメッセージを、見出しごとに色を分けた枠と箇条書きで表示する。
+
+## 1 行目
+- 何を変えたかを 1 文で。issue・PR があれば末尾に (#123)。
+- 2 行目は空ける。
+
+## 本文
+- 下の見出しのうち、書けるものだけをこの順に使う。中身の無い見出しは書かない。
+${COMMIT_SECTIONS.map((section) => `  - ${section.label}：${section.hint}`).join("\n")}
+- 見出しは、語と全角のコロンだけの 1 行（例「なぜ：」）。行の頭に # を付けない（エディタで書くと git がコメントとして消す）。
+- 見出しの下は「- 」の箇条書き。1 項目は 1 行で書き、補足は 2 字下げた「- 」で 1 段だけ入れ子にする。
+- コード・コマンド・ファイル名は \`バッククォート\` で囲む。
+- 小さな直しは、見出しを付けずに 1〜2 行でよい。
+
+## 参照
+- 同じリポの issue・PR は #123。別のリポは持ち主付きで <持ち主>/<リポ名>#123。URL はそのまま書いてよい。
+
+## 書いた AI（必須）
+- 最後に空行を 1 つ置き、書いた AI を trailer で 1 行残す（道具とモデルの名前、メール）。
   Co-Authored-By: Claude <モデル名> <noreply@anthropic.com>
   Co-Authored-By: Codex <モデル名> <noreply@openai.com>
   Co-Authored-By: OpenCode <モデル名> <noreply@opencode.ai>
+
+## 例
+${COMMIT_MESSAGE_EXAMPLE}
 `;
-
-/** trailer が無いコミットの鍵（Codex・OpenCode は今のところ何も残さない）。 */
-export const NO_AGENT_KEY = "none";
-
-/** 絞り込みに使う鍵。AI の trailer が無いコミットは NO_AGENT_KEY。 */
-export function commitAgentKeys(commit: Pick<GitWorklogCommit, "body">): string[] {
-  const agents = commitAgents(commit);
-  return agents.length > 0 ? agents.map((agent) => agent.key) : [NO_AGENT_KEY];
-}
-
-export interface WorklogAgentSummary extends WorklogAgent {
-  commitCount: number;
-}
-
-/** 出てくる AI を件数の多い順に並べる。trailer の無いコミットは最後に NO_AGENT_KEY でまとめる。 */
-export function groupAgents(commits: readonly GitWorklogCommit[]): WorklogAgentSummary[] {
-  const byKey = new Map<string, WorklogAgentSummary>();
-  let none = 0;
-  for (const commit of commits) {
-    const agents = commitAgents(commit);
-    if (agents.length === 0) none += 1;
-    for (const agent of agents) {
-      const entry = byKey.get(agent.key);
-      if (entry) entry.commitCount += 1;
-      else byKey.set(agent.key, { ...agent, commitCount: 1 });
-    }
-  }
-  const list = [...byKey.values()].sort(
-    (a, b) => b.commitCount - a.commitCount || compareText(a.key, b.key),
-  );
-  if (none > 0 && list.length > 0) {
-    list.push({
-      key: NO_AGENT_KEY,
-      family: "claude",
-      label: "記録なし",
-      name: "",
-      colorIndex: -1,
-      commitCount: none,
-    });
-  }
-  return list;
-}
 
 // ---- 枝の図（Git Graph の形） -------------------------------------------------------------
 
@@ -608,30 +549,18 @@ export function laneTemplate(
 export interface WorklogFilter {
   /** 空なら全リポ。 */
   repoIds: readonly string[];
-  /** 空なら全作者（名寄せの鍵）。 */
-  authorKeys: readonly string[];
-  /** 空なら全部。書いた AI の鍵（NO_AGENT_KEY は trailer の無いコミット）。 */
-  agentKeys: readonly string[];
   showMerges: boolean;
   query: string;
 }
 
 export const EMPTY_WORKLOG_FILTER: WorklogFilter = {
   repoIds: [],
-  authorKeys: [],
-  agentKeys: [],
   showMerges: true,
   query: "",
 };
 
 export function isWorklogFilterActive(filter: WorklogFilter): boolean {
-  return (
-    filter.repoIds.length > 0 ||
-    filter.authorKeys.length > 0 ||
-    filter.agentKeys.length > 0 ||
-    !filter.showMerges ||
-    filter.query.trim() !== ""
-  );
+  return filter.repoIds.length > 0 || !filter.showMerges || filter.query.trim() !== "";
 }
 
 const searchTextCache = new WeakMap<GitWorklogCommit, string>();
@@ -663,16 +592,10 @@ function searchText(commit: GitWorklogCommit): string {
  */
 export function createWorklogMatcher(filter: WorklogFilter): (commit: GitWorklogCommit) => boolean {
   const repoIds = new Set(filter.repoIds);
-  const authorKeys = new Set(filter.authorKeys);
-  const agentKeys = new Set(filter.agentKeys ?? []);
   const terms = filter.query.toLowerCase().split(/\s+/u).filter(Boolean);
   return (commit) => {
     if (!filter.showMerges && commit.isMerge) return false;
     if (repoIds.size > 0 && !repoIds.has(commit.repo)) return false;
-    if (authorKeys.size > 0 && !authorKeys.has(authorKey(commit))) return false;
-    if (agentKeys.size > 0 && !commitAgentKeys(commit).some((key) => agentKeys.has(key))) {
-      return false;
-    }
     if (terms.length === 0) return true;
     const text = searchText(commit);
     return terms.every((term) => text.includes(term));
