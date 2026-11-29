@@ -74,7 +74,9 @@ import path from "node:path";
 import {
   TASKEN_VIEW_LEDGER_FILE,
   TASKEN_VIEW_LEDGER_SCHEMA,
+  buildTaskenViewDocxFiles,
   taskenViewDateOf,
+  taskenViewDocxTwinOf,
   taskenViewInstantOf,
   taskenViewIsoOf,
 } from "../../shared/taskenView.mjs";
@@ -142,12 +144,30 @@ function sha256(content) {
   return createHash("sha256").update(content).digest("hex");
 }
 
+/**
+ * 書く物のバイト列。Markdown のすべてに同じ名前の docx を添える（M365 Copilot の
+ * セマンティックインデックスは docx を引き、.md は引かれにくいため。2026-11-29 本人）。
+ */
 function toBuffers(markdownFiles) {
   const files = new Map();
   for (const [relative, content] of markdownFiles) {
     files.set(relative, Buffer.from(content, "utf8"));
   }
+  for (const [relative, content] of buildTaskenViewDocxFiles(markdownFiles)) {
+    files.set(relative, Buffer.from(content));
+  }
   return files;
+}
+
+/** 内容モデルから、書くはずのファイルの名前（Markdown と、添える docx）。 */
+function expectedNamesOf(models) {
+  const names = [];
+  for (const relative of models.keys()) {
+    names.push(relative);
+    const twin = taskenViewDocxTwinOf(relative);
+    if (twin) names.push(twin);
+  }
+  return names;
 }
 
 function toSlash(value) {
@@ -450,7 +470,7 @@ export class TaskenViewService {
     let viewLinked = false;
     try {
       const snapshot = this.snapshot();
-      const expected = [...buildTaskenViewModel(snapshot, { now: this.now() }).keys()];
+      const expected = expectedNamesOf(buildTaskenViewModel(snapshot, { now: this.now() }));
       const view = this.inspectView(viewDirectory, ledger, expected, snapshot.themes);
       viewLinked = view.viewLinked;
       cleanup = [
@@ -889,7 +909,8 @@ export class TaskenViewService {
     // Theme のファイルは docs/ を、完了の保管（#852）は Theme と docs/ を指すので後に書く。
     // 並びは決まった順。
     const rank = (relative) =>
-      relative === TASKEN_VIEW_INDEX_FILE
+      relative === TASKEN_VIEW_INDEX_FILE ||
+      relative === taskenViewDocxTwinOf(TASKEN_VIEW_INDEX_FILE)
         ? 3
         : relative.startsWith("completed/")
           ? 2

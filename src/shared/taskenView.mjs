@@ -121,10 +121,10 @@ export function taskenViewHtmlToText(html) {
 // docx（#815 段 7）。Markdown を docx に写す。ここもファイルに触らない
 // 純粋な部分だけ：バイト列（Uint8Array）を返す。
 //
-// #849 で View の自動の射影は Markdown だけにした（docx は人に渡すときに
-// その場で作る別の役割）。View の書き手はもう docx を書かない。アプリにはまだ
-// その場で docx を出す口が無いので、ここは使われないまま残している
-// （どこから出すかは本人の判断待ち）。
+// #849 でいったん View を Markdown だけにしたが、M365 Copilot が自分で探して
+// 答える時（セマンティックインデックス）は docx を引き、.md は語の一致でしか
+// 引かれにくい。本人も実際にそうなると確かめた（2026-11-29）。そこで View の
+// Markdown にはすべて、同じ名前の docx を添える（中身は同じ。正は Markdown）。
 // ---------------------------------------------------------------------------
 
 function xmlEscape(value) {
@@ -135,13 +135,22 @@ function xmlEscape(value) {
     .replace(/"/g, "&quot;");
 }
 
-/** front matter の updated（無ければ null）。docx の zip 日時の材料にする。 */
+/**
+ * front matter の内容の時刻（無ければ null）。docx の zip 日時の材料にする。
+ * 各ファイルは content_updated_at、index は source_as_of（generated_at は書いた時刻で
+ * 中身に依らないので使わない。使うと中身が同じでも docx のバイト列が変わる）。
+ * updated は #811〜#815 の形の名残。
+ */
 function docxUpdatedMsOf(markdown) {
   if (!markdown.startsWith("---\n")) return null;
   const end = markdown.indexOf("\n---\n", 3);
   if (end < 0) return null;
-  const match = markdown.slice(0, end).match(/^updated: (.+)$/m);
-  return match ? taskenViewInstantOf(match[1].trim()) : null;
+  const head = markdown.slice(0, end);
+  for (const key of ["content_updated_at", "source_as_of", "updated"]) {
+    const match = head.match(new RegExp(`^${key}: "?([^"\\n]+)"?$`, "m"));
+    if (match) return taskenViewInstantOf(match[1].trim());
+  }
+  return null;
 }
 
 /** 行中の Markdown 記法を、docx の本文として読める形に寄せる（リンクは文字だけ残す）。 */
@@ -413,20 +422,22 @@ export function taskenViewDocxFromMarkdown(markdown) {
   );
 }
 
+/** Markdown の相対パスに添える docx の相対パス（.md でなければ null）。 */
+export function taskenViewDocxTwinOf(relative) {
+  return /\.md$/i.test(relative) ? relative.replace(/\.md$/i, ".docx") : null;
+}
+
 /**
- * 射影の Markdown から docx を作る。出すのは now と Theme の本体だけ
- * （ノート・Document・index・archive は Markdown のまま）。
- * @param {Map<string, string>} files buildTaskenViewFiles の返り値
+ * 射影の Markdown のすべてに、同じ名前の docx を添える（index・Theme・docs・完了の保管）。
+ * 中身は Markdown と同じで、front matter は落とす（鮮度は zip 日時に写す）。
+ * @param {Map<string, string>} files 相対パス → Markdown
  * @returns {Map<string, Uint8Array>} 相対パス → docx のバイト列
  */
 export function buildTaskenViewDocxFiles(files) {
   const docx = new Map();
   for (const [relative, content] of files) {
-    let target = null;
-    if (relative === "now.md") target = "now.docx";
-    else if (/^themes\/[^/]+\.md$/.test(relative)) target = relative.replace(/\.md$/, ".docx");
-    if (!target) continue;
-    docx.set(target, taskenViewDocxFromMarkdown(content));
+    const target = taskenViewDocxTwinOf(relative);
+    if (target) docx.set(target, taskenViewDocxFromMarkdown(content));
   }
   return docx;
 }

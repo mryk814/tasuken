@@ -16,6 +16,8 @@ import {
 // #852 [802U5]：完了の Task の月ごとの保管（completed/YYYY-MM.md、当月＋前 2 か月）。
 const NOW = new Date("2026-11-20T09:00:00+09:00");
 const THEME_FILE = "themes/EXP-A-触媒の条件出し_themeexp.md";
+// Markdown のすべてに、同じ名前の docx が添えて書かれる。
+const docxOf = (relative) => relative.replace(/\.md$/, ".docx");
 
 function theme() {
   return {
@@ -347,7 +349,14 @@ test("#852 完了した Task は Theme のファイルから消えて当月の�
     completed_at: "2026-11-20T08:30:00+09:00",
   });
   const completed = await service.generateNow("test");
-  assert.deepEqual(completed.written, [THEME_FILE, "completed/2026-11.md", "index.md"]);
+  assert.deepEqual(completed.written, [
+    docxOf(THEME_FILE),
+    THEME_FILE,
+    "completed/2026-11.docx",
+    "completed/2026-11.md",
+    "index.docx",
+    "index.md",
+  ]);
   assert.ok(!read(viewDirectory, THEME_FILE).includes("温度条件"), "Theme のファイルから消える");
   assert.match(
     read(viewDirectory, "completed/2026-11.md"),
@@ -361,8 +370,8 @@ test("#852 完了した Task は Theme のファイルから消えて当月の�
   const reopened = await service.generateNow("test");
   assert.deepEqual(
     reopened.deleted,
-    ["completed/2026-11.md"],
-    "その月の完了が無くなればファイルも消す",
+    ["completed/2026-11.docx", "completed/2026-11.md"],
+    "その月の完了が無くなればファイル（docx の添えも）も消す",
   );
   assert.match(read(viewDirectory, THEME_FILE), /### 温度条件/, "Theme のファイルに戻る");
   assert.ok(
@@ -379,7 +388,7 @@ test("#852 窓を出た月のファイルは、作り直しで消す（退避し
   // 12 月 1 日（+09:00）になると 9 月が窓を出る。
   clock.current = new Date("2026-12-01T00:00:00+09:00");
   const rolled = await service.generateNow("test");
-  assert.deepEqual(rolled.deleted, ["completed/2026-09.md"]);
+  assert.deepEqual(rolled.deleted, ["completed/2026-09.docx", "completed/2026-09.md"]);
   assert.deepEqual(rolled.moved, []);
   assert.ok(!fs.existsSync(path.join(viewDirectory, "completed")), "空になった completed/ も消す");
   assert.ok(!fs.existsSync(path.join(root, "Inbox")), "Inbox へは移さない");
