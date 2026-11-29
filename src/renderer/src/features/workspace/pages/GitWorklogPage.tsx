@@ -347,6 +347,12 @@ const CommitRow = memo(function CommitRow({
 }) {
   const [open, setOpen] = useState(false);
   const { time } = worklogLocalTime(commitTimeMs(commit));
+  const authoredMs = Date.parse(commit.authorDate);
+  const authored =
+    open && !Number.isNaN(authoredMs) && Math.abs(authoredMs - commitTimeMs(commit)) >= 60_000
+      ? worklogLocalTime(authoredMs)
+      : null;
+  const authoredAt = authored ? `${authored.day} ${authored.time}` : "";
   const agents = commitAgents(commit);
   const body = open ? displayBody(commit.body) : "";
   const isHead = commit.decorations.includes("HEAD");
@@ -408,6 +414,13 @@ const CommitRow = memo(function CommitRow({
               </p>
             )}
             <dl className="git-log-meta">
+              {/* 行の時刻はコミット日時。rebase などで書いた時刻と違えば、書いた時刻も出す。 */}
+              {authoredAt && (
+                <div>
+                  <dt>書いた時刻</dt>
+                  <dd>{authoredAt}</dd>
+                </div>
+              )}
               <div>
                 <dt>ハッシュ</dt>
                 <dd>
@@ -913,10 +926,11 @@ export function GitWorklogPage({ setToast }: PageProps) {
 
   const commits = projection?.commits;
   const manifestRepos = useMemo(() => projection?.manifest?.repos ?? [], [projection]);
-  const repoById = useMemo(
-    () => new Map(manifestRepos.map((repo) => [repo.id, repo])),
-    [manifestRepos],
-  );
+  // 参照リンクの行き先。持ち主を省いた別リポの参照（awai#125）は、登録したリポの名前に当たるときだけつなぐ。
+  const repoById = useMemo(() => {
+    const knownRepos = new Set(manifestRepos.map((repo) => repo.name.toLowerCase()));
+    return new Map(manifestRepos.map((repo) => [repo.id, { ...repo, knownRepos }]));
+  }, [manifestRepos]);
   const authors = useMemo(() => groupAuthors(commits ?? []), [commits]);
   const agents = useMemo(() => groupAgents(commits ?? []), [commits]);
   const filterActive = isWorklogFilterActive(filter);

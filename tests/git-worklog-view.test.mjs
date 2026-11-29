@@ -35,7 +35,6 @@ function commit(fields = {}) {
     hash: String(serial).padStart(40, "0"),
     parents: [],
     authorDate: "2026-11-27T10:00:00+09:00",
-    commitDate: "2026-11-27T10:00:00+09:00",
     authorName: "山田 太郎",
     authorEmail: "taro@example.com",
     branchHint: "main",
@@ -52,6 +51,8 @@ function commit(fields = {}) {
     changes: { files: 1, added: 10, deleted: 2, binary: 0 },
     refs: [],
     ...fields,
+    // コミット日時は、試験が決めなければ作者日時と同じ（rebase していないコミット）。
+    commitDate: fields.commitDate ?? fields.authorDate ?? "2026-11-27T10:00:00+09:00",
   };
 }
 // ---- 日と時刻 ---------------------------------------------------------------------
@@ -136,6 +137,31 @@ test("子は親より上に並ぶ（rebase で作者日時が親より古くて�
     lane.rows.map((row) => row.gapBefore),
     [false, false, false],
   );
+});
+
+test("rebase で前の日の作者日時が残っても、コミット日時で並べるので一本道は 1 列のまま", () => {
+  // 3 は 11/27 23:00 に書き、翌日 11:00 に 2 の上へ rebase した。作者日時で日に分けると、
+  // 3 が親の 2 より古い日に入り、2 が上から線を受けない偽の枝に見えていた（#879 のレビュー）。
+  const timeline = buildWorklogTimeline(
+    [
+      node(1, [], "09:00", { authorDate: "2026-11-27T09:00:00+09:00" }),
+      node(2, [1], "10:00", { authorDate: "2026-11-28T10:00:00+09:00" }),
+      node(3, [2], "23:00", {
+        authorDate: "2026-11-27T23:00:00+09:00",
+        commitDate: "2026-11-28T11:00:00+09:00",
+      }),
+      node(4, [3], "12:00", { authorDate: "2026-11-28T12:00:00+09:00" }),
+    ],
+    JST,
+  );
+  assert.deepEqual(
+    timeline.days.map((day) => [day.day, numbers(day.lanes[0]), columnsOf(day.lanes[0])]),
+    [
+      ["2026-11-28", [4, 3, 2], [0, 0, 0]],
+      ["2026-11-27", [1], [0]],
+    ],
+  );
+  assert.deepEqual(shapeOf(timeline.days[0].lanes[0].rows[2].graph.top), [seg(0, 0)]);
 });
 
 test("同じリポで 60 分以上さかのぼる行の前に、作業の切れ目を入れる（59 分は入れない）", () => {
@@ -304,6 +330,19 @@ test("書いた AI は Co-Authored-By の trailer から読む（人の共著者
     ["OpenCode"],
   );
   assert.deepEqual(commitAgents(commit({ body: "trailer なし" })), []);
+  // 会社のドメインのメールだけでは AI にしない（その会社の人の共著者）。
+  assert.deepEqual(
+    commitAgents(
+      commit({
+        body: "Co-authored-by: Jane Doe <jane@google.com>\nCo-authored-by: Sam <sam@openai.com>",
+      }),
+    ),
+    [],
+  );
+  assert.equal(
+    displayBody("本文\n\nCo-authored-by: Jane Doe <jane@google.com>"),
+    "本文\n\nCo-authored-by: Jane Doe <jane@google.com>",
+  );
 });
 
 test("本文の表示から AI の trailer だけを外す（人の共著者と他の trailer は残す）", () => {
@@ -547,8 +586,9 @@ test("同じ場所の clone は、区切りと大文字小文字が違っても�
 });
 
 test("別リポの番号参照（awai#125・持ち主付き）は、同じホストのそのリポへつなぐ", () => {
+  const known = { ...github, knownRepos: new Set(["awai", "teqtek"]) };
   const links = (text, refs = []) =>
-    linkifyWorklogText(text, refs, github)
+    linkifyWorklogText(text, refs, known)
       .filter((segment) => segment.href)
       .map((segment) => [segment.text, segment.href]);
   assert.deepEqual(links("引き継ぎ試験（awai#125）の残件"), [
@@ -558,12 +598,21 @@ test("別リポの番号参照（awai#125・持ち主付き）は、同じホス
   assert.deepEqual(links("mryk814/teqtek#6 に追記", [number(6)]), [
     ["mryk814/teqtek#6", "https://github.com/mryk814/teqtek/issues/6"],
   ]);
-  // 言語名・規格名・大文字始まりは、持ち主を省いた形では当てない。
-  assert.deepEqual(links("C#12 と PKCS#7 と UTF-8#1 と ab#3"), []);
+  // 持ち主を省いた形は、登録したリポの名前のときだけ。ただの語・言語名・版番号には当てない。
+  assert.deepEqual(
+    links("C#12 と PKCS#7 と UTF-8#1 と fix#3 と issue#12 と v0.1.98#2 と obj.method#1"),
+    [],
+  );
+  // ドメイン風の文字は GitHub の持ち主にしない。
+  assert.deepEqual(links("see foo.example/page#12"), []);
   assert.equal(
-    buildCrossRepoUrl(null, "proj2", 5, gitlab),
+    buildCrossRepoUrl(null, "proj2", 5, { ...gitlab, knownRepos: new Set(["proj2"]) }),
     "https://gitlab.example.com/group/sub/proj2/-/issues/5",
   );
-  assert.equal(buildCrossRepoUrl(null, "awai", 1, unknown), null);
-  assert.equal(buildCrossRepoUrl(null, "awai", 0, github), null);
+  assert.equal(buildCrossRepoUrl(null, "proj2", 5, gitlab), null);
+  assert.equal(
+    buildCrossRepoUrl(null, "awai", 1, { ...unknown, knownRepos: known.knownRepos }),
+    null,
+  );
+  assert.equal(buildCrossRepoUrl(null, "awai", 0, known), null);
 });

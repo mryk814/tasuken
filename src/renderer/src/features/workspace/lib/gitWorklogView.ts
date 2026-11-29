@@ -37,12 +37,20 @@ export interface WorklogLocalTime {
 
 const pad2 = (value: number): string => String(value).padStart(2, "0");
 
-export function commitTimeMs(commit: Pick<GitWorklogCommit, "authorDate">): number {
-  const parsed = Date.parse(commit.authorDate);
-  return Number.isNaN(parsed) ? 0 : parsed;
+/**
+ * 並べる・日に分ける時刻。コミット日時（無ければ作者日時）。
+ * 作者日時は rebase しても残るので、前の日に書いて今日の main に載せたコミットが親より古い日に入り、
+ * 一本道の履歴が並行した枝に見える（Git Graph も既定はコミット日時で並べる）。読み取り器の対象期間
+ * （--max-age）もコミット日時で切る。
+ */
+export function commitTimeMs(commit: Pick<GitWorklogCommit, "authorDate" | "commitDate">): number {
+  const committed = Date.parse(commit.commitDate);
+  if (!Number.isNaN(committed)) return committed;
+  const authored = Date.parse(commit.authorDate);
+  return Number.isNaN(authored) ? 0 : authored;
 }
 
-/** 作者日時を、日（YYYY-MM-DD）と時刻（HH:mm）にする。 */
+/** 時刻（ミリ秒）を、日（YYYY-MM-DD）と時刻（HH:mm）にする。 */
 export function worklogLocalTime(ms: number, clock: WorklogClock = {}): WorklogLocalTime {
   if (clock.utcOffsetMinutes === undefined) {
     const date = new Date(ms);
@@ -161,23 +169,37 @@ export const NO_AGENT_KEY = "none";
 
 const CO_AUTHOR_LINE = /^co-authored-by:[ \t]*(.+?)[ \t]*<([^>\n]*)>[ \t]*$/gim;
 
+/**
+ * 名前の頭か、道具が使う決まったメールで AI と読む。メールは会社のドメイン全体（@google.com など）では
+ * なく、道具の noreply の宛先だけにする（その会社の人が共著者に入っても AI にしない）。
+ */
 const AGENT_FAMILIES: Array<{
   family: WorklogAgent["family"];
   prefix: RegExp;
-  email: RegExp;
+  email: RegExp | null;
   fallback: string;
 }> = [
-  { family: "claude", prefix: /^claude\b\s*/i, email: /@anthropic\.com$/i, fallback: "Claude" },
-  { family: "codex", prefix: /^codex\b\s*/i, email: /@openai\.com$/i, fallback: "Codex" },
-  { family: "opencode", prefix: /^opencode\b\s*/i, email: /@opencode\.ai$/i, fallback: "OpenCode" },
+  {
+    family: "claude",
+    prefix: /^claude\b\s*/i,
+    email: /^noreply@anthropic\.com$/i,
+    fallback: "Claude",
+  },
+  { family: "codex", prefix: /^codex\b\s*/i, email: /^noreply@openai\.com$/i, fallback: "Codex" },
+  {
+    family: "opencode",
+    prefix: /^opencode\b\s*/i,
+    email: /^noreply@opencode\.ai$/i,
+    fallback: "OpenCode",
+  },
   {
     family: "cursor",
     prefix: /^cursor(?: agent)?\b\s*/i,
-    email: /@cursor\.com$/i,
+    email: /^cursoragent@cursor\.com$/i,
     fallback: "Cursor",
   },
-  { family: "gemini", prefix: /^gemini\b\s*/i, email: /@google\.com$/i, fallback: "Gemini" },
-  { family: "copilot", prefix: /^copilot\b\s*/i, email: /copilot/i, fallback: "Copilot" },
+  { family: "gemini", prefix: /^gemini\b\s*/i, email: null, fallback: "Gemini" },
+  { family: "copilot", prefix: /^copilot\b\s*/i, email: null, fallback: "Copilot" },
 ];
 
 /**
@@ -205,7 +227,7 @@ export function parseAgent(name: string, email: string): WorklogAgent | null {
   const trimmed = name.trim();
   for (const entry of AGENT_FAMILIES) {
     const byName = entry.prefix.test(trimmed);
-    if (!byName && !entry.email.test(email.trim())) continue;
+    if (!byName && !entry.email?.test(email.trim())) continue;
     // Claude は家族名を外したモデル名（Opus 5.5）、ほかはモデルが無ければ家族名だけ。
     const model = byName ? trimmed.replace(entry.prefix, "").trim() : trimmed;
     const label =
@@ -792,7 +814,10 @@ export function daysToRender(days: readonly WorklogDay[], minCommits: number): n
 
 // ---- 参照リンク ---------------------------------------------------------------------
 
-export type WorklogLinkTarget = Pick<GitWorklogManifestRepo, "hostKind" | "baseUrl">;
+export type WorklogLinkTarget = Pick<GitWorklogManifestRepo, "hostKind" | "baseUrl"> & {
+  /** 登録したリポの名前（小文字）。持ち主を省いた別リポの参照（`awai#125`）は、これに当たるときだけつなぐ。 */
+  knownRepos?: ReadonlySet<string>;
+};
 
 const isHttpUrl = (value: string): boolean => /^https?:\/\/[^\s/]+/i.test(value);
 
@@ -842,13 +867,16 @@ function isTokenBoundary(text: string, start: number, end: number): boolean {
 
 /**
  * 別リポの番号参照（`awai#125`・`mryk814/awai#125`）。読み取り器は拾わない（前が英数字なので）。
- * 持ち主を省いた形は、`C#12`・`PKCS#7`・`UTF-8#1` を拾わないよう、小文字で始まる 3 文字以上の名前だけ。
  */
 const CROSS_REPO_REF = /(?<![\w./#-])(?:([A-Za-z0-9][\w.-]*)\/)?([A-Za-z][\w.-]*)#(\d{1,9})(?!\w)/g;
+/** GitHub の持ち主（ユーザー・組織）の名前の形。`foo.example/page#12` のドメインを持ち主にしない。 */
+const GITHUB_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 
 /**
  * 別リポの番号参照の行き先。GitHub は同じホストの `{持ち主}/{名前}/issues/N`、GitLab は同じ名前空間の
  * `{名前空間}/{名前}/-/issues/N`。持ち主を省いたら、いま見ているリポと同じ持ち主（名前空間）とみなす。
+ * 持ち主を省いた形は、登録したリポの名前（knownRepos）に当たるときだけつなぐ。`fix#3`・`issue#12`・
+ * `C#12` のような、ただの語に `#` が続いた物を別リポにしない。
  */
 export function buildCrossRepoUrl(
   owner: string | null,
@@ -859,7 +887,8 @@ export function buildCrossRepoUrl(
   if (!repo?.baseUrl || !isHttpUrl(repo.baseUrl) || !Number.isSafeInteger(id) || id <= 0) {
     return null;
   }
-  if (owner === null && !/^[a-z][a-z0-9_.-]{2,}$/.test(name)) return null;
+  if (owner === null && !repo.knownRepos?.has(name.toLowerCase())) return null;
+  if (owner !== null && repo.hostKind === "github" && !GITHUB_OWNER.test(owner)) return null;
   let base: URL;
   try {
     base = new URL(repo.baseUrl);
