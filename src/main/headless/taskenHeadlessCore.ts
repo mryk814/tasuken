@@ -211,8 +211,9 @@ export async function startTaskenHeadlessCore(
         {
           runtime: "headless",
           // 本体の引っ越し（#843）の前の控え。旧本体としても新本体としても、DB の控えを取る。
+          // 定期の控えと同じ物を使う（同時に 2 つの写しを作らない・終了で止まる）。無ければ作る。
           backupBeforeHandover: () =>
-            createBackupService(repository, userDataPath).createHandoverCopy(),
+            (backup ??= createBackupService(repository, userDataPath)).createHandoverCopy(),
         },
       );
       if (!(await syncService.readManifest(syncDirectory))) {

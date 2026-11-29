@@ -117,8 +117,12 @@ export function removeHandoverReady(deviceDirectory) {
  * 引っ越しの前の控えに、同期フォルダの受け渡しのファイルを写す（差分そのものは引っ越しで
  * 変わらないので写さない）。本体の指定・manifest・依頼・各端末の status.json と用意と確定の知らせ。
  * 戻す時に、どの世代の誰が何を知っていたかを見られるようにする。上書きはしない（新しい場所に写す）。
+ * 同期ソフトが掴んでいる・オンライン専用で読めないファイルは飛ばす（DB の控えは取れているので、
+ * 写しの 1 つのために引っ越しを止めない）。飛ばした数を返す。
+ * @returns {Promise<number>}
  */
 export async function copySyncControlFiles(directory, target, files) {
+  let skipped = 0;
   const copy = async (relative) => {
     const source = path.join(directory, relative);
     try {
@@ -127,7 +131,7 @@ export async function copySyncControlFiles(directory, target, files) {
       await fs.promises.mkdir(path.dirname(destination), { recursive: true });
       await fs.promises.writeFile(destination, data, { flag: "wx" });
     } catch (error) {
-      if (error?.code !== "ENOENT") throw error;
+      if (error?.code !== "ENOENT" && error?.code !== "EEXIST") skipped += 1;
     }
   };
   for (const relative of files.root) await copy(relative);
@@ -136,7 +140,7 @@ export async function copySyncControlFiles(directory, target, files) {
   try {
     devices = await fs.promises.readdir(devicesRoot, { withFileTypes: true });
   } catch {
-    return;
+    return skipped + 1;
   }
   for (const device of devices) {
     if (!device.isDirectory()) continue;
@@ -150,4 +154,5 @@ export async function copySyncControlFiles(directory, target, files) {
     }
     for (const name of names) await copy(path.join(confirmationRelative, name));
   }
+  return skipped;
 }

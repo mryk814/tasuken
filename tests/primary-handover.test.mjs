@@ -198,3 +198,55 @@ test("控えを作れない時は引っ越しを止め、未指定の同期フ�
   assert.ok(world.backupLog.some((entry) => entry.name === "other" && entry.stage === "first"));
   await assert.rejects(other.service.requestPrimaryHandover(), /もう本体/);
 });
+
+test("依頼した端末が来なくなっても、ほかの端末から取りやめられ、24 時間たった依頼は旧本体が捨てる", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const requester = world.open("requester");
+  const third = world.open("third");
+  for (const device of [primary, requester, third]) await device.service.configure(world.shared);
+  await requester.service.requestPrimaryHandover();
+  await round(primary, third);
+  assert.equal(primary.service.status().handover.state, "frozen");
+  assert.equal(third.service.status().handover.state, "requested-by-other");
+  // 依頼した端末は壊れて二度と来ない。ほかの端末から取りやめる。
+  await third.service.cancelPrimaryHandover();
+  third.database.save("task", task("t-after", "取りやめの後"));
+  await round(third, primary, primary);
+  assert.equal(primary.service.status().handover.state, "none");
+  const op = third.database.db
+    .prepare("SELECT op_id FROM sync_op_ledger WHERE entity_id = 't-after'")
+    .get().op_id;
+  assert.ok(primary.database.syncConfirmedSeq(op) > 0);
+
+  // もう一度依頼されたまま 24 時間たつと、旧本体が依頼を捨てて採番を再開する。
+  await requester.service.requestPrimaryHandover();
+  await round(primary);
+  assert.equal(primary.service.status().handover.state, "frozen");
+  const requestPath = path.join(world.shared, "tasken-handover.json");
+  const request = JSON.parse(fs.readFileSync(requestPath, "utf8"));
+  request.requestedAt = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+  fs.writeFileSync(requestPath, JSON.stringify(request));
+  await round(primary, primary);
+  assert.equal(fs.existsSync(requestPath), false);
+  assert.equal(primary.service.status().handover.state, "none");
+});
+
+test("旧本体が用意を書けずに回を重ねても、引っ越しの控えは依頼ごとに 1 回だけ取る", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  for (const device of [primary, other]) await device.service.configure(world.shared);
+  await other.service.requestPrimaryHandover();
+  // 用意のファイルの場所をふさぎ、書けないようにする。
+  fs.mkdirSync(
+    path.join(world.shared, "devices", primary.database.deviceId, "handover-ready.json"),
+  );
+  await round(primary, primary, primary, primary);
+  assert.notEqual(primary.service.status().handover.error, "");
+  assert.equal(
+    world.backupLog.filter((entry) => entry.name === "primary" && entry.stage === "old-primary")
+      .length,
+    1,
+  );
+});

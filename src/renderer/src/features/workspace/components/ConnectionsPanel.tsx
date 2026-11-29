@@ -111,11 +111,20 @@ function HandoverControls({
   if (!status?.enabled) return null;
   const reason = status.authority.reason;
   const handover = status.handover;
-  if (handover?.state === "frozen") {
+  if (handover?.state === "frozen" || (reason === "designated" && handover?.state !== "none")) {
     return (
-      <p className="connections-handover is-progress" role="status">
-        本体の引っ越しの途中です。新しい本体に移るまで、この端末は確定を止めています。
-      </p>
+      <div className="connections-handover is-progress" role="status">
+        <span className="connections-handover-text">
+          {handover?.state === "frozen"
+            ? "本体の引っ越しの途中です。新しい本体に移るまで、この端末は確定を止めています。"
+            : handover?.waiting || "本体の引っ越しの依頼を受けています。"}
+        </span>
+        <span className="connections-handover-actions">
+          <Button variant="secondary" compact disabled={busy} onClick={() => onAction("cancel")}>
+            引っ越しを取りやめる
+          </Button>
+        </span>
+      </div>
     );
   }
   if (reason !== "other" && reason !== "undesignated") return null;
@@ -141,12 +150,12 @@ function HandoverControls({
             この端末を本体にする
           </Button>
         )}
-        {requested && (
+        {(requested || elsewhere) && (
           <Button variant="secondary" compact disabled={busy} onClick={() => onAction("cancel")}>
-            依頼を取り下げる
+            {requested ? "依頼を取り下げる" : "引っ越しを取りやめる"}
           </Button>
         )}
-        {reason === "other" && status.primaryOffline && (
+        {reason === "other" && (status.primaryOffline || requested) && (
           <Button variant="danger" compact disabled={busy} onClick={() => onAction("force")}>
             待たずに本体にする
           </Button>

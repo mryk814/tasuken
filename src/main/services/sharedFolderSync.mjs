@@ -58,6 +58,8 @@ export const SYNC_CONFIRMATION_FILE_PATTERN = /^(\d{6})-(\d{12})-(\d{12})\.json$
 // 1 ファイルに入れる確定の数の上限。本体に決めた直後に溜まっていた分をまとめて振っても、
 // 1 つのファイルが大きくなりすぎない（同期ソフトが運びやすい大きさにする）。
 const SYNC_CONFIRMATION_CHUNK = 1000;
+// 本体の引っ越し（#843）の依頼の期限。差し替えに来ない依頼で、旧本体の採番を止めたままにしない。
+const HANDOVER_REQUEST_TTL_MS = 24 * 60 * 60_000;
 const SYNC_INTERVAL_MS = 10_000;
 /**
  * 各端末が自分のディレクトリへ置く公開の進み具合。差分ではないので連番のファイル名にしない。
@@ -251,6 +253,8 @@ export class SharedFolderSyncService {
     this.handoverFrozen = false;
     this.handoverWaiting = null;
     this.handoverError = null;
+    // 旧本体として、どの依頼の控えをもう取ったか（同じ依頼で控えを積み増さない）。
+    this.handoverBackupKey = null;
     this.onDesignationChanged =
       typeof options.onDesignationChanged === "function" ? options.onDesignationChanged : () => {};
     this.repository = repository;
@@ -414,14 +418,15 @@ export class SharedFolderSyncService {
     return this.syncNow();
   }
 
-  /** 差し替えの前なら、この端末が出した引っ越しの依頼を取り下げる（旧本体は採番を再開する）。 */
+  /**
+   * 差し替えの前なら、引っ越しの依頼を取りやめる（旧本体は採番を再開する）。依頼した端末が壊れて
+   * 二度と来ない時にも抜けられるよう、どの端末（旧本体を含む）からでも取りやめられる。
+   */
   async cancelPrimaryHandover() {
     await this.running?.catch(() => {});
     const directory = this.syncDirectoryOrThrow();
     const request = await readHandoverRequest(directory, this.repository.workspaceId);
-    if (request?.toDeviceId !== this.repository.deviceId) {
-      throw new Error("取り下げられる引っ越しの依頼がありません。");
-    }
+    if (!request) throw new Error("取りやめられる引っ越しの依頼がありません。");
     await removeHandoverRequest(directory);
     return this.syncNow();
   }
@@ -445,11 +450,13 @@ export class SharedFolderSyncService {
     }
     const backupPath = await this.backupBeforeHandover({ stage });
     if (!backupPath) throw new Error("控えを作れなかったため、本体の引っ越しを止めました。");
-    await copySyncControlFiles(directory, `${backupPath}.sync-control`, {
+    const skipped = await copySyncControlFiles(directory, `${backupPath}.sync-control`, {
       root: [PRIMARY_DESIGNATION_FILE, MANIFEST_FILE, HANDOVER_REQUEST_FILE],
       device: [DEVICE_STATUS_FILE, HANDOVER_READY_FILE],
       confirmationDirectory: SYNC_CONFIRMATION_DIRECTORY,
     });
+    if (skipped)
+      console.warn(`[tasken-sync] 引っ越しの控えに写せなかった受け渡しのファイル: ${skipped} 件`);
     return backupPath;
   }
 
@@ -498,18 +505,42 @@ export class SharedFolderSyncService {
           this.handoverError = null;
           return;
         }
+        // 依頼したまま差し替えに来ない端末（壊れた・参加し直して ID が変わった）のために、依頼は
+        // 24 時間で捨てる。旧本体は採番を再開する。
+        const requestedAt = Date.parse(request.requestedAt ?? "");
+        if (Number.isFinite(requestedAt) && this.clock() - requestedAt > HANDOVER_REQUEST_TTL_MS) {
+          await removeHandoverRequest(directory);
+          await removeHandoverReady(ownDirectory);
+          this.handoverRequest = null;
+          this.handoverFrozen = false;
+          this.handoverError = null;
+          return;
+        }
         if (this.handoverFrozen) return;
+        if (this.confirmationError) {
+          this.handoverWaiting = `確定の受け渡しが止まっているため、引っ越しの用意ができません（${this.confirmationError}）。`;
+          return;
+        }
+        if (this.confirmationWaiting) {
+          this.handoverWaiting = `引っ越しの用意の前に、確定の知らせを待っています（${this.confirmationWaiting}）。`;
+          return;
+        }
         // 競合の候補として保留している差分は、本人が選ぶまで確定しないので待たない（新しい本体が
         // 引き継いで、選ばれた後に確定する）。
         const unconfirmed =
           this.repository.syncPendingConfirmationCount() -
           this.repository.syncHeldForConflictCount();
         const unpublished = this.repository.unpublishedSyncConfirmations(me).length;
-        if (unconfirmed > 0 || unpublished > 0 || this.confirmationError) {
+        if (unconfirmed > 0 || unpublished > 0) {
           this.handoverWaiting = "引っ越しの前に、未確定の差分を確定して書き出しています。";
           return;
         }
-        await this.takeHandoverBackup(directory, "old-primary");
+        // 控えは依頼ごとに 1 回だけ取る（用意を書けずに次の回へ回っても、控えを積み増さない）。
+        const backupKey = `${request.fromEpoch}:${request.toDeviceId}:${request.requestedAt ?? ""}`;
+        if (this.handoverBackupKey !== backupKey) {
+          await this.takeHandoverBackup(directory, "old-primary");
+          this.handoverBackupKey = backupKey;
+        }
         await writeHandoverReady(ownDirectory, {
           workspaceId,
           fromEpoch: authority.epoch,
