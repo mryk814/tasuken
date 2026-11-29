@@ -384,6 +384,19 @@ export class TaskenViewService {
     return this.writerByDesignation();
   }
 
+  /**
+   * 今この端末が自動で書く書き手か（設定が入っていて、台帳の書き手が空か自分）。generateOnce と同じ判定。
+   * 同じ書き手に相乗りする書き出し（git 作業ログ #854）が使う。台帳を読めなければ書き手としない。
+   */
+  activeWriter() {
+    const root = this.root();
+    if (!root || !this.writerEnabled()) return false;
+    const read = readTaskenViewLedger(this.viewDirectory(), this.fs);
+    if (read.state === "invalid") return false;
+    const writerDeviceId = read.state === "present" ? text(read.ledger.writerDeviceId) : "";
+    return !writerDeviceId || writerDeviceId === this.repository.deviceId;
+  }
+
   /** 退避の置き場（{root}/Inbox/View から退避）。ルートが無ければ空文字。 */
   evacuationDirectory() {
     const root = this.root();

@@ -149,6 +149,16 @@ test("対象期間の始まりを含む月は欠けた月の印を付ける（�
   assert.match(partial.markdown, /^partial_since: "2026-09-10T00:00:00.000Z"$/m);
   const [whole] = renderGitLogMonths({ ...input, windowStart: "2026-08-31T15:00:00.000Z" });
   assert.equal(whole.partial, false);
+  // 読み取り器の期間は UTC の日の頭から。日本時間の 9/1 9:00 からなら、9/1 0:00〜8:59 が欠けている。
+  const [utcStart] = renderGitLogMonths({ ...input, windowStart: "2026-09-01T00:00:00.000Z" });
+  assert.equal(utcStart.partial, true);
+  // 貯めた物がもっと前から始まっていれば（coverFrom）、欠けていない。
+  const [covered] = renderGitLogMonths({
+    ...input,
+    windowStart: "2026-09-10T00:00:00.000Z",
+    coverFrom: new Map([["github.com/me/app\u0000" + "2026-09", "2026-08-01T00:00:00.000Z"]]),
+  });
+  assert.equal(covered.partial, false);
 });
 
 test("中身は決定的で、入力の順に依らない。同じ名前のリポはフォルダ名を分ける", () => {
@@ -168,6 +178,17 @@ test("中身は決定的で、入力の順に依らない。同じ名前のリ�
   assert.deepEqual(again, once);
   assert.deepEqual([...gitLogFolders(repos).values()], ["app", "app-2"]);
   assert.equal(gitLogFolders([{ id: "x", name: 'a/b:c*"' }]).get("x"), "a_b_c__");
+  // 頭の `.` は外す（隠しフォルダにしない）。
+  assert.equal(gitLogFolders([{ id: "x", name: ".github" }]).get("x"), "github");
+  // 前に決めた割り当ては、後から同じ名前のリポ（識別子が前に来る）を足しても変えない。
+  const kept = gitLogFolders(
+    [repo({ id: "github.com/a/app" }), repo({ id: "github.com/b/app" })],
+    new Map([["github.com/b/app", "app"]]),
+  );
+  assert.deepEqual(Object.fromEntries(kept), {
+    "github.com/b/app": "app",
+    "github.com/a/app": "app-2",
+  });
 });
 
 test("索引はフォルダにある月を、リポごとに新しい順で並べる", () => {
@@ -193,6 +214,15 @@ function tempDirectory() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "tasken-gitlog-"));
 }
 
+/** 書き出し先（同期フォルダの Logs/git）と、端末の貯めの置き場を 1 組作る。 */
+function places() {
+  const base = tempDirectory();
+  return {
+    directory: path.join(base, "root", "Logs", "git"),
+    stateDirectory: path.join(base, "userData", "git-worklog", "export-state"),
+  };
+}
+
 function projection(commits, windowStart = "2026-10-01T00:00:00.000Z", repos = [repo()]) {
   return {
     state: "ready",
@@ -209,10 +239,11 @@ const chosen = (syncExport = true) => ({
 });
 
 test("入れたリポだけを、.md と同じ名前の .docx・索引・台帳にして書き、変わらなければ何も書かない", async () => {
-  const directory = path.join(tempDirectory(), "Logs", "git");
+  const { directory, stateDirectory } = places();
   const input = {
     ...JST,
     directory,
+    stateDirectory,
     projection: projection([commit({ authorDate: "2026-11-02T10:00:00+09:00", body: OPUS })]),
     config: chosen(),
   };
@@ -242,7 +273,7 @@ test("入れたリポだけを、.md と同じ名前の .docx・索引・台帳�
   assert.equal((await writeGitLogExport(input)).written, 0);
 
   // 入れていなければ何も作らない（フォルダも）。
-  const untouched = path.join(tempDirectory(), "Logs", "git");
+  const untouched = places().directory;
   assert.deepEqual(
     await writeGitLogExport({ ...input, directory: untouched, config: chosen(false) }),
     {
@@ -253,29 +284,28 @@ test("入れたリポだけを、.md と同じ名前の .docx・索引・台帳�
   assert.equal(fs.existsSync(untouched), false);
 });
 
-test("履歴は消さない：期間から外れた月は残して索引に並べ、欠けた月は既にあれば上書きしない", async () => {
-  const directory = path.join(tempDirectory(), "Logs", "git");
+test("履歴は消さない：期間から外れた月は残して索引に並べ、狭まった期間でも前に書いたコミットを落とさない", async () => {
+  const { directory, stateDirectory } = places();
+  const write = (commits, windowStart) =>
+    writeGitLogExport({
+      ...JST,
+      directory,
+      stateDirectory,
+      config: chosen(),
+      projection: projection(commits, windowStart),
+    });
   const early = commit({ subject: "9 月の初め", authorDate: "2026-09-02T10:00:00+09:00" });
   const late = commit({ subject: "9 月の終わり", authorDate: "2026-09-25T10:00:00+09:00" });
   const october = commit({ subject: "10 月", authorDate: "2026-10-05T10:00:00+09:00" });
   // 9 月の頭から読めていた回で、9 月と 10 月を書く。
-  await writeGitLogExport({
-    ...JST,
-    directory,
-    config: chosen(),
-    projection: projection([early, late, october], "2026-08-31T15:00:00.000Z"),
-  });
+  await write([early, late, october], "2026-08-31T15:00:00.000Z");
   const september = fs.readFileSync(path.join(directory, "app/2026-09.md"), "utf8");
-  // 期間が 9 月の途中からに狭まった回：9 月は欠けた月なので上書きしない。8 月は射影に無いが消さない。
-  fs.writeFileSync(path.join(directory, "app/2026-08.md"), "前に書いた 8 月\n");
-  const result = await writeGitLogExport({
-    ...JST,
-    directory,
-    config: chosen(),
-    projection: projection([late, october], "2026-09-20T00:00:00.000Z"),
-  });
-  assert.equal(fs.readFileSync(path.join(directory, "app/2026-09.md"), "utf8"), september);
   assert.match(september, /9 月の初め/);
+  assert.doesNotMatch(september, /partial_since/);
+  // 期間が 9 月の途中からに狭まった回：貯めと合わせるので 9 月は変わらない。8 月は射影に無いが消さない。
+  fs.writeFileSync(path.join(directory, "app/2026-08.md"), "前に書いた 8 月\n");
+  const result = await write([late, october], "2026-09-20T00:00:00.000Z");
+  assert.equal(fs.readFileSync(path.join(directory, "app/2026-09.md"), "utf8"), september);
   assert.equal(
     fs.readFileSync(path.join(directory, "app/2026-08.md"), "utf8"),
     "前に書いた 8 月\n",
@@ -286,10 +316,97 @@ test("履歴は消さない：期間から外れた月は残して索引に並�
   assert.equal(result.written, 2);
 });
 
+test("期間が短くて今月が欠けた月のままでも、新しいコミットは毎回足される", async () => {
+  // 以前は「欠けた月はファイルが無いときだけ書く」ので、windowDays を 7 にすると月の初めの後は止まった。
+  const { directory, stateDirectory } = places();
+  const write = (commits, windowStart) =>
+    writeGitLogExport({
+      ...JST,
+      directory,
+      stateDirectory,
+      config: chosen(),
+      projection: projection(commits, windowStart),
+    });
+  const first = commit({ subject: "11/10", authorDate: "2026-11-10T10:00:00+09:00" });
+  const second = commit({ subject: "11/20", authorDate: "2026-11-20T10:00:00+09:00" });
+  await write([first], "2026-11-05T00:00:00.000Z");
+  await write([second], "2026-11-15T00:00:00.000Z");
+  const november = fs.readFileSync(path.join(directory, "app/2026-11.md"), "utf8");
+  assert.match(november, /11\/10/);
+  assert.match(november, /11\/20/);
+  // どこから貯めているかは最初の期間の始まりのまま。
+  assert.match(november, /^partial_since: "2026-11-05T00:00:00.000Z"$/m);
+});
+
+test("貯めが無いのに欠けた月のファイルがあれば（台帳を失った・別の端末が書いた）、中身を減らさない", async () => {
+  const { directory, stateDirectory } = places();
+  fs.mkdirSync(path.join(directory, "app"), { recursive: true });
+  fs.writeFileSync(path.join(directory, "app/2026-09.md"), "前に書いた完全な 9 月\n");
+  await writeGitLogExport({
+    ...JST,
+    directory,
+    stateDirectory,
+    config: chosen(),
+    projection: projection(
+      [commit({ authorDate: "2026-09-25T10:00:00+09:00" })],
+      "2026-09-20T00:00:00.000Z",
+    ),
+  });
+  assert.equal(
+    fs.readFileSync(path.join(directory, "app/2026-09.md"), "utf8"),
+    "前に書いた完全な 9 月\n",
+  );
+});
+
+test("同じ名前のリポを後から足しても、前のリポのフォルダは変わらない", async () => {
+  const { directory, stateDirectory } = places();
+  const a = repo({ id: "github.com/a/app", path: "C:/src/a" });
+  const b = repo({ id: "github.com/b/app", path: "C:/src/b" });
+  const config = (paths) => ({
+    windowDays: null,
+    repos: paths.map((p) => ({
+      path: p,
+      name: null,
+      hostKind: null,
+      baseUrl: null,
+      syncExport: true,
+    })),
+  });
+  const fromB = commit({
+    repo: b.id,
+    subject: "b の仕事",
+    authorDate: "2026-11-02T10:00:00+09:00",
+  });
+  const fromA = commit({
+    repo: a.id,
+    subject: "a の仕事",
+    authorDate: "2026-11-03T10:00:00+09:00",
+  });
+  await writeGitLogExport({
+    ...JST,
+    directory,
+    stateDirectory,
+    config: config(["C:/src/b"]),
+    projection: projection([fromB], undefined, [b]),
+  });
+  await writeGitLogExport({
+    ...JST,
+    directory,
+    stateDirectory,
+    config: config(["C:/src/b", "C:/src/a"]),
+    projection: projection([fromA, fromB], undefined, [a, b]),
+  });
+  assert.match(fs.readFileSync(path.join(directory, "app/2026-11.md"), "utf8"), /b の仕事/);
+  assert.match(fs.readFileSync(path.join(directory, "app-2/2026-11.md"), "utf8"), /a の仕事/);
+});
+
 test("書き出しは、ルートが無い・View の書き手でない・入れたリポが無いときは書かずに理由を返す", async () => {
   const root = tempDirectory();
   const run = (target, config = chosen()) =>
-    createGitLogExporter({ target: () => target }).run(projection([commit({})]), config);
+    createGitLogExporter({
+      target: () => target,
+      stateDirectory: path.join(root, "state"),
+    }).run(projection([commit({})]), config);
   assert.equal((await run({ root: "", writer: true })).state, "no-root");
   assert.equal((await run({ root, writer: false })).state, "not-writer");
   assert.equal((await run({ root, writer: true }, chosen(false))).state, "off");

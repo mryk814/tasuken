@@ -366,13 +366,20 @@ test("書き手でない端末は書かない。引き継ぐと書ける", async
   });
   const firstService = new TaskenViewService(options(first));
   const secondService = new TaskenViewService(options(second));
+  // 台帳がまだ無ければ、設定を入れた端末はどちらも書き手（generateOnce と同じ判定）。
+  assert.equal(secondService.activeWriter(), true);
   assert.equal((await firstService.generateNow("test")).status, "written");
   const before = readTree(path.join(root, "View"));
   const refused = await secondService.generateNow("test");
   assert.equal(refused.status, "other-writer");
   assert.deepEqual(readTree(path.join(root, "View")), before);
   assert.equal(secondService.status().writerState, "other");
+  // 相乗りする書き出し（git 作業ログ #854）も、台帳の書き手でない端末では書かない。
+  assert.equal(firstService.activeWriter(), true);
+  assert.equal(secondService.activeWriter(), false);
   const taken = await secondService.takeOver();
+  assert.equal(secondService.activeWriter(), true);
+  assert.equal(firstService.activeWriter(), false);
   // 中身が同じなので射影は書き換わらない。引き継ぎの本体は台帳の書き手が替わること。
   assert.ok(taken.status === "written" || taken.status === "unchanged", taken.status);
   const ledger = readTaskenViewLedger(path.join(root, "View"));

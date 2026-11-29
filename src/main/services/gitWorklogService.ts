@@ -32,6 +32,7 @@ import type {
   GitWorklogTargetRun,
 } from "../../shared/ipc/contracts.ts";
 import {
+  GIT_WORKLOG_DIRECTORY,
   resolveGitWorklogPlacement,
   resolveGitWorklogReader,
   type GitWorklogPlacement,
@@ -768,6 +769,13 @@ export function createDesktopGitWorklogService({
     resolvePlacement: () => placement,
     reader: resolveGitWorklogReader({ isPackaged, resourcesPath, appPath, execPath }),
     log,
-    exporter: exportTarget ? createGitLogExporter({ target: exportTarget, log }) : null,
+    exporter: exportTarget
+      ? createGitLogExporter({
+          target: exportTarget,
+          // 書き出したコミットの貯め（#854）。キャッシュと違い消すと履歴の合わせ先が無くなるので、cache の外に置く。
+          stateDirectory: path.join(userDataPath, GIT_WORKLOG_DIRECTORY, "export-state"),
+          log,
+        })
+      : null,
   });
 }

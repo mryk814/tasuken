@@ -7,6 +7,7 @@
  *   <userData>/git-worklog/repos.json          対象リポの設定（本人が登録する。消すと登録が消える）
  *   <userData>/git-worklog/cache/manifest.json 射影（丸ごと消しても次の更新で作り直す）
  *   <userData>/git-worklog/cache/repos/*.jsonl
+ *   <userData>/git-worklog/export-state/       同期フォルダへ書き出したコミットの貯め（#854。キャッシュではない）
  *
  * 読み取り器は「設定ファイル」と「出力先」を引数で受け取るだけで、置き場を知らない。どこへ書くかは
  * ここの「置き場（target）」だけが決める。View は viewTarget だけを読む。別の出力先（#854 の同期フォルダー等）は

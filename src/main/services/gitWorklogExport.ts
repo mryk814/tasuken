@@ -2,12 +2,16 @@
  * git 作業ログを、同期フォルダの {root}/Logs/git/ へ書き出す（#854）。中身の決まりは
  * shared/gitWorklogExport.ts、ここは「誰が・何を・どう書くか」を持つ。
  *
- * - 書くのは View の書き手の端末だけ（#851 の設定「この端末で View を書く」に相乗りする）。端末ごとの
- *   フォルダを作らず、ドライブを読む AI が読む木を 1 本に保つ。読み取り器の出力先は端末のキャッシュの
- *   ままなので、#835 のレビューの「2 台が同じ出力先を消し合う」は起きない。
+ * - 書くのは View の書き手の端末だけ（#851。設定「この端末で View を書く」が入り、View の台帳の書き手が
+ *   空か自分のとき）。端末ごとのフォルダを作らず、ドライブを読む AI が読む木を 1 本に保つ。読み取り器の
+ *   出力先は端末のキャッシュのままなので、#835 のレビューの「2 台が同じ出力先を消し合う」は起きない。
  * - 書くのは、本人が「同期フォルダにも出す」を入れたリポだけ（既定は出さない。仕事の事情を含む）。
- * - 履歴なので消さない。対象期間から外れた月も、出すのをやめたリポのファイルも残す（本人が消せる）。
- *   対象期間の始まりを含む欠けた月は、まだファイルが無いときだけ書く（前に書いた完全な中身を上書きしない）。
+ * - 履歴なので、中身は増えるだけにする。射影は対象期間（既定 90 日）の分しか持たないので、書き出した
+ *   コミットを端末（プロファイルの下の git-worklog/export-state）に月ごとに貯め、今の射影と合わせて月を
+ *   書く。期間から外れた月・出すのをやめたリポのファイルは消さない（本人が消せる）。貯めた物が無いのに
+ *   ファイルがある欠けた月（台帳を失った・別の端末が書いた）は、前の中身を減らさないよう上書きしない。
+ * - リポのフォルダの割り当ては台帳に残し、変えない（後から同じ名前のリポを足しても、前のリポの月を
+ *   上書きしない）。
  * - 変わったファイルだけを、その場で上書きする（一時ファイル＋rename を使わない。OneDrive が一時ファイルを
  *   掴んで落ちるため。View #850 と同じ）。比べるときは台帳 .tasken-gitlog.json のハッシュと stat を見て、
  *   クラウドにしか無いファイルを読まない。大きさが同じで時刻だけ違うときは読んで比べる。
@@ -20,11 +24,15 @@ import nodeFs from "node:fs";
 import path from "node:path";
 
 import {
+  commitMs,
+  gitLogFolders,
+  gitLogMonthOf,
   renderGitLogIndex,
   renderGitLogMonths,
   type GitWorklogExportClock,
 } from "../../shared/gitWorklogExport.ts";
 import type {
+  GitWorklogCommit,
   GitWorklogConfig,
   GitWorklogExportRun,
   GitWorklogProjection,
@@ -34,6 +42,7 @@ import { gitLogSegments } from "../../shared/taskenRootLayout.mjs";
 
 export const GIT_LOG_LEDGER_FILE = ".tasken-gitlog.json";
 const GIT_LOG_LEDGER_SCHEMA = "tasken-gitlog/v1";
+const STATE_SCHEMA = "tasken-gitlog-state/v1";
 const INDEX_FILE = "index.md";
 const MONTH_FILE = /^\d{4}-\d{2}\.md$/;
 const TRANSIENT_CODES = new Set(["EBUSY", "EPERM", "EACCES", "EAGAIN"]);
@@ -45,14 +54,32 @@ interface LedgerEntry {
   mtimeMs: number;
 }
 
-type Ledger = Record<string, LedgerEntry>;
+interface Ledger {
+  files: Record<string, LedgerEntry>;
+  /** リポの識別子 → フォルダ名。一度決めたら変えない。 */
+  folders: Record<string, string>;
+}
+
+/** 端末に貯める、1 リポ×1 か月の書き出したコミット。 */
+interface MonthState {
+  schema: string;
+  repoId: string;
+  month: string;
+  /** どこから貯めているか（最初に見た対象期間の始まり）。 */
+  coverFrom: string;
+  commits: GitWorklogCommit[];
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function sha256(bytes: Uint8Array): string {
+function sha256(bytes: Uint8Array | string): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /** 場所（パス）が同じ clone かを比べる形（画面の normalizeRepoPath と同じ）。 */
@@ -70,19 +97,65 @@ function readLedger(directory: string, fs: typeof nodeFs): Ledger {
     const parsed: unknown = JSON.parse(
       fs.readFileSync(path.join(directory, GIT_LOG_LEDGER_FILE), "utf8"),
     );
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      (parsed as { schema?: unknown }).schema === GIT_LOG_LEDGER_SCHEMA &&
-      (parsed as { files?: unknown }).files &&
-      typeof (parsed as { files?: unknown }).files === "object"
-    ) {
-      return { ...(parsed as { files: Ledger }).files };
+    if (isRecord(parsed) && parsed.schema === GIT_LOG_LEDGER_SCHEMA) {
+      const files = isRecord(parsed.files) ? (parsed.files as Ledger["files"]) : {};
+      const folders = isRecord(parsed.folders)
+        ? Object.fromEntries(
+            Object.entries(parsed.folders).filter(
+              (entry): entry is [string, string] => typeof entry[1] === "string",
+            ),
+          )
+        : {};
+      return { files: { ...files }, folders };
     }
   } catch {
     // 無い・壊れた台帳は空から始める（中身を比べて、同じなら書かない）。
   }
-  return {};
+  return { files: {}, folders: {} };
+}
+
+function statePath(stateDirectory: string, repoId: string, month: string): string {
+  // 識別子（github.com/me/app）はパスにしない。ハッシュの頭で 1 リポ 1 フォルダ。
+  return path.join(stateDirectory, sha256(repoId).slice(0, 16), `${month}.json`);
+}
+
+function readMonthState(
+  stateDirectory: string,
+  repoId: string,
+  month: string,
+  fs: typeof nodeFs,
+): MonthState | null {
+  try {
+    const parsed: unknown = JSON.parse(
+      fs.readFileSync(statePath(stateDirectory, repoId, month), "utf8"),
+    );
+    if (
+      isRecord(parsed) &&
+      parsed.schema === STATE_SCHEMA &&
+      parsed.repoId === repoId &&
+      parsed.month === month &&
+      typeof parsed.coverFrom === "string" &&
+      Array.isArray(parsed.commits)
+    ) {
+      return parsed as unknown as MonthState;
+    }
+  } catch {
+    // 無い・壊れた貯めは、無いものとして扱う（欠けた月はファイルを減らさない決まりが守る）。
+  }
+  return null;
+}
+
+/** ファイル 1 つをその場で書く。プロファイルの下（同期フォルダの外）なので一時ファイル＋rename を使う。 */
+function writeLocalAtomic(filePath: string, content: string, fs: typeof nodeFs): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const temporary = `${filePath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(temporary, content, "utf8");
+    fs.renameSync(temporary, filePath);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
 }
 
 async function withRetry<T>(operation: () => T, sleep: (ms: number) => Promise<void>): Promise<T> {
@@ -97,8 +170,18 @@ async function withRetry<T>(operation: () => T, sleep: (ms: number) => Promise<v
   }
 }
 
+const earlier = (a: string, b: string): string => {
+  const left = Date.parse(a);
+  const right = Date.parse(b);
+  if (Number.isNaN(left)) return b;
+  if (Number.isNaN(right)) return a;
+  return right < left ? b : a;
+};
+
 export interface WriteGitLogOptions extends GitWorklogExportClock {
   directory: string;
+  /** 書き出したコミットを貯める場所（プロファイルの下。同期フォルダには置かない）。 */
+  stateDirectory: string;
   projection: GitWorklogProjection;
   config: GitWorklogConfig;
   fs?: typeof nodeFs;
@@ -111,6 +194,7 @@ export interface WriteGitLogOptions extends GitWorklogExportClock {
  */
 export async function writeGitLogExport({
   directory,
+  stateDirectory,
   projection,
   config,
   fs = nodeFs,
@@ -119,6 +203,7 @@ export async function writeGitLogExport({
 }: WriteGitLogOptions): Promise<{ written: number; repos: number }> {
   const manifest = projection.manifest;
   if (projection.state !== "ready" || !manifest) return { written: 0, repos: 0 };
+  const clock: GitWorklogExportClock = { utcOffsetMinutes };
   const chosen = new Set(
     config.repos.filter((entry) => entry.syncExport).map((entry) => normalizeRepoPath(entry.path)),
   );
@@ -128,21 +213,70 @@ export async function writeGitLogExport({
   if (repos.length === 0) return { written: 0, repos: 0 };
   fs.mkdirSync(directory, { recursive: true });
 
+  const ledger = readLedger(directory, fs);
+  const before = JSON.stringify(ledger);
+  const folders = gitLogFolders(repos, new Map(Object.entries(ledger.folders)));
+  for (const [repoId, folder] of folders) ledger.folders[repoId] = folder;
+
+  // 今の射影を、リポ×月に分ける。
+  const repoIds = new Set(repos.map((repo) => repo.id));
+  const current = new Map<string, { repoId: string; month: string; commits: GitWorklogCommit[] }>();
+  for (const commit of projection.commits) {
+    if (!repoIds.has(commit.repo)) continue;
+    const month = gitLogMonthOf(commit, clock);
+    if (!month) continue;
+    const key = `${commit.repo}\u0000${month}`;
+    let group = current.get(key);
+    if (!group) {
+      group = { repoId: commit.repo, month, commits: [] };
+      current.set(key, group);
+    }
+    group.commits.push(commit);
+  }
+
+  // 貯めた物と合わせる（同じハッシュは今の射影の方。中身は増えるだけ）。
+  const merged: GitWorklogCommit[] = [];
+  const coverFrom = new Map<string, string>();
+  const knownBefore = new Set<string>();
+  for (const [key, group] of current) {
+    const stored = readMonthState(stateDirectory, group.repoId, group.month, fs);
+    if (stored) knownBefore.add(key);
+    const byHash = new Map((stored?.commits ?? []).map((commit) => [commit.hash, commit]));
+    for (const commit of group.commits) byHash.set(commit.hash, commit);
+    const commits = [...byHash.values()].sort(
+      (a, b) => commitMs(a) - commitMs(b) || (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0),
+    );
+    const from = stored ? earlier(stored.coverFrom, manifest.windowStart) : manifest.windowStart;
+    coverFrom.set(key, from);
+    merged.push(...commits);
+    const next: MonthState = {
+      schema: STATE_SCHEMA,
+      repoId: group.repoId,
+      month: group.month,
+      coverFrom: from,
+      commits,
+    };
+    const content = JSON.stringify(next) + "\n";
+    if (!stored || JSON.stringify(stored) + "\n" !== content) {
+      writeLocalAtomic(statePath(stateDirectory, group.repoId, group.month), content, fs);
+    }
+  }
+
   const months = renderGitLogMonths({
-    commits: projection.commits,
+    commits: merged,
     repos,
     windowStart: manifest.windowStart,
+    coverFrom,
+    folders,
     knownRepoNames: manifest.repos.map((repo) => repo.name),
     utcOffsetMinutes,
   });
-  const ledger = readLedger(directory, fs);
-  const before = JSON.stringify(ledger);
   let written = 0;
 
   const writeIfChanged = async (relative: string, bytes: Uint8Array): Promise<void> => {
     const target = path.join(directory, ...relative.split("/"));
     const hash = sha256(bytes);
-    const known = ledger[relative];
+    const known = ledger.files[relative];
     // 無い（初めて書く）ときは null。statSync の throwIfNoEntry: false で例外にしない。
     const stat = fs.statSync(target, { throwIfNoEntry: false }) ?? null;
     if (stat && stat.size === bytes.byteLength) {
@@ -150,7 +284,7 @@ export async function writeGitLogExport({
       // 時刻だけ違う（OneDrive・exFAT が動かす）・台帳が無い：読んで比べ、同じなら台帳だけ直す。
       try {
         if (sha256(fs.readFileSync(target)) === hash) {
-          ledger[relative] = { sha256: hash, size: stat.size, mtimeMs: stat.mtimeMs };
+          ledger.files[relative] = { sha256: hash, size: stat.size, mtimeMs: stat.mtimeMs };
           return;
         }
       } catch {
@@ -162,14 +296,20 @@ export async function writeGitLogExport({
       fs.writeFileSync(target, bytes);
     }, sleep);
     const after = fs.statSync(target);
-    ledger[relative] = { sha256: hash, size: after.size, mtimeMs: after.mtimeMs };
+    ledger.files[relative] = { sha256: hash, size: after.size, mtimeMs: after.mtimeMs };
     written += 1;
   };
 
   const encoder = new TextEncoder();
   for (const month of months) {
-    // 欠けた月は、前に書いた完全な中身を上書きしない。
-    if (month.partial && fs.existsSync(path.join(directory, ...month.relative.split("/")))) {
+    // 貯めた物が無いのにファイルがある欠けた月は、前の中身（台帳を失う前・別の端末が書いた完全な月）を
+    // 減らさないよう上書きしない。
+    const key = `${month.repoId}\u0000${month.month}`;
+    if (
+      month.partial &&
+      !knownBefore.has(key) &&
+      fs.existsSync(path.join(directory, ...month.relative.split("/")))
+    ) {
       continue;
     }
     await writeIfChanged(month.relative, encoder.encode(month.markdown));
@@ -201,19 +341,32 @@ export async function writeGitLogExport({
   );
 
   if (JSON.stringify(ledger) !== before) {
-    // 台帳だけは一時ファイル＋rename（小さく、壊れると比べ直しが全部読みになる）。
+    // 台帳だけは一時ファイル＋rename（小さく、壊れると比べ直しが全部読みになる）。失敗したら一時ファイルを
+    // 残さない（名前に pid が入るので、残すと起動のたびに同期フォルダに増える）。
     const ledgerPath = path.join(directory, GIT_LOG_LEDGER_FILE);
     const temporary = `${ledgerPath}.${process.pid}.tmp`;
-    const sorted = Object.fromEntries(
-      Object.entries(ledger).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-    );
-    await withRetry(() => {
-      fs.writeFileSync(
-        temporary,
-        JSON.stringify({ schema: GIT_LOG_LEDGER_SCHEMA, files: sorted }, null, 2) + "\n",
-      );
-      fs.renameSync(temporary, ledgerPath);
-    }, sleep);
+    const sortKeys = <T>(record: Record<string, T>): Record<string, T> =>
+      Object.fromEntries(Object.entries(record).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+    try {
+      await withRetry(() => {
+        fs.writeFileSync(
+          temporary,
+          JSON.stringify(
+            {
+              schema: GIT_LOG_LEDGER_SCHEMA,
+              folders: sortKeys(ledger.folders),
+              files: sortKeys(ledger.files),
+            },
+            null,
+            2,
+          ) + "\n",
+        );
+        fs.renameSync(temporary, ledgerPath);
+      }, sleep);
+    } catch (error) {
+      fs.rmSync(temporary, { force: true });
+      throw error;
+    }
   }
   return { written, repos: repos.length };
 }
@@ -221,17 +374,19 @@ export async function writeGitLogExport({
 export interface GitLogExportTarget {
   /** Tasken ルート（設定 artifactDirectory）。空ならルートが無い。 */
   root: string;
-  /** この端末が View の書き手か（#851）。 */
+  /** この端末が今の View の書き手か（#851）。 */
   writer: boolean;
 }
 
 /** git 作業ログの更新の終わりに呼ぶ書き出し。失敗は投げずに結果で返す。 */
 export function createGitLogExporter({
   target,
+  stateDirectory,
   now = () => new Date(),
   log = () => {},
 }: {
   target: () => GitLogExportTarget;
+  stateDirectory: string;
   now?: () => Date;
   log?: (level: "info" | "warn" | "error", message: string) => void;
 }): {
@@ -259,7 +414,12 @@ export function createGitLogExporter({
       if (!directory) return result({ state: "no-root" });
       if (!writer) return result({ state: "not-writer" });
       try {
-        const { written, repos } = await writeGitLogExport({ directory, projection, config });
+        const { written, repos } = await writeGitLogExport({
+          directory,
+          stateDirectory,
+          projection,
+          config,
+        });
         if (written > 0) log("info", `git 作業ログを書き出しました: ${written} ファイル`);
         return result({ state: "ok", written, repos });
       } catch (error) {

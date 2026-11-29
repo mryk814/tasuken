@@ -7,8 +7,8 @@
  * - 参照とコミットは URL で書く。ドライブを読む AI はリポの外から読むので、`#879` だけでは行き先が分からない。
  * - 同じ入力からは同じバイト列になる（生成の時刻を中身に入れない）。書き手は変わったファイルだけを書く。
  * - Markdown が正で、M365 が意味で引けるよう同じ名前の docx を添えるのは書き手（taskenView の docx を使う）。
- * - 対象期間の始まりを含む月は、期間より前のコミットが射影に無いので「欠けた月」として印を付ける。
- *   書き手は欠けた月を、まだファイルが無いときだけ書く（前に書いた、欠けていない内容を消さない）。
+ * - 書き手は、前に書き出したコミットを端末に貯め、今の射影と合わせて月を書く（中身は増えるだけ）。
+ *   どこから貯めているか（coverFrom）が月の頭より後なら「欠けた月」として印を付ける。
  */
 
 import {
@@ -63,12 +63,21 @@ function localParts(ms: number, clock: GitWorklogExportClock): LocalParts {
 }
 
 const monthKeyOf = (parts: LocalParts): string => `${parts.year}-${pad2(parts.month)}`;
+
+/** その月の頭（読む側の時差で 1 日 0:00）の時点。 */
+function monthStartMs(month: string, clock: GitWorklogExportClock): number {
+  const [year, monthNumber] = month.split("-").map(Number);
+  if (clock.utcOffsetMinutes === undefined) return new Date(year, monthNumber - 1, 1).getTime();
+  return Date.UTC(year, monthNumber - 1, 1) - clock.utcOffsetMinutes * MINUTE_MS;
+}
 const dayKeyOf = (parts: LocalParts): string => `${monthKeyOf(parts)}-${pad2(parts.date)}`;
 
 /** フォルダ名 1 段として安全な形（taskenRootLayout の safeFolderSegment と同じ決まり）。 */
 export function gitLogFolderName(value: string): string {
   const cleaned = String(value || "")
     .replace(/[\\/:*?"<>|]/g, "_")
+    // 頭の `.` は外す（`.github` のフォルダは隠しフォルダになり、索引にも載らない）。
+    .replace(/^\.+/, "")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 80);
@@ -77,15 +86,22 @@ export function gitLogFolderName(value: string): string {
 }
 
 /**
- * リポごとのフォルダ名。名前が重なれば（別のリポが同じ名前）、識別子の順で 2 つ目から `-2`・`-3` を付ける。
- * 入力の順に依らないよう、識別子の昇順で決める。
+ * リポごとのフォルダ名。前に決めた割り当て（existing。書き手の台帳に残す）は変えない。後から同じ名前の
+ * リポを足しても、前のリポのフォルダを取り上げない（取り上げると別のリポの月を上書きする）。
+ * 新しいリポは、使われていない名前を識別子の昇順で取り、重なれば `-2`・`-3` を付ける。
  */
 export function gitLogFolders(
   repos: ReadonlyArray<Pick<GitWorklogManifestRepo, "id" | "name">>,
+  existing: ReadonlyMap<string, string> = new Map(),
 ): Map<string, string> {
   const folders = new Map<string, string>();
-  const used = new Set<string>();
+  const used = new Set([...existing.values()].map((name) => name.toLowerCase()));
+  for (const repo of repos) {
+    const kept = existing.get(repo.id);
+    if (kept) folders.set(repo.id, kept);
+  }
   for (const repo of [...repos].sort((a, b) => compareText(a.id, b.id))) {
+    if (folders.has(repo.id)) continue;
     const base = gitLogFolderName(repo.name || repo.id);
     let name = base;
     for (let index = 2; used.has(name.toLowerCase()); index += 1) name = `${base}-${index}`;
@@ -116,7 +132,7 @@ function bodyLines(body: string): string[] {
 }
 
 /** 並べる・月と日に分ける時刻（画面と同じくコミット日時。読み取り器の対象期間もこれで切る）。 */
-function commitMs(commit: GitWorklogCommit): number {
+export function commitMs(commit: Pick<GitWorklogCommit, "commitDate" | "authorDate">): number {
   const committed = Date.parse(commit.commitDate);
   return Number.isNaN(committed) ? Date.parse(commit.authorDate) : committed;
 }
@@ -180,6 +196,15 @@ function renderCommit(
   return lines;
 }
 
+/** コミットが入る月（YYYY-MM。読む側の時差で）。書き手が貯める単位と同じ。 */
+export function gitLogMonthOf(
+  commit: Pick<GitWorklogCommit, "commitDate" | "authorDate">,
+  clock: GitWorklogExportClock = {},
+): string | null {
+  const ms = commitMs(commit);
+  return Number.isNaN(ms) ? null : monthKeyOf(localParts(ms, clock));
+}
+
 export interface GitLogMonthFile {
   /** `{リポのフォルダ}/{YYYY-MM}.md` */
   relative: string;
@@ -195,8 +220,12 @@ export interface RenderGitLogInput extends GitWorklogExportClock {
   commits: readonly GitWorklogCommit[];
   /** 書き出すリポ（本人が「同期フォルダにも出す」を入れたもの）。 */
   repos: readonly GitWorklogManifestRepo[];
-  /** 射影の対象期間の始まり（manifest の windowStart）。 */
+  /** 射影の対象期間の始まり（manifest の windowStart）。coverFrom に無い月は、ここから貯めたとみなす。 */
   windowStart: string;
+  /** 月ごとに、どこから貯めているか（`{リポの識別子}\u0000{YYYY-MM}` → 時点）。書き手が端末に持つ。 */
+  coverFrom?: ReadonlyMap<string, string>;
+  /** 前に決めたフォルダの割り当て（gitLogFolders の existing）。 */
+  folders?: ReadonlyMap<string, string>;
   /** 登録したリポの名前。持ち主を省いた別リポの参照（awai#125）は、これに当たるときだけ URL にする。 */
   knownRepoNames?: Iterable<string>;
 }
@@ -210,12 +239,7 @@ export function renderGitLogMonths(input: RenderGitLogInput): GitLogMonthFile[] 
       name.toLowerCase(),
     ),
   );
-  const folders = gitLogFolders(input.repos);
-  const windowStartMs = Date.parse(input.windowStart);
-  const windowMonth = Number.isNaN(windowStartMs)
-    ? null
-    : monthKeyOf(localParts(windowStartMs, clock));
-  const windowStartsMidMonth = windowMonth !== null && localParts(windowStartMs, clock).date !== 1;
+  const folders = gitLogFolders(input.repos, input.folders);
 
   const groups = new Map<
     string,
@@ -246,7 +270,11 @@ export function renderGitLogMonths(input: RenderGitLogInput): GitLogMonthFile[] 
     items.sort((a, b) => a.ms - b.ms || compareText(a.commit.hash, b.commit.hash));
     const folder = folders.get(repo.id) as string;
     const [year, monthNumber] = month.split("-").map(Number);
-    const partial = windowStartsMidMonth && month === windowMonth;
+    // 日付（1 日かどうか）ではなく時点で比べる。読み取り器の期間は UTC の日の頭から始まるので、
+    // 日本時間では 1 日の 9:00 から。日付で比べると 1 日 0:00〜8:59 の欠けを見落とす。
+    const coverFrom = input.coverFrom?.get(`${repo.id}\u0000${month}`) ?? input.windowStart;
+    const coverFromMs = Date.parse(coverFrom);
+    const partial = !Number.isNaN(coverFromMs) && coverFromMs > monthStartMs(month, clock);
     const last = items[items.length - 1].commit;
     const newest = Number.isNaN(Date.parse(last.commitDate)) ? last.authorDate : last.commitDate;
     const target: WorklogLinkTarget = { ...repo, knownRepos };
@@ -257,7 +285,7 @@ export function renderGitLogMonths(input: RenderGitLogInput): GitLogMonthFile[] 
       ...(repo.remoteUrl ? [`remote: ${yamlText(repo.remoteUrl)}`] : []),
       `commit_count: ${items.length}`,
       `content_updated_at: ${yamlText(newest)}`,
-      ...(partial ? [`partial_since: ${yamlText(input.windowStart)}`] : []),
+      ...(partial ? [`partial_since: ${yamlText(coverFrom)}`] : []),
       "---",
       "",
       `# ${repo.name || repo.id} の作業ログ（${year}年${monthNumber}月）`,
@@ -267,7 +295,7 @@ export function renderGitLogMonths(input: RenderGitLogInput): GitLogMonthFile[] 
     if (partial) {
       lines.push(
         "",
-        `この月は、書き出しを始めた時点の対象期間（${input.windowStart.slice(0, 10)} 以降）のコミットだけを含む。`,
+        `この月は、書き出しを始めた時点の対象期間（${coverFrom.slice(0, 10)} 以降）のコミットだけを含む。`,
       );
     }
     let currentDay = "";
