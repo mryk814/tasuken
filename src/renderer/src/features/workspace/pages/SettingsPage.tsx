@@ -1818,6 +1818,7 @@ export function SettingsPage({
               aiDirectWriteEnabled={aiDirectWriteEnabled}
               viewStatus={viewStatus}
               backupStatus={automaticBackupStatus}
+              otherBusy={syncBusy || automaticBackupBusy}
               onStop={stopConnection}
             />
             <section className="panel settings-form" hidden={activeSection !== "mobile"}>

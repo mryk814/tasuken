@@ -63,7 +63,8 @@ function deviceRows({ sync, peers }, now) {
   if (!sync?.enabled) return [];
   const authority = sync.authority;
   const primaryId = authority?.primaryDeviceId || "";
-  const list = peers && peers.length ? peers : [selfOnly(sync)];
+  const list = [...(peers || [])];
+  if (!list.some((peer) => peer.self)) list.unshift(selfOnly(sync));
   return list.map((peer) => {
     const primary = Boolean(primaryId) && peer.deviceId === primaryId;
     const runtime = deviceRuntimeLabel(peer.runtime);

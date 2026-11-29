@@ -263,3 +263,45 @@ test("AI の作業の書き手ごとに、最後に書いた時刻と件数を�
   );
   assert.ok(summary.every((row) => row.lastAt));
 });
+
+test("行: 自分のフォルダがまだ無くても「この端末」を出し、古い世代の本体には印を付けない", () => {
+  const rows = buildConnectionRows(
+    baseInput({ peers: baseInput().peers.filter((peer) => !peer.self) }),
+  );
+  assert.equal(rows[0].name, "この端末");
+  assert.equal(rows[0].backlog, 2);
+  // superseded（古い写しに戻された指定）の authority は、本体の端末を空で返す。
+  const superseded = buildConnectionRows(
+    baseInput({
+      sync: {
+        ...baseInput().sync,
+        authority: { primary: false, reason: "superseded", primaryDeviceId: "" },
+      },
+    }),
+  );
+  assert.equal(
+    superseded.some((row) => row.primary),
+    false,
+  );
+});
+
+test("端末の一覧: status.json が一度読めなくても、最後に読めた時刻で出す", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tasken-connections-known-"));
+  const shared = path.join(root, "shared");
+  const desktop = new WorkspaceDatabase(path.join(root, "desktop", "research-desk.sqlite"));
+  const nas = new WorkspaceDatabase(path.join(root, "nas", "research-desk.sqlite"));
+  t.after(() => {
+    for (const database of [desktop, nas]) if (database.db.open) database.db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const desktopSync = new SharedFolderSyncService(desktop, () => {}, "", "");
+  const nasSync = new SharedFolderSyncService(nas, () => {}, "", "", { runtime: "headless" });
+  await desktopSync.configure(shared);
+  await nasSync.configure(shared);
+  const before = (await desktopSync.peerDevices()).find((peer) => peer.deviceId === nas.deviceId);
+  assert.ok(before.at);
+  // 置き直しの最中を再現する（status.json が一瞬無い）。
+  fs.rmSync(path.join(shared, "devices", nas.deviceId, "status.json"));
+  const during = (await desktopSync.peerDevices()).find((peer) => peer.deviceId === nas.deviceId);
+  assert.equal(during.at, before.at);
+});

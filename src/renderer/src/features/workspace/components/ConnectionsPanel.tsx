@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { IconAlertTriangle, IconCheck, IconX } from "@tabler/icons-react";
 
 import { workspaceApi } from "../../../services/workspaceApi";
@@ -106,6 +106,7 @@ export function ConnectionsPanel({
   aiDirectWriteEnabled,
   viewStatus,
   backupStatus,
+  otherBusy,
   onStop,
 }: {
   hidden: boolean;
@@ -114,6 +115,8 @@ export function ConnectionsPanel({
   aiDirectWriteEnabled: boolean;
   viewStatus: TaskenViewStatus | null;
   backupStatus: AutomaticSnapshotBackupStatus | null;
+  /** ほかの節で同期・控えを操作している最中。止めた操作が後から黙って打ち消されないよう待たせる。 */
+  otherBusy: boolean;
   /** すでにある切り替えで止める。確かめる問いと結果の知らせは呼ばれた側が出す。 */
   onStop: (action: ConnectionStopAction, target: string, name: string) => Promise<void>;
 }) {
@@ -127,7 +130,7 @@ export function ConnectionsPanel({
   const [actionError, setActionError] = useState("");
   const [busyRow, setBusyRow] = useState("");
 
-  const reload = useCallback(async () => {
+  const reloadOnce = useCallback(async () => {
     // 1 つが読めなくても、読めた分の行は出す。
     const [nextSnapshot, nextGitWorklog, time, lastDate] = await Promise.allSettled([
       workspaceApi.connectionsSnapshot(),
@@ -155,6 +158,27 @@ export function ConnectionsPanel({
     }
     setNow(Date.now());
   }, []);
+
+  // 同期フォルダが遅い（落ちた NAS・遅い SMB）と 1 回の読み取りが 30 秒を超えうる。
+  // 前の回が終わる前に次を出さない（読み取りを重ねず、古い結果で新しい結果を上書きしない）。
+  // 走っている間に頼まれた分（止めた直後など）は、終わった後にもう 1 回だけ読む。
+  const reloading = useRef(false);
+  const reloadAgain = useRef(false);
+  const reload = useCallback(async () => {
+    if (reloading.current) {
+      reloadAgain.current = true;
+      return;
+    }
+    reloading.current = true;
+    try {
+      do {
+        reloadAgain.current = false;
+        await reloadOnce();
+      } while (reloadAgain.current);
+    } finally {
+      reloading.current = false;
+    }
+  }, [reloadOnce]);
 
   useEffect(() => {
     if (hidden) return;
@@ -288,7 +312,7 @@ export function ConnectionsPanel({
                       <Button
                         variant="secondary"
                         compact
-                        disabled={row.stop.disabled || Boolean(busyRow)}
+                        disabled={row.stop.disabled || Boolean(busyRow) || otherBusy}
                         title={row.stop.reason || undefined}
                         onClick={() => void stop(row)}
                       >

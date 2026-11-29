@@ -116,7 +116,8 @@ export function syncAuthority({ syncEnabled, designation, deviceId, highestEpoch
   }
   const { primaryDeviceId = "", epoch = 0 } = designation;
   if (epoch < highestEpochSeen) {
-    return { primary: false, reason: "superseded", primaryDeviceId, epoch };
+    // 古い世代の指定先は信じないので出さない（表などで古い本体を本体として見せない）。
+    return { primary: false, reason: "superseded", primaryDeviceId: "", epoch };
   }
   const primary = Boolean(deviceId) && primaryDeviceId === deviceId;
   return { primary, reason: primary ? "designated" : "other", primaryDeviceId, epoch };

@@ -934,10 +934,15 @@ export class SharedFolderSyncService {
       let status = null;
       try {
         const value = await readJson(path.join(devicesRoot, deviceId, DEVICE_STATUS_FILE));
-        if (isDeviceStatus(value, deviceId)) status = value;
+        if (isDeviceStatus(value, deviceId)) {
+          status = value;
+          this.knownStatuses.set(deviceId, value);
+        }
       } catch {
-        // 無い・壊れている端末も、参加している端末として出す（最後に来た時刻は分からない）。
+        // 置き直しの最中・同期ソフトが掴んでいる間は読めない。最後に読めた値で補う
+        // （一度読めないだけで本体を「停止」に見せない）。無ければ時刻の分からない端末として出す。
       }
+      status ??= this.knownStatuses.get(deviceId) ?? null;
       const self = deviceId === this.repository.deviceId;
       rows.push({
         deviceId,

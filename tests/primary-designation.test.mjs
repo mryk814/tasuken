@@ -52,6 +52,7 @@ test("判定: 同期フォルダの指定と自分の端末 ID だけで決ま�
   });
   assert.equal(superseded.primary, false);
   assert.equal(superseded.reason, "superseded");
+  assert.equal(superseded.primaryDeviceId, "", "古い世代の指定先は出さない");
 });
 
 function createDevices({ secondRole = "replica" } = {}) {
