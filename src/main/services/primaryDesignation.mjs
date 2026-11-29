@@ -135,12 +135,14 @@ export function syncConfirmationUpperBound(history, epoch) {
  */
 export async function writePrimaryDesignation(
   directory,
-  { workspaceId, primaryDeviceId, epoch, handoverSeq = 0 },
+  { workspaceId, primaryDeviceId, epoch, handoverSeq },
 ) {
   if (typeof primaryDeviceId !== "string" || !primaryDeviceId) {
     throw new Error("本体にする端末を指定してください。");
   }
   if (!isPositiveInteger(epoch)) throw new Error("本体の指定の世代番号が不正です。");
+  // 世代 2 からは引き継ぎの連番を必ず書く（書き忘れると前の世代の確定が黙って全部外れる）。
+  if (handoverSeq === undefined && epoch === 1) handoverSeq = 0;
   if (!Number.isSafeInteger(handoverSeq) || handoverSeq < 0) {
     throw new Error("本体の指定の引き継ぎの連番が不正です。");
   }

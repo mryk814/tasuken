@@ -154,6 +154,8 @@ test("本体を引っ越した後、オフラインだった旧本体は戻っ�
       workspaceId: world.first.database.workspaceId,
       primaryDeviceId: world.second.database.deviceId,
       epoch: 2,
+      // 前の世代の確定は引き継がない（この試験は連番を見ない・振り直しでよい）。
+      handoverSeq: 0,
     });
     await world.second.service.syncNow();
     assert.equal(world.second.service.authority().primary, true);
@@ -269,6 +271,8 @@ test("manifest だけ消えたフォルダに残る前の指定は上書きせ�
       workspaceId,
       primaryDeviceId: "device-elsewhere",
       epoch: 3,
+      // 前の世代の確定は引き継がない（この試験は連番を見ない・振り直しでよい）。
+      handoverSeq: 0,
     });
     await world.first.service.configure(world.shared);
     assert.equal(world.first.service.status().state, "idle");

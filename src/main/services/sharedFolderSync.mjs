@@ -1024,11 +1024,20 @@ export class SharedFolderSyncService {
       await this.readConfirmations(directory, authority, history, problems, waiting);
       if (authority.primary) {
         await this.backfillPeerOps(directory);
-        this.repository.confirmPendingSyncOps({
-          epoch: authority.epoch,
-          primaryDeviceId: this.repository.deviceId,
-          startAfter: authority.handoverSeq,
-        });
+        // 前の世代の範囲を途切れずに知るまでは振らない。前の本体の知らせが同期ソフトで遅れている
+        // 間に振ると、同じ差分に前の世代の有効な連番と別の連番を付けてしまう（全員が食い違う）。
+        const gap = this.previousRangeGap(history);
+        if (gap) {
+          waiting.push(
+            `本体として振る前に、前の世代 ${gap.epoch} の確定（連番 ${gap.from}〜${gap.to}）の到着を待っています。`,
+          );
+        } else {
+          this.repository.confirmPendingSyncOps({
+            epoch: authority.epoch,
+            primaryDeviceId: this.repository.deviceId,
+            startAfter: authority.handoverSeq,
+          });
+        }
         await this.publishConfirmations(directory);
       }
     } catch (error) {
@@ -1154,6 +1163,22 @@ export class SharedFolderSyncService {
       progressed = true;
     }
     return progressed;
+  }
+
+  /**
+   * 前の世代の範囲のうち、この端末が途切れずに知らない所（無ければ null）。世代 e の範囲は
+   * （e の startAfter, 次の世代の startAfter］で、引き継ぎ（#843）はその上端を、新しい本体が
+   * 途切れずに知っている所にする決まり。
+   */
+  previousRangeGap(history) {
+    for (let index = 0; index + 1 < history.length; index += 1) {
+      const start = history[index].startAfter;
+      const end = history[index + 1].startAfter;
+      if (end <= start) continue;
+      const known = this.repository.syncContiguousConfirmedSeq(start);
+      if (known < end) return { epoch: history[index].epoch, from: known + 1, to: end };
+    }
+    return null;
   }
 
   markConfirmationsRead(item, name) {

@@ -105,6 +105,8 @@ for (const primaryRuntime of SYNC_RUNTIMES) {
         workspaceId: primary.database.workspaceId,
         primaryDeviceId: other.database.deviceId,
         epoch: 2,
+        // 前の世代の確定は引き継がない（この試験は連番を見ない・振り直しでよい）。
+        handoverSeq: 0,
       });
       await primary.service.syncNow();
       await other.service.syncNow();

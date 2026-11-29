@@ -257,6 +257,8 @@ test("本体でなくなった端末は、書き出していない連番を外�
     workspaceId: primary.database.workspaceId,
     primaryDeviceId: other.database.deviceId,
     epoch: 2,
+    // 前の世代の確定は引き継がない（この試験は連番を見ない・振り直しでよい）。
+    handoverSeq: 0,
   });
   await other.service.syncNow();
   await primary.service.syncNow();
@@ -332,6 +334,8 @@ test("本体が前の版の間に取り込んで台帳に無い差分も、作�
     workspaceId: primary.database.workspaceId,
     primaryDeviceId: primary.database.deviceId,
     epoch: 2,
+    // 前の世代の確定は引き継がない（この試験は連番を見ない・振り直しでよい）。
+    handoverSeq: 0,
   });
   await primary.service.syncNow();
   await other.service.syncNow();
@@ -467,4 +471,43 @@ test("前の本体のフォルダが消えた後に参加した端末も、今�
   await late.service.syncNow();
   assert.deepEqual(ledgerSeqs(late.database, ["o2"]), ledgerSeqs(other.database, ["o2"]));
   assert.equal(late.service.status().confirmationWaiting, "");
+});
+
+test("新しい本体は、前の本体の知らせが届いて引き継ぎの連番まで知るまで振らず、届いた後にそろえて振る", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  const reader = world.open("reader");
+  for (const device of [primary, other, reader]) await device.service.configure(world.shared);
+  primary.database.save("task", task("x", "前の本体が振った"));
+  await primary.service.syncNow();
+  await reader.service.syncNow();
+  const handoverSeq = maxSeq(primary.database);
+  // 前の本体の知らせが、同期ソフトの遅れで新しい本体にまだ届いていない。
+  const directory = path.join(world.shared, "devices", primary.database.deviceId, "confirmations");
+  const held = path.join(world.root, "held-confirmations");
+  fs.renameSync(directory, held);
+  await writePrimaryDesignation(world.shared, {
+    workspaceId: primary.database.workspaceId,
+    primaryDeviceId: other.database.deviceId,
+    epoch: 2,
+    handoverSeq,
+  });
+  other.database.save("task", task("y", "新しい本体で書いた"));
+  await other.service.syncNow();
+  assert.match(other.service.status().confirmationWaiting, /前の世代 1/);
+  const xOp = other.database.db
+    .prepare("SELECT op_id, seq FROM sync_op_ledger WHERE entity_id = 'x'")
+    .get();
+  assert.equal(xOp.seq, null, "前の世代の連番を知るまで振らない");
+  fs.renameSync(held, directory);
+  for (const device of [other, reader, primary, other, reader]) await device.service.syncNow();
+  const ids = ["x", "y"];
+  assert.deepEqual(ledgerSeqs(other.database, ids), ledgerSeqs(primary.database, ids));
+  assert.deepEqual(ledgerSeqs(reader.database, ids), ledgerSeqs(primary.database, ids));
+  assert.ok(ledgerSeqs(reader.database, ids).every((row) => row.seq > 0));
+  for (const device of [primary, other, reader]) {
+    assert.equal(device.service.status().confirmationError, "");
+    assert.equal(device.service.status().confirmationWaiting, "");
+  }
 });
