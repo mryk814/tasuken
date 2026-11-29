@@ -15,8 +15,10 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+import { createGitLogExporter, type GitLogExportTarget } from "./gitWorklogExport.ts";
 import type {
   GitWorklogCommit,
+  GitWorklogExportRun,
   GitWorklogConfig,
   GitWorklogConfigState,
   GitWorklogFullRegeneration,
@@ -146,6 +148,7 @@ export function normalizeGitWorklogConfig(input: unknown): GitWorklogConfig {
       name: optionalText(entry.name),
       hostKind: hostKind as GitWorklogRepoEntry["hostKind"],
       baseUrl,
+      syncExport: entry.syncExport === true,
     };
   });
   return { windowDays, repos };
@@ -161,7 +164,11 @@ export function writeGitWorklogConfig(configPath: string, input: unknown): GitWo
   } catch {
     // 無い・壊れている設定は、新しい設定で置き換える。
   }
-  const next: Record<string, unknown> = { ...previous, repos: config.repos };
+  // 書き出し（#854）は入れたリポにだけ書く（出さないリポの設定を、知らない項目で膨らませない）。
+  const repos = config.repos.map(({ syncExport, ...entry }) =>
+    syncExport ? { ...entry, syncExport: true } : entry,
+  );
+  const next: Record<string, unknown> = { ...previous, repos };
   if (config.windowDays === null) delete next.windowDays;
   else next.windowDays = config.windowDays;
   writeFileAtomic(configPath, JSON.stringify(next, null, 2) + "\n");
@@ -388,6 +395,12 @@ function lastLine(textValue: string): string {
   return textValue.trim().split("\n").pop()?.trim() ?? "";
 }
 
+/** 更新の終わりに、同期フォルダへ書き出す口（#854）。失敗は投げずに結果で返す。 */
+export interface GitWorklogExporter {
+  describe(): { directory: string | null; writer: boolean };
+  run(projection: GitWorklogProjection, config: GitWorklogConfig): Promise<GitWorklogExportRun>;
+}
+
 export interface GitWorklogServiceOptions {
   /** 置き場を決める。更新のたびに呼ぶ（置き場が後から増える・変わることがある）。 */
   resolvePlacement: () => GitWorklogPlacement;
@@ -397,6 +410,7 @@ export interface GitWorklogServiceOptions {
   now?: () => Date;
   timeoutMs?: number;
   log?: (level: LogLevel, message: string) => void;
+  exporter?: GitWorklogExporter | null;
 }
 
 type Listener = (status: GitWorklogStatus) => void;
@@ -413,6 +427,7 @@ export class GitWorklogService {
   private readonly now: () => Date;
   private readonly timeoutMs: number;
   private readonly log: (level: LogLevel, message: string) => void;
+  private readonly exporter: GitWorklogExporter | null;
   private readonly listeners = new Set<Listener>();
   private current: Promise<GitWorklogStatus> | null = null;
   private queued: UpdateRequest | null = null;
@@ -431,6 +446,7 @@ export class GitWorklogService {
     now = () => new Date(),
     timeoutMs = DEFAULT_RUN_TIMEOUT_MS,
     log = () => {},
+    exporter = null,
   }: GitWorklogServiceOptions) {
     this.resolvePlacement = resolvePlacement;
     this.reader = reader;
@@ -438,6 +454,7 @@ export class GitWorklogService {
     this.now = now;
     this.timeoutMs = timeoutMs;
     this.log = log;
+    this.exporter = exporter;
   }
 
   /** 起動時の更新を、少し遅らせて裏で始める。 */
@@ -472,7 +489,17 @@ export class GitWorklogService {
       configPath: placement.configPath,
       viewTarget: { id: placement.viewTarget.id, outDir: placement.viewTarget.outDir },
       lastRun: this.lastRun,
+      exportTarget: this.describeExport(),
     };
+  }
+
+  private describeExport(): GitWorklogStatus["exportTarget"] {
+    if (!this.exporter) return null;
+    try {
+      return this.exporter.describe();
+    } catch {
+      return { directory: null, writer: false };
+    }
   }
 
   /** View が読む射影。更新の最中は、更新の前に読んだ射影をそのまま返す。 */
@@ -561,11 +588,25 @@ export class GitWorklogService {
     }
     // 次に読むときは、作り直した射影をファイルから読む。
     this.snapshot = null;
+    // 作り直した射影から、同期フォルダへ書き出す（#854）。止めた後（終了の途中）は書かない。
+    let exported: GitWorklogExportRun | null = null;
+    if (this.exporter && !this.stopped) {
+      try {
+        const placement = this.resolvePlacement();
+        exported = await this.exporter.run(
+          readGitWorklogProjection(placement.viewTarget.outDir),
+          readGitWorklogConfig(placement.configPath).config,
+        );
+      } catch (error) {
+        this.log("warn", `git 作業ログを書き出せませんでした: ${errorMessage(error)}`);
+      }
+    }
     this.lastRun = {
       reason: request.reason,
       startedAt,
       finishedAt: this.now().toISOString(),
       targets,
+      export: exported,
     };
   }
 
@@ -711,6 +752,7 @@ export function createDesktopGitWorklogService({
   appPath,
   execPath,
   log,
+  exportTarget,
 }: {
   userDataPath: string;
   isPackaged: boolean;
@@ -718,11 +760,14 @@ export function createDesktopGitWorklogService({
   appPath: string;
   execPath: string;
   log?: (level: LogLevel, message: string) => void;
+  /** 同期フォルダへの書き出し（#854）の行き先と、この端末が書くか。省くと書き出さない。 */
+  exportTarget?: () => GitLogExportTarget;
 }): GitWorklogService {
   const placement = resolveGitWorklogPlacement({ userDataPath });
   return new GitWorklogService({
     resolvePlacement: () => placement,
     reader: resolveGitWorklogReader({ isPackaged, resourcesPath, appPath, execPath }),
     log,
+    exporter: exportTarget ? createGitLogExporter({ target: exportTarget, log }) : null,
   });
 }

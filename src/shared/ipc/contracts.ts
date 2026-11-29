@@ -639,6 +639,11 @@ export interface GitWorklogRepoEntry {
   /** unknown はリンクを作らない指定。 */
   hostKind: "github" | "gitlab" | "unknown" | null;
   baseUrl: string | null;
+  /**
+   * 同期フォルダの {root}/Logs/git にも書き出す（#854）。既定は出さない（コミットには仕事の事情がそのまま入る）。
+   * 設定ファイルでは true のときだけ書く。
+   */
+  syncExport: boolean;
 }
 
 export interface GitWorklogConfig {
@@ -752,11 +757,29 @@ export interface GitWorklogTargetRun {
   error: string | null;
 }
 
+/**
+ * 同期フォルダへの書き出し（#854）の 1 回。
+ * off: 出すリポが無い。no-root: Tasken ルートが無い。not-writer: この端末は View の書き手でない。
+ */
+export interface GitWorklogExportRun {
+  state: "off" | "no-root" | "not-writer" | "ok" | "failed";
+  /** {root}/Logs/git。ルートが無ければ null。 */
+  directory: string | null;
+  /** 書いたファイルの数（変わらなかったファイルは数えない）。 */
+  written: number;
+  /** 書き出したリポの数。 */
+  repos: number;
+  error: string | null;
+  finishedAt: string;
+}
+
 export interface GitWorklogRun {
   reason: string;
   startedAt: string;
   finishedAt: string;
   targets: GitWorklogTargetRun[];
+  /** 同期フォルダへの書き出し。書き出しを持たない組み立て（試験など）では null。 */
+  export: GitWorklogExportRun | null;
 }
 
 export interface GitWorklogStatus {
@@ -767,6 +790,8 @@ export interface GitWorklogStatus {
   /** View が読む置き場。 */
   viewTarget: { id: string; outDir: string };
   lastRun: GitWorklogRun | null;
+  /** 同期フォルダへの書き出しの行き先と、この端末が書くか（View の書き手か）。書き出しを持たなければ null。 */
+  exportTarget: { directory: string | null; writer: boolean } | null;
 }
 
 /** Settings の保存先の節に出す、ルート 1 つと、ルートの外にある場所の一覧（#809）。 */

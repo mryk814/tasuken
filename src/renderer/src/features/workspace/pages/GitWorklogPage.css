@@ -675,6 +675,26 @@
   flex-shrink: 0;
   color: var(--color-warning);
 }
+.git-log-repo-entry-export {
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+.git-log-export-status {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+.git-log-export-status > svg {
+  flex-shrink: 0;
+  align-self: center;
+}
+.git-log-export-status.is-error {
+  color: var(--color-danger-strong);
+}
 .git-log-icon-button {
   display: inline-grid;
   place-items: center;

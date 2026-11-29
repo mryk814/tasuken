@@ -1,0 +1,302 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import {
+  gitLogFolders,
+  renderGitLogIndex,
+  renderGitLogMonths,
+} from "../src/shared/gitWorklogExport.ts";
+import {
+  GIT_LOG_LEDGER_FILE,
+  createGitLogExporter,
+  gitLogDirectory,
+  writeGitLogExport,
+} from "../src/main/services/gitWorklogExport.ts";
+
+// 試験は日本時間で読む（動かす PC の場所に結果を左右させない）。
+const JST = { utcOffsetMinutes: 540 };
+const OPUS = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>";
+let serial = 0;
+
+function commit(fields = {}) {
+  serial += 1;
+  return {
+    repo: "github.com/me/app",
+    hash: String(serial).padStart(40, "a"),
+    parents: [],
+    authorDate: "2026-11-27T10:00:00+09:00",
+    authorName: "me",
+    authorEmail: "me@example.com",
+    branchHint: "main",
+    branches: ["main"],
+    hintSource: "default-lineage",
+    decorations: [],
+    subject: "件名",
+    body: "",
+    bodyTruncated: false,
+    isMerge: false,
+    isRevert: false,
+    revertedHash: null,
+    cherryPickedFrom: null,
+    changes: { files: 1, added: 10, deleted: 2, binary: 0 },
+    refs: [],
+    ...fields,
+    // コミット日時は、試験が決めなければ作者日時と同じ（rebase していないコミット）。
+    commitDate: fields.commitDate ?? fields.authorDate ?? "2026-11-27T10:00:00+09:00",
+  };
+}
+
+function repo(fields = {}) {
+  return {
+    id: "github.com/me/app",
+    name: "app",
+    path: "C:/src/app",
+    remoteUrl: "https://github.com/me/app.git",
+    hostKind: "github",
+    baseUrl: "https://github.com/me/app",
+    defaultBranch: "main",
+    status: "ok",
+    error: null,
+    commitCount: 0,
+    ...fields,
+  };
+}
+
+// ---- 中身 ---------------------------------------------------------------------------
+
+test("リポ×月のファイルにし、日を見出し・コミットを小見出しにして古い順に並べる", () => {
+  const files = renderGitLogMonths({
+    ...JST,
+    repos: [repo()],
+    windowStart: "2026-09-01T00:00:00.000Z",
+    commits: [
+      commit({ subject: "新しい", authorDate: "2026-11-28T09:30:00+09:00" }),
+      commit({ subject: "古い", authorDate: "2026-11-27T08:00:00+09:00" }),
+      commit({ subject: "先月", authorDate: "2026-10-31T23:59:00+09:00" }),
+      commit({ subject: "出さないリポ", repo: "github.com/me/other" }),
+    ],
+  });
+  assert.deepEqual(
+    files.map((file) => [file.relative, file.partial]),
+    [
+      ["app/2026-10.md", false],
+      ["app/2026-11.md", false],
+    ],
+  );
+  const november = files[1].markdown;
+  assert.ok(november.indexOf("## 2026-11-27（金）") < november.indexOf("## 2026-11-28（土）"));
+  assert.match(november, /^### 08:00 古い$/m);
+  assert.match(november, /^commit_count: 2$/m);
+  // docx の日時の材料（最も新しいコミット）。生成の時刻は入れない。
+  assert.match(november, /^content_updated_at: "2026-11-28T09:30:00\+09:00"$/m);
+  assert.doesNotMatch(november, /出さないリポ/);
+});
+
+test("1 件に書いた AI・変更量・ブランチ・コミットと参照の URL・本文を載せ、AI の trailer の行は本文から外す", () => {
+  const [file] = renderGitLogMonths({
+    ...JST,
+    repos: [repo()],
+    // 出さないが登録してあるリポ（awai）への参照も URL にする。
+    knownRepoNames: ["app", "awai"],
+    windowStart: "2026-09-01T00:00:00.000Z",
+    commits: [
+      commit({
+        hash: "b".repeat(40),
+        subject: "画面を直す (#879)",
+        body: `なぜ直すか（awai#125 の続き）\n# Conflicts:\n- 箇条\n\n${OPUS}`,
+        refs: [{ kind: "number", raw: "#879", id: 879 }],
+        changes: { files: 3, added: 5, deleted: 7, binary: 1 },
+      }),
+    ],
+  });
+  const md = file.markdown;
+  assert.match(md, /^- 書いた AI: Claude Opus 5\.5$/m);
+  assert.match(md, /^- 変更: 3 ファイル（\+5 −7、バイナリ 1）$/m);
+  assert.match(md, /^- ブランチ: main$/m);
+  assert.match(
+    md,
+    new RegExp(`^- コミット: bbbbbbbb（https://github.com/me/app/commit/${"b".repeat(40)}）$`, "m"),
+  );
+  assert.match(
+    md,
+    /^- 参照: https:\/\/github\.com\/me\/app\/issues\/879 https:\/\/github\.com\/me\/awai\/issues\/125$/m,
+  );
+  // 本文の行頭の # は見出しに読まれないよう全角にする。箇条書きは残す。
+  assert.match(md, /^＃ Conflicts:$/m);
+  assert.match(md, /^- 箇条$/m);
+  assert.doesNotMatch(md, /Co-Authored-By/);
+  // trailer が無ければ「記録なし」。
+  const [plain] = renderGitLogMonths({
+    ...JST,
+    repos: [repo()],
+    windowStart: "2026-09-01T00:00:00.000Z",
+    commits: [commit({})],
+  });
+  assert.match(plain.markdown, /^- 書いた AI: 記録なし$/m);
+});
+
+test("対象期間の始まりを含む月は欠けた月の印を付ける（月の頭から始まれば付けない）", () => {
+  const input = {
+    ...JST,
+    repos: [repo()],
+    commits: [commit({ authorDate: "2026-09-20T10:00:00+09:00" })],
+  };
+  const [partial] = renderGitLogMonths({ ...input, windowStart: "2026-09-10T00:00:00.000Z" });
+  assert.equal(partial.partial, true);
+  assert.match(partial.markdown, /^partial_since: "2026-09-10T00:00:00.000Z"$/m);
+  const [whole] = renderGitLogMonths({ ...input, windowStart: "2026-08-31T15:00:00.000Z" });
+  assert.equal(whole.partial, false);
+});
+
+test("中身は決定的で、入力の順に依らない。同じ名前のリポはフォルダ名を分ける", () => {
+  const commits = [
+    commit({ authorDate: "2026-11-01T10:00:00+09:00" }),
+    commit({ authorDate: "2026-11-01T10:00:00+09:00" }),
+    commit({ authorDate: "2026-11-03T10:00:00+09:00", repo: "gitlab.example.com/x/app" }),
+  ];
+  const repos = [repo(), repo({ id: "gitlab.example.com/x/app", name: "app" })];
+  const once = renderGitLogMonths({ ...JST, repos, commits, windowStart: "2026-10-01" });
+  const again = renderGitLogMonths({
+    ...JST,
+    repos: [...repos].reverse(),
+    commits: [...commits].reverse(),
+    windowStart: "2026-10-01",
+  });
+  assert.deepEqual(again, once);
+  assert.deepEqual([...gitLogFolders(repos).values()], ["app", "app-2"]);
+  assert.equal(gitLogFolders([{ id: "x", name: 'a/b:c*"' }]).get("x"), "a_b_c__");
+});
+
+test("索引はフォルダにある月を、リポごとに新しい順で並べる", () => {
+  const index = renderGitLogIndex(
+    [
+      { folder: "tasuken", months: ["2026-10", "2026-11"] },
+      { folder: "awai", months: ["2026-11"] },
+      { folder: "empty", months: [] },
+    ],
+    "2026-11-29T10:00:00+09:00",
+  );
+  assert.ok(index.indexOf("## awai") < index.indexOf("## tasuken"));
+  assert.ok(
+    index.indexOf("- 2026-11（tasuken/2026-11.md）") <
+      index.indexOf("- 2026-10（tasuken/2026-10.md）"),
+  );
+  assert.doesNotMatch(index, /## empty/);
+});
+
+// ---- 書き出し -------------------------------------------------------------------------
+
+function tempDirectory() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "tasken-gitlog-"));
+}
+
+function projection(commits, windowStart = "2026-10-01T00:00:00.000Z", repos = [repo()]) {
+  return {
+    state: "ready",
+    updating: false,
+    manifest: { schemaVersion: 1, generatedAt: "", windowStart, repos, duplicates: [] },
+    commits,
+    skippedLines: 0,
+  };
+}
+
+const chosen = (syncExport = true) => ({
+  windowDays: null,
+  repos: [{ path: "c:\\src\\app\\", name: null, hostKind: null, baseUrl: null, syncExport }],
+});
+
+test("入れたリポだけを、.md と同じ名前の .docx・索引・台帳にして書き、変わらなければ何も書かない", async () => {
+  const directory = path.join(tempDirectory(), "Logs", "git");
+  const input = {
+    ...JST,
+    directory,
+    projection: projection([commit({ authorDate: "2026-11-02T10:00:00+09:00", body: OPUS })]),
+    config: chosen(),
+  };
+  const first = await writeGitLogExport(input);
+  assert.deepEqual(first, { written: 4, repos: 1 });
+  for (const name of [
+    "app/2026-11.md",
+    "app/2026-11.docx",
+    "index.md",
+    "index.docx",
+    GIT_LOG_LEDGER_FILE,
+  ]) {
+    assert.ok(fs.existsSync(path.join(directory, name)), name);
+  }
+  // docx は zip（PK）。
+  assert.equal(
+    fs.readFileSync(path.join(directory, "app/2026-11.docx")).subarray(0, 2).toString(),
+    "PK",
+  );
+  const mtime = fs.statSync(path.join(directory, "app/2026-11.md")).mtimeMs;
+  assert.deepEqual(await writeGitLogExport(input), { written: 0, repos: 1 });
+  assert.equal(fs.statSync(path.join(directory, "app/2026-11.md")).mtimeMs, mtime);
+
+  // 時刻だけ動いた（OneDrive・exFAT）ときは、読んで同じなら書かない。
+  const later = new Date(Date.now() + 60_000);
+  fs.utimesSync(path.join(directory, "app/2026-11.md"), later, later);
+  assert.equal((await writeGitLogExport(input)).written, 0);
+
+  // 入れていなければ何も作らない（フォルダも）。
+  const untouched = path.join(tempDirectory(), "Logs", "git");
+  assert.deepEqual(
+    await writeGitLogExport({ ...input, directory: untouched, config: chosen(false) }),
+    {
+      written: 0,
+      repos: 0,
+    },
+  );
+  assert.equal(fs.existsSync(untouched), false);
+});
+
+test("履歴は消さない：期間から外れた月は残して索引に並べ、欠けた月は既にあれば上書きしない", async () => {
+  const directory = path.join(tempDirectory(), "Logs", "git");
+  const early = commit({ subject: "9 月の初め", authorDate: "2026-09-02T10:00:00+09:00" });
+  const late = commit({ subject: "9 月の終わり", authorDate: "2026-09-25T10:00:00+09:00" });
+  const october = commit({ subject: "10 月", authorDate: "2026-10-05T10:00:00+09:00" });
+  // 9 月の頭から読めていた回で、9 月と 10 月を書く。
+  await writeGitLogExport({
+    ...JST,
+    directory,
+    config: chosen(),
+    projection: projection([early, late, october], "2026-08-31T15:00:00.000Z"),
+  });
+  const september = fs.readFileSync(path.join(directory, "app/2026-09.md"), "utf8");
+  // 期間が 9 月の途中からに狭まった回：9 月は欠けた月なので上書きしない。8 月は射影に無いが消さない。
+  fs.writeFileSync(path.join(directory, "app/2026-08.md"), "前に書いた 8 月\n");
+  const result = await writeGitLogExport({
+    ...JST,
+    directory,
+    config: chosen(),
+    projection: projection([late, october], "2026-09-20T00:00:00.000Z"),
+  });
+  assert.equal(fs.readFileSync(path.join(directory, "app/2026-09.md"), "utf8"), september);
+  assert.match(september, /9 月の初め/);
+  assert.equal(
+    fs.readFileSync(path.join(directory, "app/2026-08.md"), "utf8"),
+    "前に書いた 8 月\n",
+  );
+  const index = fs.readFileSync(path.join(directory, "index.md"), "utf8");
+  assert.match(index, /- 2026-08（app\/2026-08\.md）/);
+  // 8 月を足したので索引（.md と .docx）だけが変わる。
+  assert.equal(result.written, 2);
+});
+
+test("書き出しは、ルートが無い・View の書き手でない・入れたリポが無いときは書かずに理由を返す", async () => {
+  const root = tempDirectory();
+  const run = (target, config = chosen()) =>
+    createGitLogExporter({ target: () => target }).run(projection([commit({})]), config);
+  assert.equal((await run({ root: "", writer: true })).state, "no-root");
+  assert.equal((await run({ root, writer: false })).state, "not-writer");
+  assert.equal((await run({ root, writer: true }, chosen(false))).state, "off");
+  assert.equal(fs.existsSync(path.join(root, "Logs")), false);
+  const ok = await run({ root, writer: true });
+  assert.equal(ok.state, "ok");
+  assert.equal(ok.directory, gitLogDirectory(root));
+  assert.equal(ok.directory, path.join(root, "Logs", "git"));
+  assert.ok(ok.written > 0);
+});

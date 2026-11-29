@@ -5,6 +5,7 @@ import {
   IconChevronRight,
   IconClipboardText,
   IconFolderPlus,
+  IconFolderShare,
   IconGitBranch,
   IconRefresh,
   IconSearch,
@@ -17,6 +18,7 @@ import type {
   GitWorklogConfig,
   GitWorklogManifestRepo,
   GitWorklogRepoEntry,
+  GitWorklogStatus,
 } from "../../../../../shared/ipc/contracts";
 import { workspaceApi } from "../../../services/workspaceApi";
 import { useGitWorklogStore } from "../../../stores/gitWorklogStore";
@@ -660,7 +662,20 @@ function RepoEntryRow({
   const [baseUrl, setBaseUrl] = useState(entry.baseUrl ?? "");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [exportSaving, setExportSaving] = useState(false);
   const label = entry.name || manifestRepo?.name || repoFolderName(entry.path);
+
+  // 同期フォルダへの書き出し（#854）は、行から 1 回で入れ外しする。
+  async function toggleExport(next: boolean) {
+    setExportSaving(true);
+    try {
+      await save({ ...entry, syncExport: next });
+    } catch (caught) {
+      setError(errorText(caught));
+    } finally {
+      setExportSaving(false);
+    }
+  }
   const hostLabel =
     manifestRepo?.hostKind === "github"
       ? "GitHub"
@@ -677,6 +692,7 @@ function RepoEntryRow({
         name: name.trim() || null,
         hostKind: (hostKind || null) as GitWorklogRepoEntry["hostKind"],
         baseUrl: baseUrl.trim() || null,
+        syncExport: entry.syncExport,
       });
       setEditing(false);
     } catch (caught) {
@@ -711,6 +727,18 @@ function RepoEntryRow({
         ) : (
           <span className="git-log-repo-entry-state">まだ読んでいません</span>
         )}
+        <label
+          className="toggle git-log-repo-entry-export"
+          title="同期フォルダの Logs/git に、月ごとの .md と .docx を書き出します"
+        >
+          <input
+            type="checkbox"
+            checked={entry.syncExport}
+            disabled={exportSaving}
+            onChange={(event) => void toggleExport(event.target.checked)}
+          />
+          Logs に出す
+        </label>
         <Button
           variant="ghost"
           compact
@@ -729,6 +757,11 @@ function RepoEntryRow({
           <IconX size={15} aria-hidden="true" />
         </button>
       </div>
+      {error && !editing && (
+        <p className="git-log-form-error" role="alert">
+          {error}
+        </p>
+      )}
       {editing && (
         <form
           className="git-log-repo-entry-form"
@@ -783,8 +816,48 @@ function RepoEntryRow({
   );
 }
 
+/** 同期フォルダへの書き出し（#854）の行き先と、この端末が書くか・前回の結果を 1 行で言う。 */
+function ExportStatus({
+  config,
+  status,
+}: {
+  config: GitWorklogConfig;
+  status: GitWorklogStatus | null;
+}) {
+  const target = status?.exportTarget;
+  const chosen = config.repos.filter((entry) => entry.syncExport).length;
+  if (!target || chosen === 0) return null;
+  const last = status?.lastRun?.export;
+  let message: string;
+  let isError = false;
+  if (!target.directory) {
+    message = "書き出すには、設定で Tasken ルート（同期フォルダ）を決めてください。";
+    isError = true;
+  } else if (!target.writer) {
+    message = `この端末は View の書き手ではないので書きません。書き手の端末が ${target.directory} に書きます。`;
+  } else if (last?.state === "failed") {
+    message = `${target.directory} に書き出せませんでした。${last.error ?? ""}`;
+    isError = true;
+  } else {
+    message =
+      `${chosen} 件のリポを ${target.directory} に月ごとに書き出します（.md と M365 向けの .docx）。` +
+      (last?.state === "ok"
+        ? last.written > 0
+          ? `前回は ${last.written} ファイルを書きました。`
+          : "前回から変わったファイルはありません。"
+        : "");
+  }
+  return (
+    <p className={`git-log-export-status${isError ? " is-error" : ""}`} role="status">
+      <IconFolderShare size={14} aria-hidden="true" />
+      <span>{message}</span>
+    </p>
+  );
+}
+
 function RepoPanel({
   config,
+  status,
   manifestRepos,
   duplicates,
   addRepo,
@@ -794,6 +867,7 @@ function RepoPanel({
   setToast,
 }: {
   config: GitWorklogConfig;
+  status: GitWorklogStatus | null;
   manifestRepos: GitWorklogManifestRepo[];
   duplicates: Array<{ id: string; path: string; duplicateOf: string }>;
   addRepo(): void;
@@ -869,6 +943,7 @@ function RepoPanel({
           ))}
         </ul>
       )}
+      <ExportStatus config={config} status={status} />
       <div className="git-log-repos-actions">
         <Button variant={config.repos.length ? "secondary" : "primary"} compact onClick={addRepo}>
           <IconFolderPlus size={15} aria-hidden="true" />
@@ -1056,7 +1131,10 @@ export function GitWorklogPage({ setToast }: PageProps) {
       }
       await writeConfig({
         ...config,
-        repos: [...config.repos, { path: chosenPath, name: null, hostKind: null, baseUrl: null }],
+        repos: [
+          ...config.repos,
+          { path: chosenPath, name: null, hostKind: null, baseUrl: null, syncExport: false },
+        ],
       });
       setReposOpenChoice(true);
     } catch (error) {
@@ -1120,6 +1198,7 @@ export function GitWorklogPage({ setToast }: PageProps) {
       {reposOpen && (
         <RepoPanel
           config={config}
+          status={status}
           manifestRepos={manifestRepos}
           duplicates={projection?.manifest?.duplicates ?? []}
           addRepo={() => void addRepo()}

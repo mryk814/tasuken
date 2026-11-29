@@ -2142,6 +2142,8 @@ async function startDesktopApp(): Promise<void> {
     appPath: app.getAppPath(),
     execPath: process.execPath,
     log: (level, message) => logMain(level, "git-worklog", message),
+    // 同期フォルダの {root}/Logs/git へも書き出す（#854）。書くのは View の書き手の端末だけ。
+    exportTarget: () => ({ root: taskenView.root(), writer: taskenView.writerEnabled() }),
   });
   gitWorklogService = gitWorklog;
   gitWorklog.start();

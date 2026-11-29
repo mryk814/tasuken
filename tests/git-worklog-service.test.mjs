@@ -339,11 +339,25 @@ test("設定の書き込みは本体の制約を確かめ、知らない上位�
     ],
   });
   assert.deepEqual(state.config.repos, [
-    { path: repoPath, name: null, hostKind: "gitlab", baseUrl: "https://git.example.jp/a" },
+    {
+      path: repoPath,
+      name: null,
+      hostKind: "gitlab",
+      baseUrl: "https://git.example.jp/a",
+      syncExport: false,
+    },
   ]);
   const written = JSON.parse(fs.readFileSync(placement.configPath, "utf8"));
   assert.deepEqual(written.scanRoots, ["C:/src"]);
   assert.equal(written.windowDays, 120);
+  // 同期フォルダへの書き出し（#854）は、入れたリポにだけ書く。
+  assert.equal("syncExport" in written.repos[0], false);
+  const exported = writeGitWorklogConfig(placement.configPath, {
+    windowDays: 120,
+    repos: [{ path: repoPath, syncExport: true }],
+  });
+  assert.equal(exported.config.repos[0].syncExport, true);
+  assert.equal(JSON.parse(fs.readFileSync(placement.configPath, "utf8")).repos[0].syncExport, true);
   assert.throws(
     () => writeGitWorklogConfig(placement.configPath, { repos: [{ path: "relative/repo" }] }),
     /絶対パス/,
@@ -361,6 +375,44 @@ test("設定の書き込みは本体の制約を確かめ、知らない上位�
 });
 
 // ---- 更新の段取り -----------------------------------------------------------------
+
+test("更新の終わりに、作り直した射影と今の設定で書き出し（#854）を呼び、結果を状態に出す", async () => {
+  const { placement } = freshProfile();
+  const repoPath = path.join(root, `exported-${serial}`);
+  configure(placement, [{ path: repoPath, syncExport: true }]);
+  const fake = createFakeReader(path.join(root, `fake-${serial}`));
+  fake.releaseAll();
+  const calls = [];
+  const service = new GitWorklogService({
+    resolvePlacement: () => placement,
+    reader: fake.reader,
+    exporter: {
+      describe: () => ({ directory: "T:/sync/Logs/git", writer: true }),
+      async run(projection, config) {
+        calls.push({ state: projection.state, repos: config.repos });
+        return {
+          state: "ok",
+          directory: "T:/sync/Logs/git",
+          written: 3,
+          repos: 1,
+          error: null,
+          finishedAt: "2026-11-29T00:00:00.000Z",
+        };
+      },
+    },
+  });
+  assert.deepEqual(service.status().exportTarget, { directory: "T:/sync/Logs/git", writer: true });
+  const status = await service.update();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].state, "ready");
+  assert.equal(calls[0].repos[0].syncExport, true);
+  assert.equal(status.lastRun.export.state, "ok");
+  assert.equal(status.lastRun.export.written, 3);
+  // 書き出しを持たない組み立てでは null。
+  const plain = new GitWorklogService({ resolvePlacement: () => placement, reader: fake.reader });
+  assert.equal(plain.status().exportTarget, null);
+  assert.equal((await plain.update()).lastRun.export, null);
+});
 
 test("設定が無ければ読み取り器を起こさず、状態に出す", async () => {
   const { placement } = freshProfile();

@@ -10,6 +10,7 @@
  *   Inbox/Artifacts|Notes|Exports/
  *   View/                                  現在形の射影（#802）
  *   Activity/                              日誌
+ *   Logs/git/{リポ}/{YYYY-MM}.md|.docx      git 作業ログの書き出し（#854。View の書き手の端末だけが書く）
  *   Backups/{deviceId}/                    自動の控え（#846。同期の処理の対象外）
  * ```
  *
@@ -28,6 +29,7 @@ export const TASKEN_ROOT_FOLDERS = Object.freeze({
   inbox: "Inbox",
   view: "View",
   activity: "Activity",
+  logs: "Logs",
   backups: "Backups",
 });
 
@@ -70,6 +72,11 @@ export function viewSegments() {
 
 export function activitySegments() {
   return [TASKEN_ROOT_FOLDERS.activity];
+}
+
+/** git 作業ログの書き出し（#854）。View（今の形）とは性質が違う履歴なので、Logs の下に分ける。 */
+export function gitLogSegments() {
+  return [TASKEN_ROOT_FOLDERS.logs, "git"];
 }
 
 export function themesSegments() {
