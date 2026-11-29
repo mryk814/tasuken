@@ -3247,7 +3247,9 @@ export class WorkspaceDatabase {
              json_extract(payload_json, '$.deviceSequence') AS device_sequence,
              json_extract(payload_json, '$.entityType') AS entity_type,
              json_extract(payload_json, '$.entityId') AS entity_id,
-             json_extract(payload_json, '$.createdAt') AS created_at
+             json_extract(payload_json, '$.createdAt') AS created_at,
+             json_extract(payload_json, '$.opId') AS op_id,
+             json_extract(payload_json, '$.baseSeq') AS base_seq
            FROM sync_outbox
            WHERE json_valid(payload_json)
              AND json_extract(payload_json, '$.entityType')
@@ -3281,6 +3283,9 @@ export class WorkspaceDatabase {
           entityType: row.entity_type,
           entityId,
           createdAt: row.created_at,
+          // 差分の目印（#841）。前の版の差分には無い（null は retiredSyncEnvelope が抜く）。
+          opId: row.op_id,
+          baseSeq: row.base_seq,
         });
         rewrite.run(JSON.stringify(envelope), row.change_id);
         outboxRetired += 1;

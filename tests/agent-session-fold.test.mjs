@@ -397,7 +397,9 @@ test("退かせる: 送信済みの差分は行も連番も残し、退かせた
     }
     retired += 1;
     const envelope = JSON.parse(next.payload_json);
-    assert.deepEqual(Object.keys(envelope).sort(), [...RETIRED_ENVELOPE_FIELDS, "retired"].sort());
+    // 封筒の欄のうち、元の差分が持っていた物だけが残る（目印 opId・baseSeq は #841 より前の差分には無い）。
+    const kept = RETIRED_ENVELOPE_FIELDS.filter((field) => original[field] !== undefined);
+    assert.deepEqual(Object.keys(envelope).sort(), [...kept, "retired"].sort());
     for (const field of RETIRED_ENVELOPE_FIELDS)
       assert.deepEqual(envelope[field], original[field], field);
     assert.equal(envelope.retired, true);
