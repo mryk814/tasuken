@@ -248,6 +248,7 @@
 - 再発防止: 固定の秒数の待ちが重さに弱い形は、上の記録と同じく #748（読み込みの完了を待つ形に変える）で直す。記録だけ。
 - 追記（同じ日、束1 の smoke の守りを戻す作業、CPU 90〜96%、別の worktree が全試験を流し続けていた）: 30 秒にしても `sticky memo smoke load timeout` で3回続けて落ち、4回目は手前の `Notes page が見つかりません` で落ちた。読み込みの出来事を一時的に記録して流した回は、`did-navigate` が 3.4 秒、`dom-ready` が 3.5 秒で `did-finish-load` も届き、全部通った。出来事の取りこぼしではなく、重さで読み込みそのものが遅れていると見ている。同じ source のまま流し直すと通る。直しは引き続き #748。
 - 追記（2026-11-18、#748 の実施）: 付箋の待ちを、固定の秒数ではなく `did-finish-load` / `did-fail-load` の完了を待つ形に変えた（失敗の時はコードと説明を持って落ちる）。全体の上限は runner（`scripts/run-electron-smoke.mjs`）の `smokeTimeoutMs`（15分）に一つだけ置いた。検証の結果は下の `markdownImageRendered` の項の追記にまとめた。
+- 追記（2026-11-30、git 作業ログの読み取り器の高速化の `npm run ci`、CPU 91%、別の worktree も `npm run ci` を流していた）: 終了の前の付箋の待ち（`src/main/index.ts` の `completeInitialSmokeViaAppQuit`、`sticky memo quit load timeout`、固定の 30 秒）が、ci の中と smoke だけの流し直しで2回続けて落ち、3回目は runner の全体の上限 15 分で止められた。#748 で完了を待つ形にしたのは起動の途中の付箋で、終了の前の待ちは固定の秒数のまま残っている。変更は `tools/git-worklog/` だけで、build した `out/` には入らない（smoke が動かすのは main と同じコード）。記録だけ。終了の前の待ちも完了を待つ形に揃えるのは別の作業。
 
 ## 2026-11-14 設定の欄の中に置いた対話が崩れ、preload の新しい名前空間と試験の抑止で監査が落ちた
 
