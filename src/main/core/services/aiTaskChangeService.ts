@@ -340,8 +340,24 @@ export class AiTaskChangeService {
       );
   }
 
-  /** 断る変更: 繰り返しの完了（次の回をCoreが作れない）、同期の競合中。 */
+  /**
+   * 断る変更: 前の版でAIに委任したTaskの完了、繰り返しの完了（次の回をCoreが作れない）、同期の競合中。
+   * 委任したTaskは、保存の層の決まり（AI担当のdoneは受け入れ済みだけ）があり、受け入れの流れと担当を
+   * 戻す道は #755 束10a・10b で外した。本人の画面からの完了だけが受け入れとして通る（settleTaskCompletion）。
+   * 保存まで進めて汎用の INVALID_TRANSITION で断るのではなく、本人に頼むことが分かる形で先に断る。
+   */
   private refuse(task: Entity, action: string): void {
+    if (
+      action === "complete" &&
+      task.intended_executor === "ai_agent" &&
+      task.work_state !== "accepted"
+    )
+      throw new CorePublicError(
+        "COMPLETE_IN_DESKTOP",
+        "前の版でAIに委任したTaskは、本人がTasken Desktopの画面で完了します。本人に完了を頼んでください（題や期限などの編集はchange_taskでできます）。",
+        422,
+        { intended_executor: task.intended_executor },
+      );
     if (action === "complete" && task.repeat_rule)
       throw new CorePublicError(
         "COMPLETE_IN_DESKTOP",

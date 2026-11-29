@@ -37,7 +37,7 @@ export function assertHumanAcceptBeforeTaskCompletion(task: Entity): void {
   if (task.intended_executor === "ai_agent" && currentTaskWorkState(task) !== "accepted") {
     throw new ApplicationCommandError(
       "INVALID_TRANSITION",
-      "AIの報告だけではTaskを完了できません。人間がWork Receiptを確認してから完了してください。",
+      "AIの担当になっているTaskは、AIからは完了できません。本人がTasken Desktopの画面で完了してください。",
       { id: task.id },
     );
   }

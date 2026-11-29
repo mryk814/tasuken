@@ -2101,7 +2101,7 @@ export class ApplicationCommandService {
         ) {
           throw new ApplicationCommandError(
             "INVALID_TRANSITION",
-            "Work stateの変更はStart/Report/Accept/Return Commandを使用してください。",
+            "AIの案ではTaskの作業の状態（work_state）を変えられません。AIへの委任の流れは外しました（#755 束10b）。",
             { id: task.id },
           );
         }
