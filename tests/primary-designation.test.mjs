@@ -65,7 +65,7 @@ function createDevices({ secondRole = "replica" } = {}) {
       () => {},
       path.join(deviceRoot, "attachments", "markdown-images"),
       path.join(deviceRoot, "attachments", "capture-images"),
-      index === 1 && secondRole === "replica" ? { role: "replica" } : {},
+      index === 1 && secondRole === "replica" ? { runtime: "headless" } : {},
     );
     return { database, service };
   });

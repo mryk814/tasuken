@@ -16,6 +16,7 @@ import {
   syncAuthority,
   writePrimaryDesignation,
 } from "./primaryDesignation.mjs";
+import { peerSyncRuntimeProfile, syncRuntimeProfile } from "./syncRuntime.mjs";
 
 const MANIFEST_FILE = "tasken-sync.json";
 const DEVICE_DIRECTORY = "devices";
@@ -171,13 +172,15 @@ function isDeviceStatus(value, deviceId) {
     value.format === "tasken-device-status" &&
     value.formatVersion === 1 &&
     value.deviceId === deviceId &&
-    (value.role === "desktop" || value.role === "replica") &&
+    // role は実行形態（desktop / headless）。前の版の replica は、その端末が新しい版に
+    // なって書き直すまで「読めない status」として扱う（差分の連番から遅れを見る側に倒れる）。
+    peerSyncRuntimeProfile(value.role) !== null &&
     Number.isInteger(value.publishedThrough) &&
     value.publishedThrough >= 0 &&
     typeof value.at === "string" &&
     Number.isFinite(Date.parse(value.at)) &&
-    // Desktop は取り込める差分の形を必ず出す。replica が書き込みを断るかの判定に使う。
-    (value.role !== "desktop" ||
+    // 版が遅れうる実行形態（Desktop）は、取り込める差分の形を必ず出す。書き込みを断るかの判定に使う。
+    (!peerSyncRuntimeProfile(value.role).publishesSyncShape ||
       (typeof value.syncShape === "string" && /^[0-9a-f]{64}$/.test(value.syncShape)))
   );
 }
@@ -209,9 +212,9 @@ export class SharedFolderSyncService {
   ) {
     // 試験で時刻を差し替える。
     this.clock = options.now || (() => Date.now());
-    // 他端末のstatus.jsonを読んで鮮度を出すのはNAS replicaだけ。Desktopは自分の分を書くだけで、
-    // 10秒ごとの共有フォルダ(SMB)の読み込みを増やさない。
-    this.role = options.role === "replica" ? "replica" : "desktop";
+    // 実行形態（Desktop / Headless）の性質（#839）。業務の分岐には使わない（権限は authority()）。
+    // 運用の違い（版の上がり方・設定の出どころ・SMB の負荷・案内の文言）だけを性質として読む。
+    this.runtime = syncRuntimeProfile(options.runtime);
     // Workspace を引き継いだ後に呼ぶ（#809 の Tasken ルートの目印の書き換え）。失敗しても参加は止めない。
     this.onWorkspaceAdopted =
       typeof options.onWorkspaceAdopted === "function" ? options.onWorkspaceAdopted : () => {};
@@ -599,7 +602,9 @@ export class SharedFolderSyncService {
       const publishedThrough = await this.publishPending(directory);
       await this.publishDeviceStatus(directory, publishedThrough, passStartedAt);
       // 取り込みが途中で失敗しても鮮度は出せるよう、取り込みとは別に読んでおく。
-      const deviceScan = this.role === "replica" ? await this.scanDevices(directory) : null;
+      const deviceScan = this.runtime.tracksPeerFreshness
+        ? await this.scanDevices(directory)
+        : null;
       const incoming = await this.receiveChanges(directory).finally(() =>
         this.updateFreshness(deviceScan),
       );
@@ -733,9 +738,7 @@ export class SharedFolderSyncService {
         throw codedError(
           "この端末のDBが、共有フォルダに公開済みの状態より古くなっています（古いバックアップへ戻した可能性）。" +
             "続けると連番が重なり、他の端末へ変更が届かなくなるため、公開を止めました。" +
-            (this.role === "replica"
-              ? "止めて、DBを脇へ退け（消さない）、空のnodeとして共有フォルダへ参加し直してください（docs/synology-headless-node.md）。"
-              : "同期を再開するには、空の端末として同期フォルダへ参加し直してください（READMEの「同期している端末で控えから戻した時」）。"),
+            this.runtime.rollbackRecovery,
           SYNC_SEQUENCE_ROLLBACK,
         );
       }
@@ -768,14 +771,14 @@ export class SharedFolderSyncService {
       format: "tasken-device-status",
       formatVersion: 1,
       deviceId: this.repository.deviceId,
-      role: this.role,
+      role: this.runtime.runtime,
       publishedThrough,
       at: new Date(at).toISOString(),
       // この版の Desktop が取り込める AI 作成の差分の形。replica はこれより後に
       // desktop_first の印があると書き込みを断る。replica 自身は取り込む側ではないので付けない。
-      ...(this.role === "desktop" ? { syncShape: currentSyncShape } : {}),
+      ...(this.runtime.publishesSyncShape ? { syncShape: currentSyncShape } : {}),
       // 同期フォルダの引っ越し（段 5）に対応する版の印。引っ越しの検証ゲートが全端末分を見る。
-      ...(this.role === "desktop" ? { capabilities: [SYNC_RELOCATION_CAPABILITY] } : {}),
+      ...(this.runtime.relocatableFromApp ? { capabilities: [SYNC_RELOCATION_CAPABILITY] } : {}),
     };
     try {
       await fs.promises.writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
@@ -857,7 +860,7 @@ export class SharedFolderSyncService {
         continue;
       }
       // replicaが出すstatusは数えない（replicaはDesktopの変更の出どころではない）。
-      if (status.role !== "desktop") continue;
+      if (!peerSyncRuntimeProfile(status.role)?.countedAsDesktopPeer) continue;
       if (cursor >= status.publishedThrough) this.deviceAsOf.set(id, status.at);
       if (Date.parse(status.at) >= horizon || cursor < status.publishedThrough)
         counted.push(status);
@@ -1019,7 +1022,7 @@ export class SharedFolderSyncService {
       } catch {
         // 無い・壊れている端末は「印が無い」として扱う。
       }
-      if (status?.role === "replica") {
+      if (status && !peerSyncRuntimeProfile(status.role)?.relocatableFromApp) {
         blockers.replica.push(deviceId);
         continue;
       }
@@ -1106,7 +1109,7 @@ export class SharedFolderSyncService {
    */
   async relocateSyncFolder(hooks = {}) {
     await this.running?.catch(() => {});
-    if (this.role === "replica") {
+    if (!this.runtime.relocatableFromApp) {
       throw new Error(
         "NAS replica の同期フォルダは TASKEN_SYNC_DIRECTORY で決まるため、ここからは移せません。本人に確認してください。",
       );

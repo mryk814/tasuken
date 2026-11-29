@@ -42,7 +42,7 @@ function createSetup({ secondRole = "desktop" } = {}) {
     () => {},
     path.join(secondRoot, "attachments", "markdown-images"),
     path.join(secondRoot, "attachments", "capture-images"),
-    secondRole === "replica" ? { role: "replica" } : {},
+    secondRole === "replica" ? { runtime: "headless" } : {},
   );
   // 引っ越しを実行する端末（first）だけ Tasken ルートを持つ。
   first.setPreference("artifactDirectory", taskenRoot);

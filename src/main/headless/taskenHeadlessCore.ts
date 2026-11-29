@@ -208,7 +208,7 @@ export async function startTaskenHeadlessCore(
         () => {},
         path.join(userDataPath, "attachments", "markdown-images"),
         path.join(userDataPath, "attachments", "capture-images"),
-        { role: "replica" },
+        { runtime: "headless" },
       );
       if (!(await syncService.readManifest(syncDirectory))) {
         throw new TaskenHeadlessCoreError(

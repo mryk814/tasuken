@@ -42,7 +42,7 @@ function createPair() {
     secondAttachments,
     secondPhotos,
     {
-      role: "replica",
+      runtime: "headless",
     },
   );
   return {
@@ -1662,7 +1662,7 @@ test("status.json を出さない端末に取り込めていない差分があ�
 
 test("replica の status.json は数えない。残った replica の個体が as_of を張り付かせない", async () => {
   const pair = createPair();
-  const other = extraNode(pair, "other-replica", { role: "replica" });
+  const other = extraNode(pair, "other-replica", { runtime: "headless" });
   try {
     pair.firstSync.clock = () => T0;
     pair.secondSync.clock = () => T0 + MINUTE;
@@ -1676,7 +1676,7 @@ test("replica の status.json は数えない。残った replica の個体が a
     await pair.secondSync.syncNow();
     const directory = path.join(pair.shared, "devices", pair.second.deviceId);
     const own = fs.readdirSync(directory).filter((n) => SYNC_PACKET_FILE_PATTERN.test(n));
-    assert.equal(readStatus(pair, pair.second).role, "replica");
+    assert.equal(readStatus(pair, pair.second).role, "headless");
     // other はまだ replica の差分を受け取っていない（status.json は先へ進んでいる）。
     fs.rmSync(path.join(directory, own.sort()[0]));
     await assert.rejects(() => other.sync.syncNow(), /を待っています/);
@@ -1819,7 +1819,7 @@ test("古い写しへ戻したDBは、連番が重なる前に公開と取り込
       pair.firstAttachments,
       pair.firstPhotos,
       {
-        role: "replica",
+        runtime: "headless",
       },
     );
     try {

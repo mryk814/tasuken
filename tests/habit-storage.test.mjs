@@ -261,7 +261,7 @@ test("スマホの記録の source_command_id は、同期の差分・JSON往復
         options,
       );
     await sync(first, "first").configure(shared);
-    await sync(second, "second", { role: "replica" }).configure(shared);
+    await sync(second, "second", { runtime: "headless" }).configure(shared);
     assert.equal(second.get("habit_entry", sent.id)?.source_command_id, "command-offline-1");
     assert.equal(
       second.get("habit_entry", habitEntryId("habit-reading", "2026-09-20", 2))?.future_field,
