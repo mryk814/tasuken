@@ -4104,6 +4104,24 @@ textarea:hover {
   align-items: center;
   gap: var(--space-1);
 }
+/* 本体オフラインの注記（#842）。警告の面にせず、小さく文字色だけで知らせる。 */
+.titlebar-primary-offline {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-right: var(--space-2);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-warning-strong);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+}
+.titlebar-primary-offline-count {
+  color: var(--color-text-secondary);
+}
 .titlebar-command-button kbd {
   color: var(--color-text-tertiary);
   font-size: var(--text-xs);

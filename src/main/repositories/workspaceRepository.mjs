@@ -2811,7 +2811,18 @@ export class WorkspaceDatabase {
     return this.db.transaction(() => {
       const pending = this.db
         .prepare(
-          "SELECT op_id, device_id, device_sequence FROM sync_op_ledger WHERE seq IS NULL ORDER BY rowid",
+          // 競合の候補（#842）：本体の手元で競合として本人の選択を待っている記録への差分は、選ばれる
+          // まで振らない（保留）。選んだ結果は新しい差分として届き、競合が閉じた回に、保留した差分も
+          // その結果の差分も確定する。記録の種類と ID の分からない行（足し込み・知らせで先に入った行）は、
+          // 競合を確かめられないので振る。
+          `SELECT op_id, device_id, device_sequence FROM sync_op_ledger AS ledger
+            WHERE seq IS NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM sync_conflicts AS conflict
+                 WHERE conflict.entity_type = ledger.entity_type
+                   AND conflict.entity_id = ledger.entity_id
+              )
+            ORDER BY rowid`,
         )
         .all();
       if (!pending.length) return [];
@@ -2928,6 +2939,23 @@ export class WorkspaceDatabase {
       }
       return confirmed;
     })();
+  }
+
+  /** 本体の手元で、競合の候補として確定を保留している差分の数（#842）。 */
+  syncHeldForConflictCount() {
+    return Number(
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS count FROM sync_op_ledger AS ledger
+            WHERE seq IS NULL
+              AND EXISTS (
+                SELECT 1 FROM sync_conflicts AS conflict
+                 WHERE conflict.entity_type = ledger.entity_type
+                   AND conflict.entity_id = ledger.entity_id
+              )`,
+        )
+        .get()?.count || 0,
+    );
   }
 
   /** この端末が作った差分のうち、まだ本体の確定が届いていない数。 */

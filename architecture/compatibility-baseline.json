@@ -243,6 +243,7 @@
         "tests/sync-role-axes.test.mjs",
         "tests/connection-rows.test.mjs",
         "tests/sync-op-envelope.test.mjs",
+        "tests/primary-offline-hold.test.mjs",
         "tests/tasken-root.test.mjs",
         "tests/tasken-view.test.mjs",
         "tests/tasken-view-completed.test.mjs",

@@ -19,6 +19,7 @@ import {
   writePrimaryDesignation,
 } from "./primaryDesignation.mjs";
 import { peerSyncRuntimeProfile, syncRuntimeProfile } from "./syncRuntime.mjs";
+import { connectionFreshness } from "../../shared/connectionFreshness.mjs";
 
 const MANIFEST_FILE = "tasken-sync.json";
 const DEVICE_DIRECTORY = "devices";
@@ -302,6 +303,41 @@ export class SharedFolderSyncService {
       : "";
   }
 
+  /**
+   * 本体以外の端末が、本体の status.json だけを読んで最後に来た時刻を覚える（#842）。
+   * 読めない回は前に読めた値を使う（置き直しの一瞬で止まったと見せない）。
+   */
+  async readPrimaryStatus(directory) {
+    const authority = this.authority();
+    if (authority.reason !== "other" || !authority.primaryDeviceId) return;
+    const id = authority.primaryDeviceId;
+    try {
+      const value = await readJson(path.join(directory, DEVICE_DIRECTORY, id, DEVICE_STATUS_FILE));
+      if (isDeviceStatus(value, id)) this.knownStatuses.set(id, value);
+    } catch {
+      // 本体のフォルダがまだ無い・置き直しの最中。前に読めた値で判断する。
+    }
+  }
+
+  /**
+   * 本体が止まっているか（#842）。本体以外の端末が、本体の status.json の時刻を、つなぎ先の 1 枚と
+   * 同じ判定（本体は 30 分で応答なし）で見る。止まっている間も書き込みはふだんどおり受けて手元に
+   * 反映し、差分を溜める。画面は「本体オフライン（未確定 N 件）」を小さく出すだけ。
+   */
+  primaryPresence() {
+    const authority = this.authority();
+    if (authority.reason !== "other" || !authority.primaryDeviceId)
+      return { primaryOffline: false, primaryLastSeenAt: "" };
+    const at = this.knownStatuses.get(authority.primaryDeviceId)?.at ?? null;
+    const freshness = connectionFreshness({
+      kind: "device",
+      primary: true,
+      lastSeenAt: at,
+      now: this.clock(),
+    });
+    return { primaryOffline: freshness.tone !== "ok", primaryLastSeenAt: at ?? "" };
+  }
+
   /** 同期フォルダの本体の指定を読み直し、authority() の元にする。 */
   async refreshDesignation(directory) {
     const designation = await readPrimaryDesignation(directory, this.repository.workspaceId);
@@ -548,6 +584,8 @@ export class SharedFolderSyncService {
       unconfirmedCount: this.repository.syncUnconfirmedCount(),
       confirmationError: this.confirmationError ?? "",
       confirmationWaiting: this.confirmationWaiting ?? "",
+      heldForConflictCount: this.repository.syncHeldForConflictCount(),
+      ...this.primaryPresence(),
       authority: this.authority(),
     };
   }
@@ -607,6 +645,8 @@ export class SharedFolderSyncService {
       }
       // 本体かどうかを、この回の始めに同期フォルダの指定から決め直す（#838）。
       await this.refreshDesignation(directory);
+      // 本体が止まっているか（#842）を知るために、本体の status.json だけを読む（1 ファイル）。
+      await this.readPrimaryStatus(directory);
       designationRead = true;
       this.repository.ensureSyncBaseline();
       const attachments = await syncMarkdownImageAttachments({

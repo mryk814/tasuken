@@ -472,6 +472,12 @@ export interface SharedSyncStatus {
   confirmationError: string;
   /** 前の確定の知らせが届くのを待っている間の説明（同期ソフトが運び終えるまで）。無ければ空。 */
   confirmationWaiting: string;
+  /** 本体として、競合の候補（本人の選択待ちの記録への差分）の確定を保留している数（#842）。 */
+  heldForConflictCount: number;
+  /** 本体が止まっているか（本体以外の端末から、本体の status.json が 30 分来ていない。#842）。 */
+  primaryOffline: boolean;
+  /** 本体の status.json の時刻（最後に来た時刻）。本体でない端末だけ。分からなければ空。 */
+  primaryLastSeenAt: string;
   /** この端末の同期権限（#838）。同期フォルダの本体の指定と自分の端末 ID を、その場で比べた結果。 */
   authority: SyncAuthority;
 }

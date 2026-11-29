@@ -4,6 +4,7 @@ import {
   IconArrowRight,
   IconChevronDown,
   IconBellRinging,
+  IconCloudOff,
   IconKeyboard,
   IconLayoutSidebarLeftCollapse,
   IconLayoutSidebarLeftExpand,
@@ -68,6 +69,11 @@ interface AppTitleBarProps {
     onGoBack: () => void;
     onGoForward: () => void;
   };
+  /**
+   * 本体が止まっている間の小さな注記（#842）。書き込みはふだんどおり受けて手元に入り、差分は
+   * 溜まって、本体が戻れば確定する。ここは数を見せるだけで、押すと設定のつなぎ先を開く。
+   */
+  primaryOfflineNotice?: { unconfirmed: number; onOpen: () => void } | null;
 }
 
 export interface TitleBarLauncherData {
@@ -108,6 +114,7 @@ export function AppTitleBar({
   launcher,
   detached = false,
   routeNavigation,
+  primaryOfflineNotice = null,
 }: AppTitleBarProps) {
   const [openMenu, setOpenMenu] = useState<"view" | "help" | null>(null);
   const controlsRef = useRef<HTMLDivElement | null>(null);
@@ -197,6 +204,20 @@ export function AppTitleBar({
       </div>
       {launcher && <TitleBarLauncher launcher={launcher} />}
       <div className="titlebar-drag-space" />
+      {primaryOfflineNotice && (
+        <button
+          type="button"
+          className="titlebar-primary-offline"
+          onClick={primaryOfflineNotice.onOpen}
+          title="本体が応答していません。書いた物はこの端末に入っていて、本体が戻ると確定します。"
+        >
+          <IconCloudOff size={14} aria-hidden="true" />
+          <span>本体オフライン</span>
+          <span className="titlebar-primary-offline-count">
+            未確定 {primaryOfflineNotice.unconfirmed} 件
+          </span>
+        </button>
+      )}
       <div className="titlebar-controls" ref={controlsRef}>
         <button
           type="button"

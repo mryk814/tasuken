@@ -517,6 +517,32 @@ export function WorkspaceApp() {
 
   // 「控えから戻す」で起動し直した後は、結果（戻した件数・戻す前の控えの場所）が出ている
   // 設定の画面へ戻る。本人が閉じるまで、結果はそこに残る。
+  // 本体が止まっている間の注記（#842）。同期の状態は手元の値を返すだけ（同期フォルダは読まない）
+  // なので、1 分ごとに読み直す。本体が止まっていて、この端末に未確定の差分がある時だけ数を持つ。
+  const [primaryOfflineUnconfirmed, setPrimaryOfflineUnconfirmed] = useState(0);
+  useEffect(() => {
+    if (loadState !== "success") return undefined;
+    let cancelled = false;
+    const refresh = () => {
+      if (document.hidden) return;
+      workspaceApi
+        .sharedSyncStatus()
+        .then((status) => {
+          if (cancelled) return;
+          setPrimaryOfflineUnconfirmed(
+            status.enabled && status.primaryOffline ? status.unconfirmedCount : 0,
+          );
+        })
+        .catch(() => {});
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [loadState]);
+
   useEffect(() => {
     if (loadState !== "success" || restoreOutcomeChecked.current) return;
     restoreOutcomeChecked.current = true;
@@ -2313,6 +2339,16 @@ export function WorkspaceApp() {
 
   const titleBar = (
     <AppTitleBar
+      primaryOfflineNotice={
+        primaryOfflineUnconfirmed > 0 && !detachedNoteId
+          ? {
+              unconfirmed: primaryOfflineUnconfirmed,
+              onOpen: () => {
+                window.location.hash = "settings/connections";
+              },
+            }
+          : null
+      }
       launcher={titleBarLauncher}
       detached={Boolean(detachedNoteId)}
       collapsed={sidebarCollapsed}
