@@ -175,8 +175,8 @@ test("compact schemas retain meaning while SDK validation still returns field pa
   const { tools } = await client.listTools();
   const report = tools.find(({ name }) => name === "tasken.report_work");
   assert.deepEqual(report.inputSchema.properties.status.enum, ["progress", "done", "blocked"]);
-  // 前の版の作業報告の案の欄（委任の作業単位・Taskの版）は、もう受けない。
-  for (const retired of ["work_attempt_id", "expected_version", "executor_label", "executor_kind"])
+  // 前の版の作業報告の案の欄（委任の作業単位・Taskの版）は、もう受けない。executor_label は client_label へ写すので残る。
+  for (const retired of ["work_attempt_id", "expected_version", "executor_kind"])
     assert.equal(report.inputSchema.properties[retired], undefined, retired);
   assert.ok(report.inputSchema.required.includes("status"));
   const base = {
@@ -302,4 +302,67 @@ test("source はデータを読む前に引く。読んでいる間に進んだ 
   });
   const result = await client.callTool({ name: "tasken.search_items", arguments: {} });
   assert.equal(result.structuredContent.source.as_of, "2026-11-01T00:00:00.000Z");
+});
+// 古い手順書のAIが前の版の欄の名前で作業報告を送っても、意味が同じ欄は記録に写す（#755 束10b）。
+// 写す先の無い欄（executor_kind・expected_version・work_attempt_id）は Core へ送らない。
+test("report_work maps earlier report field names onto the agent work record fields", async (t) => {
+  const requests = [];
+  const client = await connect(t, {
+    readOnly: false,
+    coreClient: {
+      recordAgentWork: async (args) => {
+        requests.push(args);
+        return { status: "validated" };
+      },
+    },
+  });
+  const result = await client.callTool({
+    name: "tasken.report_work",
+    arguments: {
+      status: "done",
+      task_id: randomUUID(),
+      idempotency_key: "legacy-fields",
+      caller: "test",
+      client_kind: "codex",
+      summary: "Finished",
+      dry_run: true,
+      changed: ["src/new.ts"],
+      changed_or_created_items: ["src/a.ts", "src/new.ts"],
+      completed_items: ["docs/b.md"],
+      retained_artifacts: ["out/report.html"],
+      external_references: [{ display_label: "PR #1", url: "https://example.test/1" }],
+      verification: ["npm test passed"],
+      remaining_work: ["Write docs"],
+      needed_input: ["Owner decides the name"],
+      model: "gpt-x",
+      executor_label: "Codex CLI",
+      reported_at: "2026-11-29T10:00:00+09:00",
+      executor_kind: "ai_agent",
+      expected_version: 3,
+      work_attempt_id: randomUUID(),
+    },
+  });
+  assert.equal(result.isError, undefined, result.content?.[0]?.text);
+  const sent = requests.at(-1);
+  assert.deepEqual(sent.changed, [
+    "src/new.ts",
+    "src/a.ts",
+    "docs/b.md",
+    "out/report.html",
+    "PR #1",
+  ]);
+  assert.deepEqual(sent.verified, ["npm test passed"]);
+  assert.deepEqual(sent.remaining, ["Write docs", "Owner decides the name"]);
+  assert.equal(sent.model_label, "gpt-x");
+  assert.equal(sent.client_label, "Codex CLI");
+  assert.equal(sent.ended_at, "2026-11-29T01:00:00.000Z");
+  for (const dropped of [
+    "executor_kind",
+    "expected_version",
+    "work_attempt_id",
+    "verification",
+    "remaining_work",
+    "model",
+  ])
+    assert.equal(dropped in sent, false, dropped);
 });
