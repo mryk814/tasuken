@@ -1,0 +1,236 @@
+/* つなぎ先の 1 枚（#840）。値は design-standard/tokens.css から取る。 */
+
+/* 設定の 2 列の格子をまたぎ、入力欄向けの幅の上限も外して、表を 1 枚で見せる。 */
+.settings-grid > .connections-panel {
+  grid-column: 1 / -1;
+  max-width: none;
+}
+
+.connections-error {
+  margin: 0;
+  color: var(--color-danger-strong);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.connections-table {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-md);
+}
+
+/* どの行も同じ列の幅にして、縦にそろえる。 */
+.connections-row {
+  display: grid;
+  grid-template-columns:
+    minmax(0, 2.2fr) minmax(0, 1.4fr) minmax(0, 1.4fr) minmax(0, 0.9fr)
+    minmax(0, 1.6fr);
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-left: 3px solid transparent;
+  font-size: var(--text-sm);
+}
+.connections-row + .connections-row {
+  border-top: 1px solid var(--color-border-subtle);
+}
+.connections-row > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.connections-head {
+  padding-block: var(--space-1);
+  background: var(--color-surface-subtle);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+}
+
+/* 強く目立たせるのは、本体が止まっている行だけ。 */
+.connections-row.is-alarm {
+  border-left-color: var(--color-danger);
+  background: var(--color-danger-bg);
+}
+
+.connections-name {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+/* 種類の札は幅をそろえて、名前の書き出しを縦にそろえる。 */
+.connections-kind {
+  flex: 0 0 3.6em;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+.connections-name-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--space-2);
+  min-width: 0;
+}
+.connections-name-text strong {
+  font-weight: var(--weight-medium);
+}
+.connections-name-text small {
+  flex-basis: 100%;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+}
+.connections-primary {
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-accent-subtle-bd);
+  border-radius: var(--radius-pill);
+  background: var(--color-accent-subtle-bg-strong);
+  color: var(--color-accent-strong);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+
+.connections-can {
+  color: var(--color-text-secondary);
+}
+
+.connections-fresh {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--space-2);
+}
+.connections-fresh time {
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 鮮度の札。正常と中立は静かに、注意は色だけ、異常は色面で出す。 */
+.connections-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+.connections-badge.is-ok {
+  color: var(--color-text-secondary);
+}
+.connections-badge.is-neutral {
+  color: var(--color-text-secondary);
+  font-weight: var(--weight-normal);
+}
+.connections-badge.is-warning {
+  color: var(--color-warning-strong);
+}
+.connections-badge.is-error {
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-danger-bd);
+  border-radius: var(--radius-pill);
+  background: var(--color-danger-bg);
+  color: var(--color-danger-strong);
+}
+.connections-row.is-alarm .connections-badge.is-error {
+  border-color: var(--color-danger-strong);
+  background: var(--color-danger-strong);
+  color: var(--color-surface);
+  font-weight: var(--weight-bold);
+}
+.connections-badge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--color-text-tertiary);
+}
+
+.connections-none {
+  color: var(--color-text-tertiary);
+}
+
+.connections-backlog {
+  font-variant-numeric: tabular-nums;
+}
+.connections-backlog span {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--space-1);
+  color: var(--color-text-secondary);
+}
+.connections-backlog b {
+  font-weight: var(--weight-normal);
+}
+.connections-backlog small {
+  font-size: var(--text-xs);
+}
+.connections-backlog .is-waiting b {
+  color: var(--color-text);
+  font-weight: var(--weight-bold);
+}
+
+.connections-stop {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+}
+.connections-stop .semantic-button {
+  white-space: nowrap;
+}
+.connections-stop small {
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+}
+
+/* 作業領域が狭いときは列をやめて、行ごとに積む。横にはみ出させない。 */
+@container page (max-width: 820px) {
+  .connections-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .connections-head + .connections-row {
+    border-top: 0;
+  }
+  .connections-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "name stop"
+      "fresh backlog"
+      "can can";
+    align-items: start;
+  }
+  .connections-name {
+    grid-area: name;
+  }
+  .connections-can {
+    grid-area: can;
+    font-size: var(--text-xs);
+  }
+  .connections-fresh {
+    grid-area: fresh;
+  }
+  .connections-backlog {
+    grid-area: backlog;
+    justify-self: end;
+  }
+  .connections-stop {
+    grid-area: stop;
+    align-items: flex-end;
+    max-width: 14em;
+    text-align: right;
+  }
+  /* 積んだときは、無い欄の「—」を出さない（どの欄の「—」か分からなくなる）。 */
+  .connections-fresh > .connections-none,
+  .connections-backlog > .connections-none,
+  .connections-stop > .connections-none {
+    display: none;
+  }
+}

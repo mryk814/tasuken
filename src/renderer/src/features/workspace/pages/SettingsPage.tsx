@@ -26,6 +26,7 @@ import { entityTitle } from "../lib/domain";
 import { Button, IntegrationStatus, PageHeader } from "../components/common";
 import { StampLine, UnsentRow } from "../components/OfflineMarks";
 import { RestoreBackupDialog } from "../components/RestoreBackupDialog";
+import { ConnectionsPanel, type ConnectionStopAction } from "../components/ConnectionsPanel";
 import { applyAnimalShown, isAnimalShown } from "../components/Kaeru";
 import {
   DEFAULT_DUE_NOTIFICATION_TIMES,
@@ -87,12 +88,14 @@ interface SettingsPageProps extends PageProps {
   allThemes: Theme[];
 }
 
-type SettingsSectionId = "general" | "appearance" | "storage" | "mobile" | "ai-mcp" | "advanced";
+type SettingsSectionId =
+  "general" | "appearance" | "storage" | "connections" | "mobile" | "ai-mcp" | "advanced";
 
 const SETTINGS_SECTIONS: Array<{ id: SettingsSectionId; label: string; description: string }> = [
   { id: "general", label: "General", description: "基本の使い方" },
   { id: "appearance", label: "Appearance", description: "表示と編集" },
   { id: "storage", label: "Storage & Files", description: "保存と同期" },
+  { id: "connections", label: "Connections", description: "端末・AI・出力先" },
   { id: "mobile", label: "Mobile", description: "Android接続" },
   { id: "ai-mcp", label: "AI & Context", description: "外部Agent連携" },
   { id: "advanced", label: "Advanced", description: "更新と復元" },
@@ -799,6 +802,60 @@ export function SettingsPage({
       );
     } finally {
       setAutomaticBackupBusy(false);
+    }
+  }
+
+  // つなぎ先の 1 枚（#840）から止める。保存してある設定のまま、動かすかどうかだけを変える
+  // （Advanced の入力途中の保存先・世代数は保存しないし、消さない）。
+  async function stopAutomaticBackup() {
+    if (!automaticBackupStatus) return;
+    setAutomaticBackupBusy(true);
+    try {
+      const status = await workspaceApi.configureAutomaticSnapshot({
+        enabled: false,
+        directory:
+          automaticBackupStatus.directorySource === "explicit"
+            ? automaticBackupStatus.directory
+            : "",
+        generations: automaticBackupStatus.generations,
+      });
+      setAutomaticBackupStatus(status);
+      setAutomaticBackupEnabled(status.enabled);
+      setToast("自動バックアップを止めました。これまでの控えは残っています。", "info");
+    } catch (error) {
+      setToast(
+        `自動バックアップを止められませんでした。${error instanceof Error ? error.message : String(error)}`,
+        "danger",
+      );
+    } finally {
+      setAutomaticBackupBusy(false);
+    }
+  }
+
+  // つなぎ先の 1 枚（#840）の「止める」。どれも、ほかの節にすでにある切り替えを呼ぶだけ。
+  async function stopConnection(action: ConnectionStopAction, target: string, name: string) {
+    if (action === "sync-disable") {
+      if (
+        !window.confirm(
+          "この端末の端末間同期を止めます。データと同期フォルダは残り、あとで同じフォルダを選べば再開できます。",
+        )
+      )
+        return;
+      await disableSharedSync();
+    } else if (action === "mobile-revoke") {
+      // 失効の確認は revokeMobileDevice が出す。
+      await revokeMobileDevice(target, name);
+    } else if (action === "view-writer-off") {
+      await changeViewWriter(false);
+    } else if (action === "backup-off") {
+      // 控えはデータを守る側なので、止める前に確かめる。
+      if (
+        !window.confirm(
+          "自動の控えを止めます。これまでの控えは残りますが、止めている間は新しい控えを作りません。",
+        )
+      )
+        return;
+      await stopAutomaticBackup();
     }
   }
 
@@ -1754,6 +1811,15 @@ export function SettingsPage({
                 </div>
               </details>
             </section>
+            <ConnectionsPanel
+              hidden={activeSection !== "connections"}
+              syncStatus={syncStatus}
+              mobileDevices={mobileGateway?.devices || []}
+              aiDirectWriteEnabled={aiDirectWriteEnabled}
+              viewStatus={viewStatus}
+              backupStatus={automaticBackupStatus}
+              onStop={stopConnection}
+            />
             <section className="panel settings-form" hidden={activeSection !== "mobile"}>
               <div className="settings-section-heading">
                 <h2>Android Companion</h2>

@@ -341,6 +341,10 @@ export const workspaceApi = {
   sharedSyncStatus() {
     return desktopApi().sharedSync.status();
   },
+  /** つなぎ先の 1 枚（#840）。同期フォルダを読むので、画面を開いている間だけ呼ぶ。 */
+  connectionsSnapshot() {
+    return desktopApi().connections.snapshot();
+  },
   configureSharedSync(directory: string) {
     return desktopApi().sharedSync.configure(directory);
   },
