@@ -2,6 +2,15 @@
 
 このリポジトリで試して失敗したことと、その直し方・再発防止。ほかのリポジトリでも起きる失敗（PC・シェル・道具の癖）は `~/.codex/FAILURES.md` に書く。
 
+## 2026-11-29 `npm run ci` が「落ちた試験を通した」ように見えたのは、並行する二つの実行が同じログ file に書いていたため（ゲートに穴は無かった）
+
+- しようとしたこと: 2026-11-28、#751 と #844 の実装役（どちらも同じ親セッションの subagent）が、それぞれの worktree で `npm run ci > <親の scratchpad>/ci.log 2>&1; echo "exit=$?" >> <同じ ci.log>` を裏で流し、`^exit=` を待って結果を読んだ。
+- 起きたこと: #751 側が読んだ ci.log には、`tests/architecture-audit.test.mjs` の 3 件の `✖`（新しい試験が `architecture/compatibility-baseline.json` に無い）がありながら、全体の要約は `ℹ fail 0`、後の段も進んで `CI quality gates passed.`、`exit=0` だった。単独で流すとそのファイルは落ちた。「ゲートが落ちた試験を通す」と疑われた。
+- 原因: subagent は親セッションの scratchpad を共有する。#844（`844-root-paths`、17:18:51 開始）と #751（`751-pr4`、17:24:13 開始）が同じ名前の `ci.log` を `>` で開き、それぞれ自分の位置から上書きした。`✖` は #751 の実行、`fail 0`・`CI quality gates passed.`・最初の `exit=0` は #844 の実行のもの。#751 は開始から 5 分半で `exit=0` を読んだが、その要約の `duration_ms` は 470 秒で、自分の実行ではあり得ない。#751 の実行は後で `ℹ fail 3` と `exit=1` を書き足していた（同じファイルの末尾に `exit=0` と `exit=1` が並んで残っている）。
+- 確かめて外したこと（どれもゲートは正しく落ちた）: (1) 新しい未登録の試験を未追跡のまま `npm run test:full`: `ℹ fail 3`・exit 1。(2) 同じ試験を commit して `npm run ci`: test:full の段で `ℹ fail 3`、run-ci も 1 で止まった。(3) architecture-audit は git の状態を読まない（`scripts/architecture-audit/core.mjs` は `readdirSync` でディスク上のファイルを数える）ので、staged・未追跡・commit 済みで結果は変わらない。(4) `✖` は入れ子の出力ではなく、外側の runner の結果の行だった。
+- 直し方: ゲートは直していない（直す穴が無い）。#751 は baseline に足して 18/18 で通した。
+- 再発防止: 記録だけ。ゲートの判定は、自分の実行の終了コード（同じシェルの `$?`）と、自分だけが書くログで行う。並行して流すことがあるログは、worktree 名や時刻を名前に入れて分ける（例: `ci-<worktree>-<時刻>.log`）。親の scratchpad は subagent どうしで共有されるので、決まった名前のファイルは他の実行とぶつかる。仕組みにしていないのは、ぶつかるのが試験やゲートではなく、それを読むエージェントのシェルの書き方だから（リポジトリの中からは止められない）。
+
 ## 2026-11-29 View の書き出しを Promise にした枝を main に載せ直したら、main で増えた呼び手の試験が落ちた（#850）
 
 - しようとしたこと: #850 で `TaskenViewService.generateNow` を Promise を返す形にし（試し直しの待ちで main を止めないため）、呼び手の試験に await を付けた。レビューの後、枝を新しい origin/main に載せ直して `npm run ci` を流した。
