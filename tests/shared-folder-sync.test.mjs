@@ -620,6 +620,81 @@ test("a conflict resolution over an in-progress AI Task from an earlier version 
   }
 });
 
+// #688: 作業中（in_progress）の AI の Task を、前の版の Desktop が自分に戻した差分（担当 self・
+// work_state not_delegated）を、replica が「作業中の再割当」として断ると、同期は同じ差分で止まり
+// 続けた。#755 束10b から新しい版は担当を書かないが、前の版の端末の差分はまだ届く。取り込みで担当の
+// 正規化や拒否を入れ直すと、この試験が落ちる。
+test("an earlier version's packet that takes back an in-progress AI Task is imported without stalling", async () => {
+  const pair = createPair();
+  try {
+    pair.first.save(
+      "task",
+      task("task-delegated", "Delegated", {
+        intended_executor: "ai_agent",
+        work_state: "ready_for_agent",
+      }),
+    );
+    await pair.firstSync.configure(pair.shared);
+    await pair.secondSync.configure(pair.shared);
+
+    // NAS役が作業中にして公開する。
+    pair.second.save("task", {
+      ...pair.second.get("task", "task-delegated"),
+      work_state: "in_progress",
+      work_started_at: "2026-11-11T09:00:00.000Z",
+    });
+    await pair.secondSync.syncNow();
+    const secondPackets = packetFiles(pair, pair.second).map((name) =>
+      JSON.parse(
+        fs.readFileSync(path.join(pair.shared, "devices", pair.second.deviceId, name), "utf8"),
+      ),
+    );
+    const started = secondPackets.filter((packet) => packet.entityId === "task-delegated").at(-1);
+    assert.equal(started.entity.work_state, "in_progress");
+
+    // 前の版の Desktop（first の端末の ID）が、作業中の版を親にして担当を自分に戻した差分を書く。
+    // 新しい版の保存は担当の変更を断るので、差分そのものを共有フォルダへ置く。
+    const firstDirectory = path.join(pair.shared, "devices", pair.first.deviceId);
+    const firstPackets = packetFiles(pair, pair.first).map((name) =>
+      JSON.parse(fs.readFileSync(path.join(firstDirectory, name), "utf8")),
+    );
+    const sequence =
+      firstPackets.reduce((max, packet) => Math.max(max, Number(packet.deviceSequence) || 0), 0) +
+      1;
+    const revisionId = "00000000-0000-4000-8000-000000000688";
+    fs.writeFileSync(
+      path.join(firstDirectory, `${String(sequence).padStart(12, "0")}-${revisionId}.json`),
+      JSON.stringify({
+        ...started,
+        deviceId: pair.first.deviceId,
+        deviceSequence: sequence,
+        changeId: revisionId,
+        revisionId,
+        parentRevisionIds: [started.revisionId],
+        entity: {
+          ...started.entity,
+          intended_executor: "self",
+          work_state: "not_delegated",
+          work_started_at: null,
+          device_id: pair.first.deviceId,
+        },
+      }),
+    );
+
+    await pair.secondSync.syncNow();
+    assert.equal(pair.secondSync.status().lastError, "");
+    assert.equal(pair.secondSync.sourceStatus().state === "blocked", false);
+    assert.equal(pair.second.syncCursor(pair.first.deviceId), sequence);
+    assert.equal(pair.second.syncConflictCount(), 0);
+    const replica = pair.second.get("task", "task-delegated");
+    assert.equal(replica.intended_executor, "self");
+    assert.equal(replica.work_state, "not_delegated");
+    assert.equal(replica.work_started_at ?? null, null);
+  } finally {
+    pair.close();
+  }
+});
+
 test("shared folder sync detects divergent edits and publishes an explicit resolution", async () => {
   const pair = createPair();
   try {
