@@ -470,6 +470,8 @@ export interface SharedSyncStatus {
   unconfirmedCount: number;
   /** 確定の受け渡しを止めている理由（知らせの食い違い・読み書きの失敗）。無ければ空。記録の同期は続く。 */
   confirmationError: string;
+  /** 前の確定の知らせが届くのを待っている間の説明（同期ソフトが運び終えるまで）。無ければ空。 */
+  confirmationWaiting: string;
   /** この端末の同期権限（#838）。同期フォルダの本体の指定と自分の端末 ID を、その場で比べた結果。 */
   authority: SyncAuthority;
 }

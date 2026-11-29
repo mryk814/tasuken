@@ -338,3 +338,133 @@ test("本体が前の版の間に取り込んで台帳に無い差分も、作�
   assert.equal(other.service.status().unconfirmedCount, 0);
   assert.equal(other.service.status().confirmationError, "");
 });
+
+function ledgerSeqs(database, ids) {
+  return database.db
+    .prepare(
+      `SELECT entity_id, seq FROM sync_op_ledger WHERE entity_id IN (${ids.map(() => "?").join(",")}) ORDER BY entity_id`,
+    )
+    .all(...ids);
+}
+
+function maxSeq(database) {
+  return database.syncKnownConfirmedSeq();
+}
+
+test("書き出した後・印を付ける前に落ちてから降格しても、連番に穴をあけず、新しい本体の確定を受け取る", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  await primary.service.configure(world.shared);
+  await other.service.configure(world.shared);
+  other.database.save("task", task("o1", "o1"));
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  // 知らせのファイルは書いたが、書き出し済みの印を付ける前に落ちた状況。
+  primary.database.db.prepare("UPDATE sync_op_ledger SET published_at = NULL").run();
+  await writePrimaryDesignation(world.shared, {
+    workspaceId: primary.database.workspaceId,
+    primaryDeviceId: other.database.deviceId,
+    epoch: 2,
+    handoverSeq: maxSeq(primary.database),
+  });
+  await other.service.syncNow();
+  other.database.save("task", task("o2", "o2"));
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  await primary.service.syncNow();
+  const ids = ["o1", "o2"];
+  assert.deepEqual(ledgerSeqs(primary.database, ids), ledgerSeqs(other.database, ids));
+  assert.ok(ledgerSeqs(primary.database, ids).every((row) => row.seq > 0));
+  assert.equal(primary.service.status().confirmationWaiting, "");
+});
+
+test("降格に気づく前の旧本体が引き継ぎより上に振って書き出した連番は、全端末で無効になってそろう", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  await primary.service.configure(world.shared);
+  await other.service.configure(world.shared);
+  other.database.save("task", task("o1", "o1"));
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  const handoverSeq = maxSeq(primary.database);
+  // 旧本体は、新しい指定を見る前に、さらに振って書き出した。
+  primary.database.save("task", task("p3", "p3"));
+  other.database.save("task", task("o3", "o3"));
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  assert.ok(maxSeq(primary.database) > handoverSeq);
+  await writePrimaryDesignation(world.shared, {
+    workspaceId: primary.database.workspaceId,
+    primaryDeviceId: other.database.deviceId,
+    epoch: 2,
+    handoverSeq,
+  });
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  const ids = ["o1", "o3", "p3"];
+  assert.deepEqual(ledgerSeqs(primary.database, ids), ledgerSeqs(other.database, ids));
+  assert.ok(ledgerSeqs(other.database, ids).every((row) => row.seq > 0));
+  for (const device of [primary, other])
+    assert.equal(device.service.status().confirmationError, "");
+});
+
+test("引き継ぎの連番 0 で世代が進んでも、遅れて届いた前の世代の知らせで止まらない", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  const reader = world.open("reader");
+  for (const device of [primary, other, reader]) await device.service.configure(world.shared);
+  other.database.save("task", task("o1", "o1"));
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  // 前の本体の知らせを reader に届く前に退け、引き継ぎ 0 で other に移す。
+  const directory = path.join(world.shared, "devices", primary.database.deviceId, "confirmations");
+  const held = path.join(world.root, "held-confirmations");
+  fs.renameSync(directory, held);
+  await writePrimaryDesignation(world.shared, {
+    workspaceId: primary.database.workspaceId,
+    primaryDeviceId: other.database.deviceId,
+    epoch: 2,
+    handoverSeq: 0,
+  });
+  await other.service.syncNow();
+  await reader.service.syncNow();
+  fs.renameSync(held, directory);
+  for (const device of [other, reader, primary, reader]) await device.service.syncNow();
+  assert.deepEqual(ledgerSeqs(reader.database, ["o1"]), ledgerSeqs(other.database, ["o1"]));
+  for (const device of [primary, other, reader])
+    assert.equal(device.service.status().confirmationError, "");
+});
+
+test("前の本体のフォルダが消えた後に参加した端末も、今の世代の知らせを待ち続けない", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  await primary.service.configure(world.shared);
+  await other.service.configure(world.shared);
+  other.database.save("task", task("o1", "o1"));
+  await other.service.syncNow();
+  await primary.service.syncNow();
+  await writePrimaryDesignation(world.shared, {
+    workspaceId: primary.database.workspaceId,
+    primaryDeviceId: other.database.deviceId,
+    epoch: 2,
+    handoverSeq: maxSeq(primary.database),
+  });
+  other.database.save("task", task("o2", "o2"));
+  await other.service.syncNow();
+  // 前の本体の確定の知らせだけが消えた（端末のフォルダの片付けなど）。
+  fs.rmSync(path.join(world.shared, "devices", primary.database.deviceId, "confirmations"), {
+    recursive: true,
+    force: true,
+  });
+  const late = world.open("late");
+  await late.service.configure(world.shared);
+  await late.service.syncNow();
+  assert.deepEqual(ledgerSeqs(late.database, ["o2"]), ledgerSeqs(other.database, ["o2"]));
+  assert.equal(late.service.status().confirmationWaiting, "");
+});

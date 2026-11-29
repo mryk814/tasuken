@@ -28,8 +28,10 @@ function isPositiveInteger(value) {
  * - invalid: 形が壊れている、または別の Workspace の物。
  * - unreadable: 読めない（同期ソフトが掴んでいる・オンライン専用で中身が来ていない等）。
  * handoverSeq は、この世代の本体が引き継いだ確定の連番の最大（#843 の引っ越しが書く。世代 1 は 0）。
- * 新しい本体はこれより上から振り、前の世代の本体がこれより上に振った知らせは受けない。
- * @returns {Promise<{ state: "absent" | "invalid" | "unreadable" } | { state: "valid", primaryDeviceId: string, epoch: number, handoverSeq: number }>}
+ * history は世代ごとの { epoch, primaryDeviceId, startAfter }（startAfter はその世代の handoverSeq）。
+ * 確定の連番が有効かを、知らせの届いた順によらず全端末で同じに決めるために使う（syncConfirmationValid）。
+ * history の無い前の形の指定は、今の世代だけを持つ（それより前の世代の確定は分からないので無効）。
+ * @returns {Promise<{ state: "absent" | "invalid" | "unreadable" } | { state: "valid", primaryDeviceId: string, epoch: number, handoverSeq: number, history: Array<{ epoch: number, primaryDeviceId: string, startAfter: number }> }>}
  */
 export async function readPrimaryDesignation(directory, workspaceId) {
   let text;
@@ -59,12 +61,72 @@ export async function readPrimaryDesignation(directory, workspaceId) {
   ) {
     return { state: "invalid" };
   }
+  const handoverSeq = value.handoverSeq ?? 0;
+  const current = {
+    epoch: value.epoch,
+    primaryDeviceId: value.primaryDeviceId,
+    startAfter: handoverSeq,
+  };
+  const history = Array.isArray(value.history) ? value.history : [current];
+  if (!isValidHistory(history, current)) return { state: "invalid" };
   return {
     state: "valid",
     primaryDeviceId: value.primaryDeviceId,
     epoch: value.epoch,
-    handoverSeq: value.handoverSeq ?? 0,
+    handoverSeq,
+    history: history.map((entry) => ({ ...entry })),
   };
+}
+
+/** 世代が増える順に並び、引き継ぎの連番が減らず、最後が今の世代と一致するか。 */
+function isValidHistory(history, current) {
+  if (!history.length) return false;
+  let previous = null;
+  for (const entry of history) {
+    if (
+      !entry ||
+      typeof entry !== "object" ||
+      !isPositiveInteger(entry.epoch) ||
+      typeof entry.primaryDeviceId !== "string" ||
+      !entry.primaryDeviceId ||
+      !Number.isSafeInteger(entry.startAfter) ||
+      entry.startAfter < 0
+    )
+      return false;
+    if (previous && (entry.epoch <= previous.epoch || entry.startAfter < previous.startAfter))
+      return false;
+    previous = entry;
+  }
+  return (
+    previous.epoch === current.epoch &&
+    previous.primaryDeviceId === current.primaryDeviceId &&
+    previous.startAfter === current.startAfter
+  );
+}
+
+/**
+ * 世代 epoch の本体 source が振った確定の連番 seq が有効か（#841）。世代 e の有効な範囲は
+ * （e の startAfter, 次の世代の startAfter］で、振ったのがその世代の本体の時だけ。
+ * 歴史に無い世代・別の端末が振った物・範囲の外（降格に気づく前の旧本体の書き出し）は無効。
+ * 全端末が同じ指定から同じ答えを出すので、知らせの届いた順によらず台帳がそろう。
+ */
+export function syncConfirmationValid(history, { epoch, source, seq }) {
+  if (!Array.isArray(history)) return false;
+  const index = history.findIndex((entry) => entry.epoch === epoch);
+  if (index < 0) return false;
+  const entry = history[index];
+  if (entry.primaryDeviceId !== source) return false;
+  if (!(seq > entry.startAfter)) return false;
+  const next = history[index + 1];
+  return !next || seq <= next.startAfter;
+}
+
+/** 世代 epoch の確定が有効な範囲の上端（今の世代なら Infinity）。歴史に無ければ null。 */
+export function syncConfirmationUpperBound(history, epoch) {
+  if (!Array.isArray(history)) return null;
+  const index = history.findIndex((entry) => entry.epoch === epoch);
+  if (index < 0) return null;
+  return history[index + 1]?.startAfter ?? Infinity;
 }
 
 /**
@@ -91,6 +153,14 @@ export async function writePrimaryDesignation(
       `本体の指定は世代 ${current.epoch} まで進んでいます。世代 ${epoch} では書き換えません。`,
     );
   }
+  // 世代の歴史を引き継いで足す。前の世代の範囲の上端は、この世代の handoverSeq になる。
+  const history = [
+    ...(current.state === "valid" ? current.history : []),
+    { epoch, primaryDeviceId, startAfter: handoverSeq },
+  ];
+  if (!isValidHistory(history, { epoch, primaryDeviceId, startAfter: handoverSeq })) {
+    throw new Error("引き継ぎの連番が前の世代より小さいため、本体の指定を書きません。");
+  }
   const filePath = path.join(directory, PRIMARY_DESIGNATION_FILE);
   const temporaryPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   const value = {
@@ -100,6 +170,7 @@ export async function writePrimaryDesignation(
     primaryDeviceId,
     epoch,
     handoverSeq,
+    history,
   };
   try {
     await fs.promises.writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
@@ -108,7 +179,7 @@ export async function writePrimaryDesignation(
     await fs.promises.rm(temporaryPath, { force: true }).catch(() => {});
     throw error;
   }
-  return { state: "valid", primaryDeviceId, epoch, handoverSeq };
+  return { state: "valid", primaryDeviceId, epoch, handoverSeq, history };
 }
 
 /**

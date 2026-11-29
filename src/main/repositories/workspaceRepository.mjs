@@ -2649,21 +2649,53 @@ export class WorkspaceDatabase {
   }
 
   /**
-   * 1 から途切れずに知っている確定の連番の最大。知らせのファイルが前後して届いた時、
-   * 途切れた先のファイルを読まずに待つために使う（先に読むと、前のファイルを読み落とす）。
+   * from の次から途切れずに知っている確定の連番の最大（from から始まって 1 つも無ければ from）。
+   * 知らせのファイルが前後して届いた時、途切れた先のファイルを読まずに待つために使う（先に読むと、
+   * 前のファイルを読み落とす）。世代ごとの範囲の始まりから数えるので、前の世代の本体のフォルダが
+   * 消えていても、今の世代の知らせは待ち続けない。
    */
-  syncContiguousConfirmedSeq() {
-    const first = this.db.prepare("SELECT 1 AS found FROM sync_op_ledger WHERE seq = 1").get();
-    if (!first) return 0;
+  syncContiguousConfirmedSeq(from = 0) {
+    const start = Number.isSafeInteger(from) && from >= 0 ? from : 0;
+    const first = this.db
+      .prepare("SELECT 1 AS found FROM sync_op_ledger WHERE seq = ?")
+      .get(start + 1);
+    if (!first) return start;
     return Number(
       this.db
         .prepare(
           `SELECT MIN(a.seq) AS seq FROM sync_op_ledger AS a
-            WHERE a.seq IS NOT NULL
+            WHERE a.seq > ?
               AND NOT EXISTS (SELECT 1 FROM sync_op_ledger AS b WHERE b.seq = a.seq + 1)`,
         )
-        .get()?.seq || 0,
+        .get(start)?.seq || start,
     );
+  }
+
+  /**
+   * 有効でない確定（isValid が false）を未確定に戻す。指定の世代の歴史が変わった時に呼ぶ。
+   * 降格に気づく前の旧本体が引き継ぎより上に振った連番を、書き出し済みでも全端末で外し、
+   * 新しい本体が振り直した連番とそろえる。
+   * @param {(row: { epoch: number, source: string, seq: number }) => boolean} isValid
+   * @returns {number} 戻した行の数
+   */
+  invalidateSyncConfirmations(isValid) {
+    const rows = this.db
+      .prepare("SELECT op_id, epoch, confirmed_by, seq FROM sync_op_ledger WHERE seq IS NOT NULL")
+      .all();
+    const reset = this.db.prepare(
+      `UPDATE sync_op_ledger
+          SET seq = NULL, epoch = NULL, confirmed_by = NULL, confirmed_at = NULL, published_at = NULL
+        WHERE op_id = ?`,
+    );
+    return this.db.transaction(() => {
+      let count = 0;
+      for (const row of rows) {
+        if (isValid({ epoch: row.epoch, source: row.confirmed_by, seq: row.seq })) continue;
+        reset.run(row.op_id);
+        count += 1;
+      }
+      return count;
+    })();
   }
 
   /** この端末の差分のうち、目印（op_id）を持つ最初の連番。前の版から上げた端末で、境目になる。 */
@@ -2791,7 +2823,13 @@ export class WorkspaceDatabase {
       for (const rows of byDevice.values())
         rows.sort((a, b) => a.device_sequence - b.device_sequence);
       const ordered = pending.map((row) => byDevice.get(row.device_id).shift());
-      let seq = Math.max(this.syncKnownConfirmedSeq(), startAfter);
+      // 今の世代で振った最大と、この世代の始まり（引き継いだ連番）の大きい方の次から。前の世代の
+      // 有効な連番は始まり以下に収まる（範囲の外は invalidateSyncConfirmations が外している）。
+      const epochMax = Number(
+        this.db.prepare("SELECT MAX(seq) AS seq FROM sync_op_ledger WHERE epoch = ?").get(epoch)
+          ?.seq || 0,
+      );
+      let seq = Math.max(epochMax, startAfter);
       const timestamp = now();
       const update = this.db.prepare(
         `UPDATE sync_op_ledger
@@ -2834,7 +2872,7 @@ export class WorkspaceDatabase {
    * 差分がまだ届いていない op_id も、端末 ID と連番を op_id から読んで先に入れておく。
    * @returns {number} 新しく確定になった件数
    */
-  applySyncConfirmations(entries, { epoch, primaryDeviceId, acceptThrough = Infinity }) {
+  applySyncConfirmations(entries, { epoch, primaryDeviceId, isValid = () => true, own = false }) {
     return this.db.transaction(() => {
       const byOp = this.db.prepare("SELECT seq FROM sync_op_ledger WHERE op_id = ?");
       const bySeq = this.db.prepare("SELECT op_id FROM sync_op_ledger WHERE seq = ?");
@@ -2846,6 +2884,9 @@ export class WorkspaceDatabase {
            confirmed_by = excluded.confirmed_by, confirmed_at = excluded.confirmed_at
          WHERE sync_op_ledger.seq IS NULL`,
       );
+      const markPublished = this.db.prepare(
+        "UPDATE sync_op_ledger SET published_at = COALESCE(published_at, ?) WHERE op_id = ?",
+      );
       let confirmed = 0;
       const timestamp = now();
       for (const entry of entries) {
@@ -2853,8 +2894,8 @@ export class WorkspaceDatabase {
         if (!parsed || !Number.isSafeInteger(entry.seq) || entry.seq <= 0) {
           throw syncConfirmationMismatch("確定の知らせの形が不正です。");
         }
-        // 前の世代の本体が、引き継ぎの後に振った連番（降格に気づく前の書き出し）は受けない。
-        if (entry.seq > acceptThrough) continue;
+        // 有効な範囲の外（降格に気づく前の旧本体の書き出しなど）は受けない。
+        if (!isValid(entry.seq)) continue;
         const known = byOp.get(entry.opId);
         if (known && known.seq !== null && known.seq !== entry.seq) {
           throw syncConfirmationMismatch(
@@ -2867,7 +2908,11 @@ export class WorkspaceDatabase {
             `確定の連番 ${entry.seq} が、二つの差分（${holder.op_id} と ${entry.opId}）に振られています。`,
           );
         }
-        if (known?.seq === entry.seq) continue;
+        if (known?.seq === entry.seq) {
+          // 自分のフォルダに書き出してあった確定は、書き出し済みにする（落ちて印を付け損ねた分）。
+          if (own) markPublished.run(timestamp, entry.opId);
+          continue;
+        }
         upsert.run(
           entry.opId,
           parsed.deviceId,
@@ -2878,6 +2923,7 @@ export class WorkspaceDatabase {
           primaryDeviceId,
           timestamp,
         );
+        if (own) markPublished.run(timestamp, entry.opId);
         confirmed += 1;
       }
       return confirmed;

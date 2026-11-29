@@ -107,6 +107,7 @@ test("同期フォルダを作った端末が世代 1 の本体になり、参�
       primaryDeviceId: world.first.database.deviceId,
       epoch: 1,
       handoverSeq: 0,
+      history: [{ epoch: 1, primaryDeviceId: world.first.database.deviceId, startAfter: 0 }],
     });
     assert.equal(world.first.service.status().authority.primary, true);
     assert.equal(world.first.service.status().authority.reason, "designated");
