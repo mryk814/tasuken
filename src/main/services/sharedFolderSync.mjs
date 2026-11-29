@@ -10,6 +10,12 @@ import {
   syncMarkdownImageAttachments,
   syncCaptureImageAttachments,
 } from "./sharedFolderAttachments.mjs";
+import {
+  PRIMARY_DESIGNATION_FILE,
+  readPrimaryDesignation,
+  syncAuthority,
+  writePrimaryDesignation,
+} from "./primaryDesignation.mjs";
 
 const MANIFEST_FILE = "tasken-sync.json";
 const DEVICE_DIRECTORY = "devices";
@@ -242,6 +248,46 @@ export class SharedFolderSyncService {
     this.deviceAsOf = new Map();
     this.freshness = { asOf: null, desktopSeenAt: null };
     this.countedDesktops = [];
+    // 同期フォルダの本体の指定を、同期の回の始めに読んだ結果（#838）。保存しない派生値で、
+    // 再起動で消えてよい。読む前は null（authority() は「まだ分からない」を返す）。
+    this.designation = null;
+    // この起動の間に見た一番新しい世代。古い写しに戻された指定を信じないために使う。
+    this.highestEpochSeen = 0;
+  }
+
+  /**
+   * この端末の同期権限（本体か、それ以外か）。保存した印ではなく、同期を使っているかと、
+   * 直近の回に読んだ同期フォルダの指定から、呼ばれるたびに決める（#838）。
+   */
+  authority() {
+    return syncAuthority({
+      syncEnabled: Boolean(this.repository.getPreference("sharedSyncEnabled")),
+      designation: this.designation,
+      deviceId: this.repository.deviceId,
+      highestEpochSeen: this.highestEpochSeen,
+    });
+  }
+
+  /**
+   * 今信じてよい本体の指定先の端末 ID。同期を使っていない・未指定・読めない・古い世代なら空。
+   */
+  designatedPrimaryDeviceId() {
+    const authority = this.authority();
+    return authority.reason === "designated" || authority.reason === "other"
+      ? authority.primaryDeviceId
+      : "";
+  }
+
+  /** 同期フォルダの本体の指定を読み直し、authority() の元にする。 */
+  async refreshDesignation(directory) {
+    const designation = await readPrimaryDesignation(directory, this.repository.workspaceId);
+    this.designation = designation;
+    // 判定（superseded）より後で世代を進める。今回の値そのものは古くない。
+    const authority = this.authority();
+    if (designation.state === "valid" && authority.reason !== "superseded") {
+      this.highestEpochSeen = Math.max(this.highestEpochSeen, designation.epoch);
+    }
+    return authority;
   }
 
   start() {
@@ -389,6 +435,14 @@ export class SharedFolderSyncService {
         createdAt: new Date().toISOString(),
       };
       await writeJsonAtomic(this.manifestPath(directory), manifest);
+      // 同期フォルダを作った端末を、最初の本体にする（世代 1）。既にある同期フォルダへ
+      // 参加する端末は書かない（2 台が同時に自分を指定し合わないため）。指定の無い既存の
+      // 同期フォルダは、本人が本体を決めるまで「未指定」のまま、今までどおり同期する。
+      await writePrimaryDesignation(directory, {
+        workspaceId: manifest.workspaceId,
+        primaryDeviceId: this.repository.deviceId,
+        epoch: 1,
+      });
     } else if (manifest.workspaceId !== this.repository.workspaceId) {
       const previousWorkspaceId = this.repository.workspaceId;
       this.repository.adoptSyncWorkspace(manifest.workspaceId);
@@ -433,6 +487,7 @@ export class SharedFolderSyncService {
       waitingImage: this.waitingImage,
       lastAutoRepublished: this.healStats.republished,
       unconvertedWaitings: this.unconvertedWaitings,
+      authority: this.authority(),
     };
   }
 
@@ -488,6 +543,8 @@ export class SharedFolderSyncService {
       if (manifest.workspaceId !== this.repository.workspaceId) {
         throw new Error("選択した同期フォルダは別のWorkspace用です。");
       }
+      // 本体かどうかを、この回の始めに同期フォルダの指定から決め直す（#838）。
+      await this.refreshDesignation(directory);
       this.repository.ensureSyncBaseline();
       const attachments = await syncMarkdownImageAttachments({
         sharedDirectory: directory,
@@ -967,6 +1024,13 @@ export class SharedFolderSyncService {
       copied += 1;
     };
     await copyFile(this.manifestPath(source), this.manifestPath(target));
+    // 本体の指定（#838）も一緒に移す。無ければ移さない（未指定のまま）。
+    if (await exists(path.join(source, PRIMARY_DESIGNATION_FILE))) {
+      await copyFile(
+        path.join(source, PRIMARY_DESIGNATION_FILE),
+        path.join(target, PRIMARY_DESIGNATION_FILE),
+      );
+    }
     const walk = async (sourceDirectory, relative) => {
       for (const entry of await fs.promises.readdir(sourceDirectory, { withFileTypes: true })) {
         const entryRelative = relative ? `${relative}/${entry.name}` : entry.name;

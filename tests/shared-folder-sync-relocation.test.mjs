@@ -157,9 +157,17 @@ test("relocation moves the sync folder, peers follow, and sync continues at the 
       fs.existsSync(path.join(setup.newShared, "devices", setup.second.deviceId, "status.json")),
     );
 
+    // 本体の指定（#838）も一緒に移り、移った先でも同じ端末が本体のまま。
+    assert.equal(
+      readJson(path.join(setup.newShared, "tasken-primary.json")).primaryDeviceId,
+      setup.first.deviceId,
+    );
+    assert.equal(setup.firstSync.authority().reason, "designated");
+
     // 相手端末は次の同期で道しるべに従って切り替える。
     await setup.secondSync.syncNow();
     assert.equal(setup.second.getPreference("sharedSyncDirectory"), setup.newShared);
+    assert.equal(setup.secondSync.authority().reason, "other");
 
     // 切り替え後も新しい場所で同期が続く。
     setup.first.save("task", task("task-b", "After relocation"));

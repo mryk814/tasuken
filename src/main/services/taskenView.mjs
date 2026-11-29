@@ -95,10 +95,6 @@ import {
 } from "../../shared/taskenRoot.mjs";
 import { viewSegments } from "../../shared/taskenRootLayout.mjs";
 import {
-  findWorkspaceDesignation,
-  workspaceDesignationDeviceId,
-} from "../../shared/workspaceDesignation.mjs";
-import {
   TASKEN_VIEW_EVACUATION_SEGMENTS,
   classifyTaskenViewFiles,
   evacuationTarget,
@@ -288,6 +284,7 @@ export class TaskenViewService {
    *   fileSystem?: typeof nodeFs,
    *   sleep?: (ms: number) => Promise<void>,
    *   retryDelaysMs?: readonly number[],
+   *   designatedPrimaryDeviceId?: () => string,
    * }} options
    */
   constructor({
@@ -300,6 +297,7 @@ export class TaskenViewService {
     fileSystem = nodeFs,
     sleep,
     retryDelaysMs = TASKEN_VIEW_RETRY_DELAYS_MS,
+    designatedPrimaryDeviceId = () => "",
   }) {
     this.repository = repository;
     this.readDocumentHtml = readDocumentHtml || (() => null);
@@ -315,6 +313,7 @@ export class TaskenViewService {
     this.fs = fileSystem;
     this.sleep = sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.retryDelaysMs = retryDelaysMs;
+    this.designatedPrimaryDeviceId = designatedPrimaryDeviceId;
     this.lastRun = null;
     this.timer = null;
     this.dateTimer = null;
@@ -350,18 +349,18 @@ export class TaskenViewService {
     return effectiveTaskenRootKind(preference, detectTaskenRootKind(this.root(), this.env));
   }
 
-  /** 本体の指定（同期される記録）。指定が無ければ null。 */
-  designation() {
-    try {
-      return findWorkspaceDesignation(this.repository.list("workspace_designation"));
-    } catch {
-      return null;
-    }
-  }
-
-  /** 本体に指定されている端末。指定が無ければ空文字。 */
+  /**
+   * 本体に指定されている端末（同期フォルダの本体の指定、#838）。指定が無ければ空文字。
+   * 同期を使っていない端末は、自分の記録の本体ではあっても「指定」は無いので空になる
+   * （同期を使わない端末の View の既定を、本体の扱いで変えない）。
+   */
   designatedDeviceId() {
-    return workspaceDesignationDeviceId(this.designation());
+    try {
+      const value = this.designatedPrimaryDeviceId();
+      return typeof value === "string" ? value : "";
+    } catch {
+      return "";
+    }
   }
 
   /**

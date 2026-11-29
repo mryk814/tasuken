@@ -2129,6 +2129,8 @@ async function startDesktopApp(): Promise<void> {
     readDocumentHtml: (document) =>
       documentFileStore.read(typeof document.filename === "string" ? document.filename : ""),
     log: (level, message) => logMain(level, "tasken-view", message),
+    // 本体の指定の正本は同期フォルダの tasken-primary.json（#838）。同期の回ごとに読み直した値を引く。
+    designatedPrimaryDeviceId: () => sharedFolderSyncService?.designatedPrimaryDeviceId() ?? "",
   });
   taskenViewService = taskenView;
   taskenView.start();

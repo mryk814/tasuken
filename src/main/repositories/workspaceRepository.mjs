@@ -29,10 +29,6 @@ import {
   retiredSyncEnvelope,
 } from "./syncPacketContract.mjs";
 import {
-  WORKSPACE_DESIGNATION_ID,
-  findWorkspaceDesignation,
-} from "../../shared/workspaceDesignation.mjs";
-import {
   derivedRootMetaKey,
   derivedRootRevisionId,
   isDerivedRootPacket,
@@ -947,30 +943,6 @@ export class WorkspaceDatabase {
         .prepare("SELECT value FROM workspace_meta WHERE key = ?")
         .get("tasken_view_writer_touched")?.value === "true"
     );
-  }
-
-  /** 本体の指定（同期される記録、#754・段 4）。指定が無ければ null。 */
-  workspaceDesignation() {
-    return findWorkspaceDesignation(this.list("workspace_designation"));
-  }
-
-  /**
-   * 本体を指定する。固定 ID の 1 件として保存し、差分に乗せる（tasken-sync.json には入れない）。
-   * 別の端末が同時に別の本体を指定したら、同じ ID への競合として今の仕組みに乗る。
-   */
-  setWorkspaceDesignation(deviceId) {
-    const target = typeof deviceId === "string" ? deviceId.trim() : "";
-    if (!target) throw new Error("本体にする端末を指定してください。");
-    return this.save("workspace_designation", {
-      id: WORKSPACE_DESIGNATION_ID,
-      main_device_id: target,
-    });
-  }
-
-  /** 本体の指定をやめる（墓標にする）。指定が無ければ何もしない。 */
-  clearWorkspaceDesignation() {
-    if (!this.get("workspace_designation", WORKSPACE_DESIGNATION_ID)) return null;
-    return this.remove("workspace_designation", WORKSPACE_DESIGNATION_ID);
   }
 
   /**

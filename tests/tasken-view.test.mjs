@@ -524,13 +524,15 @@ function designationSetup(t, { cloud = true, designate = null } = {}) {
   fs.mkdirSync(root, { recursive: true });
   database.setPreference("artifactDirectory", root);
   seed(database);
-  if (designate === "self") database.setWorkspaceDesignation(database.deviceId);
-  if (designate === "other") database.setWorkspaceDesignation("another-device");
+  // 本体の指定の正本は同期フォルダの tasken-primary.json（#838）。ここでは同期の口が返す値を差し替える。
+  const designated =
+    designate === "self" ? database.deviceId : designate === "other" ? "another-device" : "";
   const service = new TaskenViewService({
     repository: database,
     readDocumentHtml: () => null,
     now: () => new Date(NOW.getTime()),
     env: cloud ? { OneDrive: oneDrive } : {},
+    designatedPrimaryDeviceId: () => designated,
   });
   return { base, database, root, service, viewDirectory: path.join(root, "View") };
 }

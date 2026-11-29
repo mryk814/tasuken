@@ -465,6 +465,22 @@ export interface SharedSyncStatus {
    * write_failed: 書けなかった（次の起動でやり直す）。
    */
   unconvertedWaitings: UnconvertedWaitings | null;
+  /** この端末の同期権限（#838）。同期フォルダの本体の指定と自分の端末 ID を、その場で比べた結果。 */
+  authority: SyncAuthority;
+}
+
+/**
+ * standalone: 同期を使っていない（自分が本体）。designated: 指定がこの端末。other: 指定が別の端末。
+ * undesignated: まだ誰も指定されていない。unknown: 指定が読めない・壊れている。
+ * superseded: 前に見たより古い世代の指定に戻された（信じない）。
+ */
+export interface SyncAuthority {
+  primary: boolean;
+  reason: "standalone" | "designated" | "other" | "undesignated" | "unknown" | "superseded";
+  /** 指定されている本体の端末 ID。分からなければ空。 */
+  primaryDeviceId: string;
+  /** 本体の指定の世代番号。指定が無ければ 0。 */
+  epoch: number;
 }
 
 export interface UnconvertedWaitings {
