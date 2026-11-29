@@ -278,6 +278,8 @@ export class SharedFolderSyncService {
     this.validatedHistoryKey = null;
     // 前の版の間の差分を足した時刻（10 分に 1 回）。
     this.backfilledAt = 0;
+    // 本体を見張り始めた時刻（本体の status.json をまだ読めていない間の「停止」の判定に使う）。
+    this.primaryWatchedSince = null;
   }
 
   /**
@@ -326,16 +328,25 @@ export class SharedFolderSyncService {
    */
   primaryPresence() {
     const authority = this.authority();
-    if (authority.reason !== "other" || !authority.primaryDeviceId)
+    if (authority.reason !== "other" || !authority.primaryDeviceId) {
+      this.primaryWatchedSince = null;
       return { primaryOffline: false, primaryLastSeenAt: "" };
+    }
+    const now = this.clock();
+    this.primaryWatchedSince ??= now;
     const at = this.knownStatuses.get(authority.primaryDeviceId)?.at ?? null;
-    const freshness = connectionFreshness({
-      kind: "device",
-      primary: true,
-      lastSeenAt: at,
-      now: this.clock(),
-    });
+    // 起動してから一度も本体の status.json を読めていない間は、30 分見張るまで止まったと言わない
+    // （最初の回に置き直しの最中で読めなかっただけで「停止」と出さない）。
+    const lastSeenAt = at ?? new Date(this.primaryWatchedSince).toISOString();
+    const freshness = connectionFreshness({ kind: "device", primary: true, lastSeenAt, now });
     return { primaryOffline: freshness.tone !== "ok", primaryLastSeenAt: at ?? "" };
+  }
+
+  /** 本体として、競合の候補の確定を保留している数。本体以外は 0（数えない）。 */
+  heldForConflictCount() {
+    return this.authority().reason === "designated"
+      ? this.repository.syncHeldForConflictCount()
+      : 0;
   }
 
   /** 同期フォルダの本体の指定を読み直し、authority() の元にする。 */
@@ -584,7 +595,7 @@ export class SharedFolderSyncService {
       unconfirmedCount: this.repository.syncUnconfirmedCount(),
       confirmationError: this.confirmationError ?? "",
       confirmationWaiting: this.confirmationWaiting ?? "",
-      heldForConflictCount: this.repository.syncHeldForConflictCount(),
+      heldForConflictCount: this.heldForConflictCount(),
       ...this.primaryPresence(),
       authority: this.authority(),
     };
@@ -818,9 +829,12 @@ export class SharedFolderSyncService {
     const previous = this.publishedStatus;
     // 書けない状態が続くとき（OneDrive等が掴んでいる）に、10秒ごとに叩かない。
     if (now < this.statusRetryAt) return;
+    // 本体が保留している競合の候補の数（#842）が変わった時も書き直す（Desktop のつなぎ先に出す）。
+    const heldForConflict = this.heldForConflictCount();
     if (
       previous &&
       previous.publishedThrough === publishedThrough &&
+      previous.heldForConflict === heldForConflict &&
       now - previous.writtenAt < DEVICE_STATUS_REWRITE_MS
     )
       return;
@@ -846,11 +860,12 @@ export class SharedFolderSyncService {
       ...(this.runtime.relocatableFromApp ? { capabilities: [SYNC_RELOCATION_CAPABILITY] } : {}),
       // 差分の目印（#841）を持つ最初の連番。本体が、前の版の間に取り込んで台帳に無い差分を足す境目。
       ...(opIdsSince ? { opIdsSince } : {}),
+      ...(heldForConflict ? { heldForConflict } : {}),
     };
     try {
       await fs.promises.writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
       await fs.promises.rename(temporaryPath, filePath);
-      this.publishedStatus = { publishedThrough, writtenAt: now };
+      this.publishedStatus = { publishedThrough, heldForConflict, writtenAt: now };
       this.statusRetryAt = 0;
     } catch (error) {
       this.statusRetryAt = now + DEVICE_STATUS_RETRY_MS;
@@ -1018,6 +1033,11 @@ export class SharedFolderSyncService {
         publishedThrough: status?.publishedThrough ?? null,
         at: status?.at ?? null,
         receivedThrough: self ? null : this.repository.syncCursor(deviceId),
+        heldForConflict: self
+          ? this.heldForConflictCount()
+          : Number.isSafeInteger(status?.heldForConflict)
+            ? status.heldForConflict
+            : 0,
       });
     }
     return rows.sort(

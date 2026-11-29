@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { WorkspaceDatabase } from "../src/main/repositories/workspaceRepository.mjs";
 import { SharedFolderSyncService } from "../src/main/services/sharedFolderSync.mjs";
+import { buildConnectionRows } from "../src/shared/connectionRows.mjs";
 
 // 本体が止まっている間の「受けて貯める」と、戻った時の確定・競合の候補の保留（#754 設計の確定 4・#842）。
 // 架空の端末・Workspace・同期フォルダだけで確かめる。
@@ -119,6 +120,24 @@ test("同じ記録で実際にぶつかった差分だけを競合の候補と�
   assert.equal(primary.database.get("task", "shared-task").title, "本体の題");
 
   // 本人が other の題を選ぶ。選んだ結果は新しい差分として確定し、保留した差分も確定する。
+  // Headless の本体には選ぶ画面が無いので、保留の数を status.json に出し、ほかの端末のつなぎ先に見せる。
+  await primary.service.syncNow();
+  await other.service.syncNow();
+  const peers = await other.service.peerDevices();
+  const primaryRow = buildConnectionRows({
+    now: T0,
+    sync: other.service.status(),
+    peers,
+    mobileDevices: [],
+    aiWriters: [],
+    aiDirectWriteEnabled: false,
+    view: null,
+    backup: null,
+    gitWorklog: null,
+    activityExport: null,
+  }).find((row) => row.primary);
+  assert.match(primaryRow.detail, /競合の選択待ち \d+ 件/);
+
   primary.service.resolveConflict(conflicts[0].id, "incoming");
   await primary.service.syncNow();
   for (const opId of held) assert.ok(primary.database.syncConfirmedSeq(opId) > 0);
@@ -126,4 +145,23 @@ test("同じ記録で実際にぶつかった差分だけを競合の候補と�
   await other.service.syncNow();
   assert.equal(other.service.status().unconfirmedCount, 0);
   assert.equal(other.database.get("task", "shared-task").title, "other の題");
+});
+
+test("起動してすぐ本体の status.json が読めなくても、30 分見張るまで本体オフラインと言わない", async (t) => {
+  const world = createWorld(t);
+  const primary = world.open("primary");
+  const other = world.open("other");
+  await primary.service.configure(world.shared);
+  await other.service.configure(world.shared);
+  // 置き直しの最中で本体の status.json が無い時に、ほかの端末が起動した。
+  fs.rmSync(path.join(world.shared, "devices", primary.database.deviceId, "status.json"));
+  const clock = { now: T0 + 5 * MINUTE };
+  const restarted = new SharedFolderSyncService(other.database, () => {}, "", "", {
+    now: () => clock.now,
+  });
+  await restarted.syncNow();
+  assert.equal(restarted.status().primaryOffline, false);
+  clock.now += 31 * MINUTE;
+  await restarted.syncNow();
+  assert.equal(restarted.status().primaryOffline, true, "見張って 30 分来なければ本体オフライン");
 });

@@ -82,7 +82,13 @@ function deviceRows({ sync, peers }, now) {
         : runtime
           ? `${runtime} ${shortId(peer.deviceId)}`
           : shortId(peer.deviceId),
-      detail: peer.self ? [runtime, shortId(peer.deviceId)].filter(Boolean).join(" ") : "",
+      // 本体が競合の候補を保留していたら、本人が選ぶまで確定しない分があることを添える（#842）。
+      detail: [
+        peer.self ? [runtime, shortId(peer.deviceId)].filter(Boolean).join(" ") : "",
+        primary && peer.heldForConflict > 0 ? `競合の選択待ち ${peer.heldForConflict} 件` : "",
+      ]
+        .filter(Boolean)
+        .join(" ・ "),
       primary,
       self: peer.self,
       can: primary ? "採番・確定" : "読み書き",

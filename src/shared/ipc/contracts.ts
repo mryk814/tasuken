@@ -510,6 +510,8 @@ export interface SyncPeerDevice {
   at: string | null;
   /** この端末がその端末の差分をどこまで取り込んだか。自分の行は null。 */
   receivedThrough: number | null;
+  /** その端末が本体として、競合の候補の確定を保留している数（#842）。 */
+  heldForConflict: number;
 }
 
 /** AI の作業を書いた AI ごとの、最後に書いた時刻と件数（#840）。 */
