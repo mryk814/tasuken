@@ -17,6 +17,8 @@ const NOW = new Date("2026-11-20T09:00:00+09:00");
 const THEME_A = "themes/EXP-A-触媒の条件出し_themeaaa.md";
 const THEME_B = "themes/EXP-B-装置の立ち上げ_themebbb.md";
 const LONG_NOTE = "docs/長い考察_notelong.md";
+// Markdown のすべてに、同じ名前の docx が添えて書かれる。
+const docxOf = (relative) => relative.replace(/\.md$/, ".docx");
 
 function pin(database, id, at) {
   database.db
@@ -146,10 +148,15 @@ test("#850 変わりの無い作り直しは、書き込みも mtime の変化�
   const first = await service.generateNow("test");
   assert.equal(first.status, "written");
   assert.deepEqual(first.written, [
-    "docs/長い考察_notelong.md",
+    docxOf(LONG_NOTE),
+    LONG_NOTE,
+    docxOf(THEME_A),
     THEME_A,
+    docxOf(THEME_B),
     THEME_B,
+    "themes/_inbox.docx",
     "themes/_inbox.md",
+    "index.docx",
     "index.md",
   ]);
   // 射影のファイルは一時ファイル＋rename を使わない。台帳だけは一時ファイル＋rename で
@@ -181,14 +188,22 @@ test("#850 1 つの Task の編集は、その Theme のファイルと index �
   calls.writes.length = 0;
   database.save("task", { ...database.get("task", "task-a1"), title: "温度条件（再）" });
   const edited = await service.generateNow("test");
-  assert.deepEqual(edited.written, [THEME_A, "index.md"]);
+  const edited4 = [docxOf(THEME_A), THEME_A, "index.docx", "index.md"];
+  assert.deepEqual(edited.written, edited4);
   assert.deepEqual(edited.deleted, []);
   const writes = relativeWrites(calls, viewDirectory);
-  assert.deepEqual(writes.slice(0, 2), [THEME_A, "index.md"]);
-  assert.equal(writes.length, 3);
-  assert.match(writes[2], /^\.tasken-view\.json\.\d+\.\d+\.tmp$/, "最後に台帳（一時ファイル経由）");
+  assert.deepEqual(writes.slice(0, 4), edited4);
+  assert.equal(writes.length, 5);
+  assert.match(writes[4], /^\.tasken-view\.json\.\d+\.\d+\.tmp$/, "最後に台帳（一時ファイル経由）");
   const after = mtimes(viewDirectory);
-  for (const relative of [THEME_B, "themes/_inbox.md", LONG_NOTE]) {
+  for (const relative of [
+    THEME_B,
+    docxOf(THEME_B),
+    "themes/_inbox.md",
+    "themes/_inbox.docx",
+    LONG_NOTE,
+    docxOf(LONG_NOTE),
+  ]) {
     assert.equal(after.get(relative), before.get(relative), `${relative} は触らない`);
   }
 
@@ -199,7 +214,9 @@ test("#850 1 つの Task の編集は、その Theme のファイルと index �
     body_markdown: "い".repeat(TASKEN_VIEW_LONG_NOTE_CHARS + 10),
   });
   const noteEdited = await service.generateNow("test");
-  assert.deepEqual(noteEdited.written, [LONG_NOTE, "index.md"]);
+  // この回の index.md は generated_at（front matter）だけが動く。docx は front matter を
+  // 落とすので index.docx のバイト列は同じで、書かない（時計だけで docx が揺れない）。
+  assert.deepEqual(noteEdited.written, [docxOf(LONG_NOTE), LONG_NOTE, "index.md"]);
 
   // View に出ない記録（Timeline）の変更は、鮮度の印が進むので index だけ。
   database.save("plan_node", {
@@ -211,6 +228,8 @@ test("#850 1 つの Task の編集は、その Theme のファイルと index �
     project_id: "theme-aaa",
   });
   const unrelated = await service.generateNow("test");
+  // 動くのは index.md の front matter（generated_at）だけ。docx のバイト列は同じなので、
+  // index.docx は書かない。
   assert.deepEqual(unrelated.written, ["index.md"]);
   assert.ok(
     !fs.readFileSync(path.join(viewDirectory, "index.md"), "utf8").includes("マイルストーン"),
@@ -264,8 +283,9 @@ test("#850 消した・完了した要素・前の形・競合の複製は消し
   const result = await service.generateNow("test");
   assert.equal(result.status, "written");
   assert.deepEqual(result.failures, []);
-  assert.deepEqual([...result.deleted].sort(), [...strays, THEME_A, LONG_NOTE].sort());
-  for (const relative of [...strays, ...userFiles, THEME_A, LONG_NOTE]) {
+  const gone = [THEME_A, docxOf(THEME_A), LONG_NOTE, docxOf(LONG_NOTE)];
+  assert.deepEqual([...result.deleted].sort(), [...strays, ...gone].sort());
+  for (const relative of [...strays, ...userFiles, ...gone]) {
     assert.ok(
       !fs.existsSync(path.join(viewDirectory, relative)),
       `${relative} は View から無くなる`,
@@ -294,7 +314,14 @@ test("#850 消した・完了した要素・前の形・競合の複製は消し
   const ledger = readTaskenViewLedger(viewDirectory);
   assert.deepEqual(
     Object.keys(ledger.ledger.files).sort(),
-    ["index.md", THEME_B, "themes/_inbox.md"].sort(),
+    [
+      "index.docx",
+      "index.md",
+      THEME_B,
+      docxOf(THEME_B),
+      "themes/_inbox.docx",
+      "themes/_inbox.md",
+    ].sort(),
   );
   assert.deepEqual(service.status().cleanup, []);
   assert.deepEqual(

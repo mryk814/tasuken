@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   TASKEN_VIEW_LEDGER_FILE,
   buildTaskenViewDocxFiles,
+  taskenViewDocxTwinOf,
   taskenViewDocxFromMarkdown,
   taskenViewHtmlToText,
 } from "../src/shared/taskenView.mjs";
@@ -199,6 +200,8 @@ test("決定性: 同じ DB と同じ時計から 2 回作って 1 バイトも�
 // #849 で View の形を index.md・themes/{slug}_{shortId}.md・docs/ に替えたので、前の形
 // （themes/EXP-A.md・now.md・archive/）を確かめていた試験を新しい形に書き直した。
 const THEME_FILE = "themes/EXP-A-触媒の条件出し_themeexp.md";
+// Markdown のすべてに、同じ名前の docx が添えて書かれる。
+const docxOf = (relative) => relative.replace(/\.md$/, ".docx");
 const DOCUMENT_FILE = "docs/報告書_document.md";
 
 test("中身の形: front matter・並び・期日と予定と知らせ・親子・チェックリスト", async (t) => {
@@ -269,7 +272,7 @@ test("記録を 1 件変えて、書き換わるのが関わるファイルだ�
   pin(database, "note-plain1", "2026-11-12T00:00:00.000Z", "2026-11-20T00:00:00.000Z");
   const result = await service.generateNow("test");
   assert.equal(result.status, "written");
-  assert.deepEqual(result.written, [THEME_FILE, "index.md"]);
+  assert.deepEqual(result.written, [docxOf(THEME_FILE), THEME_FILE, "index.docx", "index.md"]);
   assert.deepEqual(result.deleted, []);
 });
 
@@ -281,7 +284,11 @@ test("Schedule だけを変えると、関わるファイルの updated と inde
   pin(database, "sch-1", "2026-11-10T00:00:00.000Z", "2026-11-20T00:00:00.000Z");
   const result = await service.generateNow("test");
   assert.equal(result.status, "written");
-  assert.deepEqual(result.written, [THEME_FILE, "index.md"], "Theme のファイルと index だけ");
+  assert.deepEqual(
+    result.written,
+    [docxOf(THEME_FILE), THEME_FILE, "index.docx", "index.md"],
+    "Theme のファイルと index だけ（それぞれの docx の添えも）",
+  );
   // 2026-11-20T00:00Z = +09:00 で 09:00。Schedule の updated_at が最大値になる。
   const theme = fs.readFileSync(path.join(viewDirectory, THEME_FILE), "utf8");
   assert.match(theme, /content_updated_at: 2026-11-20T09:00:00\+09:00/);
@@ -314,7 +321,7 @@ test("台帳に無いファイルは Settings に出し、作り直しで消さ�
   // 記録が消えたら、書き手が作ったそのファイルは消える（#849 からは docs/ の文書で見る）。
   database.remove("document", "document-1");
   const result = await service.generateNow("test");
-  assert.deepEqual(result.deleted, [DOCUMENT_FILE]);
+  assert.deepEqual(result.deleted, [docxOf(DOCUMENT_FILE), DOCUMENT_FILE]);
   assert.deepEqual(
     result.moved.map((entry) => entry.to).sort(),
     [
@@ -649,7 +656,7 @@ test("段7: docx は同じ中間の形から決定的に作られ、zip 日時�
   }
 });
 
-test("段7: docx の対象は now と Theme の本体だけ", () => {
+test("段7: docx はすべての Markdown に同じ名前で添える（.md でないものには添えない）", () => {
   const files = new Map([
     ["README.md", "# readme"],
     ["index.md", "# index"],
@@ -658,18 +665,53 @@ test("段7: docx の対象は now と Theme の本体だけ", () => {
     ["themes/EXP-A/notes/読書メモ--note-pla.md", "# 読書メモ"],
     ["themes/EXP-A/documents/報告書--document.md", "# 報告書"],
     ["archive/EXP-A/2025.md", "# 2025"],
+    ["completed/2026-11.md", "# 完了"],
+    ["docs/長い考察_notelong.md", "# 長い考察"],
+    ["themes/本人のメモ.txt", "text"],
+    [".tasken-view.json", "{}"],
   ]);
   const docx = buildTaskenViewDocxFiles(files);
-  assert.deepEqual([...docx.keys()], ["now.docx", "themes/EXP-A.docx"]);
+  assert.deepEqual(
+    [...docx.keys()],
+    [...files.keys()].filter((relative) => relative.endsWith(".md")).map(docxOf),
+    "すべての .md に、同じ場所・同じ名前の .docx（.md でないものには添えない）",
+  );
+  assert.equal(taskenViewDocxTwinOf("themes/x.txt"), null);
   const again = buildTaskenViewDocxFiles(files);
-  assert.ok(Buffer.from(docx.get("now.docx")).equals(Buffer.from(again.get("now.docx"))));
+  for (const relative of docx.keys()) {
+    assert.ok(
+      Buffer.from(docx.get(relative)).equals(Buffer.from(again.get(relative))),
+      `${relative} は同じ入力で同じバイト列`,
+    );
+  }
 });
 
-// #849 で View の自動の射影は Markdown だけにした（docx は人に渡す別の役割）。
-// 「docx も台帳に載る」「書き換わる docx は関わるファイルだけ」の 2 つの試験は、
-// 確かめる中身（View に docx を書くこと）が無くなったので、書かないことと、
-// 前の形で書いたファイルを片付けることを確かめる試験に置き換えた。
-test("#849 View に docx を書かず、前の形で台帳に載せたファイル（now・README・docx・archive）を消す", async (t) => {
+test("docx の添えは、時計（generated_at）だけが動いても、バイト列が変わらない", async (t) => {
+  const { service, viewDirectory } = setup(t);
+  await service.generateNow("test");
+  const index = fs.readFileSync(path.join(viewDirectory, "index.md"), "utf8");
+  assert.match(index, /^generated_at: 2026-11-20T09:00:00\+09:00$/m);
+  const later = index.replace(/^generated_at: .+$/m, "generated_at: 2026-11-20T10:30:00+09:00");
+  assert.notEqual(later, index, "Markdown としては generated_at だけが違う");
+  assert.ok(
+    Buffer.from(taskenViewDocxFromMarkdown(index)).equals(
+      Buffer.from(taskenViewDocxFromMarkdown(later)),
+    ),
+    "index.docx は index.md の generated_at が動いても変わらない",
+  );
+  // 書いた物も、その作り方と同じバイト列。
+  assert.ok(
+    fs
+      .readFileSync(path.join(viewDirectory, "index.docx"))
+      .equals(Buffer.from(taskenViewDocxFromMarkdown(index))),
+  );
+});
+
+// #849 で View の自動の射影は Markdown だけにしたが、M365 Copilot は docx を引き .md を
+// 引かないと本人が確かめた（2026-11-29）ので、すべての Markdown に docx を添える形へ戻した。
+// この試験は「docx を書かない」を確かめていたのを、「新しい形の docx の添えを書く」に
+// 変えた。前の形（now・README・themes/{code}.md|docx・archive）を消す方は、そのまま残す。
+test("#849 前の形で台帳に載せたファイル（now・README・docx・archive）を消し、新しい形の docx の添えを書く", async (t) => {
   const { service, viewDirectory } = setup(t);
   const oldFiles = [
     "README.md",
@@ -703,11 +745,21 @@ test("#849 View に docx を書かず、前の形で台帳に載せたファイ�
   }
   const ledger = readTaskenViewLedger(viewDirectory);
   const managed = Object.keys(ledger.ledger.files);
-  assert.ok(managed.length > 0);
-  assert.ok(
-    managed.every((relative) => relative.endsWith(".md")),
-    `Markdown だけ: ${managed.join(", ")}`,
+  const managedMarkdown = managed.filter((relative) => relative.endsWith(".md"));
+  assert.ok(managedMarkdown.length > 0);
+  assert.deepEqual(
+    managed.filter((relative) => relative.endsWith(".docx")).sort(),
+    managedMarkdown.map(docxOf).sort(),
+    "台帳に載るのは、Markdown とそれぞれの docx の添えだけ",
   );
+  assert.equal(managed.length, managedMarkdown.length * 2);
+  for (const relative of managedMarkdown.map(docxOf)) {
+    assert.ok(fs.existsSync(path.join(viewDirectory, relative)), `${relative} を書く`);
+  }
+  // 前の形の名前を、新しい形が書き直していないこと（now・README・archive は戻らない）。
+  for (const relative of ["now.md", "now.docx", "README.md", "archive"]) {
+    assert.ok(!fs.existsSync(path.join(viewDirectory, relative)), `${relative} は戻らない`);
+  }
 });
 
 test("#849 変わりが無ければ index も台帳も書かず、generated_at は変わった回の時刻を保つ", async (t) => {
@@ -729,7 +781,12 @@ test("#849 変わりが無ければ index も台帳も書かず、generated_at �
   // 記録が変われば、その回の時刻になる。
   database.save("task", { ...database.get("task", "task-inbox1"), title: "個人の件2" });
   const changed = await service.generateNow("test");
-  assert.deepEqual(changed.written, ["themes/_inbox.md", "index.md"]);
+  assert.deepEqual(changed.written, [
+    "themes/_inbox.docx",
+    "themes/_inbox.md",
+    "index.docx",
+    "index.md",
+  ]);
   assert.match(fs.readFileSync(indexPath, "utf8"), /generated_at: 2026-11-20T10:00:00\+09:00/);
 });
 
