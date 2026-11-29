@@ -188,6 +188,7 @@ export const IPC = {
   sharedSyncRepublish: "shared-sync:republish",
   sharedSyncRelocate: "shared-sync:relocate",
   sharedSyncResolve: "shared-sync:resolve",
+  connectionsSnapshot: "connections:snapshot",
   markdownFileExport: "markdown-file:export",
   markdownPdfExport: "markdown-pdf:export",
   sketchExport: "sketch:export",
@@ -481,6 +482,34 @@ export interface SyncAuthority {
   primaryDeviceId: string;
   /** 本体の指定の世代番号。指定が無ければ 0。 */
   epoch: number;
+}
+
+/** 同期フォルダに参加している端末（自分を含む。#840）。status.json が読めない端末は null の欄がある。 */
+export interface SyncPeerDevice {
+  deviceId: string;
+  self: boolean;
+  /** status.json の role（実行形態）。読めなければ null。 */
+  runtime: "desktop" | "headless" | null;
+  /** その端末が公開した最後の連番。 */
+  publishedThrough: number | null;
+  /** その端末の status.json の時刻（最後に来た時刻）。 */
+  at: string | null;
+  /** この端末がその端末の差分をどこまで取り込んだか。自分の行は null。 */
+  receivedThrough: number | null;
+}
+
+/** AI の作業を書いた AI ごとの、最後に書いた時刻と件数（#840）。 */
+export interface AgentWorkWriterSummary {
+  clientKind: string;
+  writtenBy: string;
+  clientLabel: string | null;
+  lastAt: string;
+  count: number;
+}
+
+export interface ConnectionsSnapshot {
+  peers: SyncPeerDevice[];
+  aiWriters: AgentWorkWriterSummary[];
 }
 
 export interface UnconvertedWaitings {
@@ -1091,6 +1120,10 @@ export interface ResearchDeskApi {
       result: { type: EntityType; entity: Entity; revisionId: string };
       status: SharedSyncStatus;
     }>;
+  };
+  connections: {
+    /** つなぎ先の 1 枚（#840）に要る、ほかの口に無い値。画面を開いている間だけ呼ぶ。 */
+    snapshot(): Promise<ConnectionsSnapshot>;
   };
   exports: {
     markdownFile(request: MarkdownFileExportRequest): Promise<MarkdownFileExportResult>;

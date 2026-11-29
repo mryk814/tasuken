@@ -1,6 +1,7 @@
 import { BrowserWindow, dialog, ipcMain } from "electron";
 
 import { IPC } from "../../shared/ipc/contracts";
+import type { AgentWorkWriterSummary, ConnectionsSnapshot } from "../../shared/ipc/contracts";
 import { entityTypes, type Entity, type EntityType } from "../../shared/types/workspace";
 import type { WorkspaceService } from "../services/workspaceService";
 import type { AutomaticSnapshotBackupService } from "../services/automaticSnapshotBackup";
@@ -68,6 +69,7 @@ interface WorkspaceRepository {
   saveMany(operations: unknown): Entity[];
   remove(type: EntityType, id: string): Entity | null;
   restore(type: EntityType, id: string): Entity | null;
+  summarizeAgentWorkWriters(): AgentWorkWriterSummary[];
 }
 
 function requireEntityType(value: unknown): EntityType {
@@ -723,6 +725,10 @@ export function registerIpc(
   ipcMain.handle(IPC.sharedSyncResolve, (_event, conflictId, choice) =>
     sharedSync.resolveConflict(requireId(conflictId), choice === "incoming" ? "incoming" : "local"),
   );
+  ipcMain.handle(IPC.connectionsSnapshot, async (): Promise<ConnectionsSnapshot> => ({
+    peers: await sharedSync.peerDevices(),
+    aiWriters: repository.summarizeAgentWorkWriters(),
+  }));
   ipcMain.handle(IPC.markdownFileExport, (_event, request) => service.exportMarkdownFile(request));
   ipcMain.handle(IPC.markdownPdfExport, (_event, request) => service.exportMarkdownPdf(request));
   ipcMain.handle(IPC.sketchExport, (_event, request) => service.exportSketch(request));

@@ -287,6 +287,9 @@ const api: ResearchDeskApi = {
     resolveConflict: (conflictId, choice) =>
       ipcRenderer.invoke(IPC.sharedSyncResolve, conflictId, choice),
   },
+  connections: {
+    snapshot: () => ipcRenderer.invoke(IPC.connectionsSnapshot),
+  },
   exports: {
     markdownFile: (request) => ipcRenderer.invoke(IPC.markdownFileExport, request),
     markdownPdf: (request) => ipcRenderer.invoke(IPC.markdownPdfExport, request),

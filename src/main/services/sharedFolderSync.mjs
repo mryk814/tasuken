@@ -910,6 +910,49 @@ export class SharedFolderSyncService {
     return true;
   }
 
+  /**
+   * つなぎ先の 1 枚（#840）に出す、同期フォルダに参加している端末の一覧（自分を含む）。
+   * 本人が画面を開いている間だけ呼ばれる（10 秒ごとの同期では他の端末の status.json を読まない
+   * Desktop の約束を崩さないため、ここで都度読む）。同期を使っていなければ空。
+   * receivedThrough はこの端末がその端末の差分をどこまで取り込んだか（自分の行は公開の進み）。
+   */
+  async peerDevices() {
+    if (!this.repository.getPreference("sharedSyncEnabled")) return [];
+    const directory = String(this.repository.getPreference("sharedSyncDirectory") || "");
+    if (!directory) return [];
+    const devicesRoot = path.join(directory, DEVICE_DIRECTORY);
+    let entries = [];
+    try {
+      entries = await fs.promises.readdir(devicesRoot, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const rows = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const deviceId = entry.name;
+      let status = null;
+      try {
+        const value = await readJson(path.join(devicesRoot, deviceId, DEVICE_STATUS_FILE));
+        if (isDeviceStatus(value, deviceId)) status = value;
+      } catch {
+        // 無い・壊れている端末も、参加している端末として出す（最後に来た時刻は分からない）。
+      }
+      const self = deviceId === this.repository.deviceId;
+      rows.push({
+        deviceId,
+        self,
+        runtime: status?.role ?? null,
+        publishedThrough: status?.publishedThrough ?? null,
+        at: status?.at ?? null,
+        receivedThrough: self ? null : this.repository.syncCursor(deviceId),
+      });
+    }
+    return rows.sort(
+      (a, b) => Number(b.self) - Number(a.self) || a.deviceId.localeCompare(b.deviceId),
+    );
+  }
+
   /** DBが公開済みの状態より古いと分かり、公開を止めている間はtrue。新しい書き込みも受けない方がよい。 */
   isPublishBlocked() {
     return this.sequenceRolledBack;

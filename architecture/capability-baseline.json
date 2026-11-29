@@ -35,6 +35,7 @@
         "attachments",
         "clipboard",
         "commands",
+        "connections",
         "conversationContext",
         "dialogs",
         "documents",

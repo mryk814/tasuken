@@ -241,6 +241,7 @@
         "tests/shared-folder-sync-relocation.test.mjs",
         "tests/primary-designation.test.mjs",
         "tests/sync-role-axes.test.mjs",
+        "tests/connection-rows.test.mjs",
         "tests/tasken-root.test.mjs",
         "tests/tasken-view.test.mjs",
         "tests/tasken-view-completed.test.mjs",

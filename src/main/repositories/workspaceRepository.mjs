@@ -1452,6 +1452,33 @@ export class WorkspaceDatabase {
       .map(parseRow);
   }
 
+  /**
+   * AI の作業を書いた AI ごとの、最後に書いた時刻と件数（つなぎ先の 1 枚、#840）。消した物も含む
+   * （本人が消しても、その AI が来た事実は変わらない）。書き手は client_kind と written_by の組。
+   */
+  summarizeAgentWorkWriters() {
+    return this.db
+      .prepare(
+        `SELECT json_extract(data_json, '$.client_kind') AS clientKind,
+                json_extract(data_json, '$.written_by') AS writtenBy,
+                MAX(json_extract(data_json, '$.client_label')) AS clientLabel,
+                MAX(created_at) AS lastAt,
+                COUNT(*) AS count
+           FROM entities
+          WHERE entity_type = 'agent_work_record'
+          GROUP BY clientKind, writtenBy
+          ORDER BY lastAt DESC`,
+      )
+      .all()
+      .map((row) => ({
+        clientKind: String(row.clientKind || ""),
+        writtenBy: String(row.writtenBy || ""),
+        clientLabel: row.clientLabel ? String(row.clientLabel) : null,
+        lastAt: String(row.lastAt || ""),
+        count: Number(row.count || 0),
+      }));
+  }
+
   /** 書き手がsince以降に書いたAIの作業の件数（消した物も含む）。1日の上限に使う。 */
   countAgentWorkRecordsWrittenSince(writtenBy, since) {
     return Number(
