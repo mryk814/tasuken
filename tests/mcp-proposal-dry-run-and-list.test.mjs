@@ -67,7 +67,8 @@ async function withMcp(run) {
     await server.close();
     await host.stop();
     database.db.close();
-    fs.rmSync(root, { recursive: true, force: true });
+    // 閉じた直後はまだ放されていないことがある（FAILURES.md の 2026-11-14 の追記）。
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 
