@@ -37,3 +37,5 @@ audit-shots/
 /output/
 /artifacts/
 __pycache__/
+# 試験が作業ツリーの直下に作る一時の置き場（止めた試験の残りを git add -A で拾わない）
+/.tasken-*/

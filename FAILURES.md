@@ -2,6 +2,14 @@
 
 このリポジトリで試して失敗したことと、その直し方・再発防止。ほかのリポジトリでも起きる失敗（PC・シェル・道具の癖）は `~/.codex/FAILURES.md` に書く。
 
+## 2026-11-29 止めた npm run ci の残りの試験が作業ツリーに一時の置き場を作り続け、次の lint が落ちた（#843）
+
+- しようとしたこと: 本体方式のレーン（#838〜#843）で、直しを入れるたびに裏で流していた `npm run ci` を止めて（Claude Code の TaskStop）、直した後に流し直す。
+- 起きたこと: 流し直した `npm run ci` の最初の `eslint .` が、作業ツリー直下の `.tasken-muse-media-test-*/headless.mjs`（試験が作る束ねたファイル）を読んで 31 件の error で落ちた。消してもう一度流すと、今度は `ENOENT: scandir ....tasken-core-wave5-integration-*` で eslint が止まった。その前にも、`git add -A` が `.tasken-muse-test-*/headless.mjs` を stage に拾い、lint-staged の prettier が ENOENT で commit を止めた。
+- 原因: 止めたのは親のシェルだけで、孫の `electron.exe --test tests/*.test.mjs` が残り、試験を流し続けていた。試験は作業ツリーの直下に `.tasken-*-test-*` などの一時の置き場を作って消すので、lint と `git add -A` がそれを拾った。
+- 直し方: 残っていた electron.exe を止め、一時の置き場を消した。
+- 再発防止: `eslint.config.mjs` の globalIgnores と `.gitignore` に `.tasken-*` を足した（試験の一時の置き場は lint も git も見ない）。孫の残りは道具の癖なので `~/.codex/FAILURES.md` に書いた。
+
 ## 2026-11-29 pre-commit の lint-staged が、並行の worktree の commit どうしで共有の stash を取り違えていた
 
 - しようとしたこと: 複数のエージェントが別々の worktree で並行して commit する。本人の決まりで、並行の worktree があるリポジトリでは `git stash` を使わない（refs/stash は全 worktree で一つ。2026-11-03・11-14 に pop が他人の書きかけを取った）。

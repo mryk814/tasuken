@@ -19,6 +19,9 @@ export default defineConfig([
     "output/**",
     "android-app/**/build/**",
     ".tmp/**",
+    // 試験が作業ツリーの直下に作る一時の置き場（.tasken-parity-test-* など）。止めた試験の残りで lint が
+    // 落ちないよう、また走っている試験が消す最中に読みに行かないよう、見ない。
+    ".tasken-*/**",
     "**/*.d.mts",
   ]),
   {
