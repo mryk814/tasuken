@@ -2,6 +2,14 @@
 
 このリポジトリで試して失敗したことと、その直し方・再発防止。ほかのリポジトリでも起きる失敗（PC・シェル・道具の癖）は `~/.codex/FAILURES.md` に書く。
 
+## 2026-11-29 pre-commit の lint-staged が、並行の worktree の commit どうしで共有の stash を取り違えていた
+
+- しようとしたこと: 複数のエージェントが別々の worktree で並行して commit する。本人の決まりで、並行の worktree があるリポジトリでは `git stash` を使わない（refs/stash は全 worktree で一つ。2026-11-03・11-14 に pop が他人の書きかけを取った）。
+- 起きたこと: commit のたびに pre-commit の `npx lint-staged` が「Backing up original state…」と出して stash を積み、消していた。lint-staged 17.3.0 は、積んだバックアップを後で `git stash list` から「何番目か」で数え直し、その番号で `stash drop`（失敗時は `stash apply`）する。使い捨てのリポジトリで worktree 3 つから同時に 15 回ずつ commit すると、手で積んだ stash（他人の書きかけの代わり）が一覧から消え、2 件の commit が `lint-staged automatic backup is missing!` と `Failed to clean up temporary files!` で止まり、バックアップが 3 件残った。本物の refs/stash にも 2026-11-08 の `lint-staged automatic backup`（ceffc5c5）が残っている。検証中にも、別のセッションの commit のバックアップが積まれて消えるのが見えた。
+- 原因: 数えてから drop するまでの間に、他の worktree の commit が積んだり消したりすると番号がずれる。lint-staged の設定ファイルでは stash を切れず、hook の引数でしか変えられない。
+- 直し方: `.husky/pre-commit` を `npx lint-staged --no-stash` にした。一部だけ stage したファイルの未 stage の変更は、stash でなく worktree ごとの .git の中の patch で隠して戻すので守られる。失うのは、タスクが失敗したときに整形の前へ巻き戻すことだけ（commit は止まり、未 stage の部分は戻り、整形の結果が stage に残る）。同じ使い捨てのリポジトリで 45 件すべて通り、手の stash も残った。tasuken の worktree 2 つで同時に commit しても refs/stash は動かなかった。
+- 再発防止: hook の `--no-stash` と、その理由を hook の中に書いた。`--hide-unstaged` / `--hide-all` は `stash push` を使うので足さない。worktree によっては per-worktree の `core.hooksPath` が本体の `.husky/_` を絶対パスで指していて、本体の checkout の `.husky/pre-commit` が走る（自分の `.husky/_` を持つ worktree は自分の枝の版が走る）。この直しは、本体の checkout が main を取り込み、古い枝を載せ直すまで、それぞれに届かない。
+
 ## 2026-11-29 View の書き出しを Promise にした枝を main に載せ直したら、main で増えた呼び手の試験が落ちた（#850）
 
 - しようとしたこと: #850 で `TaskenViewService.generateNow` を Promise を返す形にし（試し直しの待ちで main を止めないため）、呼び手の試験に await を付けた。レビューの後、枝を新しい origin/main に載せ直して `npm run ci` を流した。
