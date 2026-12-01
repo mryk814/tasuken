@@ -1,65 +1,65 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  IconCalendarPlus,
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconDiamond,
+  IconFolder,
   IconGripVertical,
+  IconLink,
   IconPlus,
   IconPresentationAnalytics,
+  IconRotate2,
+  IconSparkles,
+  IconSquareCheck,
   IconTrash,
 } from "@tabler/icons-react";
 
+import { workspaceApi } from "../../../services/workspaceApi";
 import { todayIso } from "../../../utils/dataFormat.js";
 import { usePreference } from "../../../utils/usePreference";
-import type { Item, PageProps, SaveOperation } from "../types";
+import type { Entity, PageProps, SaveOperation } from "../types";
 import { themeColor } from "../lib/domain";
-import { daysBetween, formatDate, localDateIso, uuid } from "../lib/format";
+import { addDays, daysBetween, formatDate, localDateIso, uuid } from "../lib/format";
 import {
-  buildTimelineRows,
+  buildTaskScheduleMap,
+  buildWbsTimelineRows,
+  collectUnseenAiBatches,
+  roadmapDataRange,
+  roadmapRowStateInput,
   scaleFromDayWidth,
   timelineItemScheduleKind,
   timelineItemState,
   ZOOM_PRESETS,
   MIN_DAY_WIDTH,
   MAX_DAY_WIDTH,
+  type RoadmapTaskRowData,
 } from "../lib/timeline";
 import { SCHEDULE_KIND_LABELS, TIMELINE_ITEM_STATE_LABELS } from "../domain-model/labels";
+import { buildSaveScheduleOperations, buildSaveTaskOperations } from "../domain-model/persistence";
+import type { Schedule, Task, TaskDependency, TaskKind } from "../domain-model/types";
 import {
   type ConnectingState,
+  type DragMode,
   type SelectedDependency,
   DependencyOverlay,
-  GanttItemRow,
   LightningOverlay,
-  MilestoneLane,
   TimeAxis,
+  WBS_ITEM_ROW_HEIGHT,
+  WBS_THEME_ROW_HEIGHT,
+  WbsGanttRow,
   ganttGridBackground,
-  ganttRowHeight,
 } from "../components/gantt";
+import { AiCreationMark } from "../components/AiCreationMark";
 import {
   Button,
+  EmptyState,
   PageHeader,
   StatusBadge,
   ThemePickerSelect,
   ToolbarOverflow,
 } from "../components/common";
 import { SlideTimelineDialog } from "../components/SlideTimelineDialog";
-import {
-  isTimelineCompleted,
-  legacyTimelineWorkspace,
-  timelineAddDependencyOperations,
-  findPlanDependencyId,
-  timelineItemDateSpan,
-  timelineItemHasSchedule,
-  timelineItemLevel,
-  timelineItemStatusLabel,
-  timelineItemStatusValue,
-  timelineReparentItemDraft,
-  timelineSaveItemOperations,
-  timelineShiftItemDraft,
-  timelineThemeId,
-  timelineResolveParentPlanNodeId,
-} from "../domain-model/compat/timelineProjection";
-import type { PlanNode, Schedule } from "../domain-model/types";
-
-type DragMode = "move" | "start" | "end";
 
 interface TimelineUndo {
   label: string;
@@ -77,6 +77,7 @@ interface TimelinePrefs {
   themeCollapseTouched?: boolean;
   scrollLeft: number;
 }
+
 /**
  * 常設するのは中長期のscaleだけ（#318）。週間はTodayの実行管理と役割が重なり
  * 利用実績もないため、廃止せずmenuへ畳む。
@@ -89,6 +90,12 @@ const RANGE_BUFFER_OPTIONS = [
   { value: 3, label: "前後3か月" },
   { value: 6, label: "前後6か月" },
 ] as const;
+
+const KIND_LABELS: Record<TaskKind, string> = {
+  period: "フェーズ",
+  milestone: "マイルストーン",
+  task: "タスク",
+};
 
 function fiscalYearStart(today: string): number {
   const date = new Date(`${today}T00:00:00`);
@@ -106,23 +113,82 @@ function themeLabel(theme: { name?: string } | null | undefined, fallback = "個
   return theme?.name || fallback;
 }
 
-function sameTimelineItemShape(a: Item, b: Item): boolean {
-  const aSpan = timelineItemDateSpan(a);
-  const bSpan = timelineItemDateSpan(b);
-  return (
-    aSpan.start === bSpan.start &&
-    aSpan.end === bSpan.end &&
-    a.due_date === b.due_date &&
-    a.parent_item_id === b.parent_item_id &&
-    timelineThemeId(a) === timelineThemeId(b)
-  );
+function defaultRangeForKind(kind: TaskKind, today: string): { start: string; end: string } {
+  if (kind === "milestone") return { start: today, end: today };
+  if (kind === "period") return { start: today, end: addDays(today, 29) };
+  return { start: today, end: addDays(today, 6) };
+}
+
+function buildScheduleEntity(
+  existing: Schedule | null,
+  taskId: string,
+  startDate: string | null,
+  endDate: string | null,
+  taskKind: TaskKind,
+): Schedule {
+  const normalizedStart = taskKind === "milestone" ? endDate || startDate : startDate;
+  const normalizedEnd = taskKind === "milestone" ? endDate || startDate : endDate;
+  const isRange = Boolean(normalizedStart && normalizedEnd && normalizedEnd > normalizedStart);
+  return {
+    ...(existing || {}),
+    id: existing?.id || uuid(),
+    owner_type: "task",
+    owner_id: taskId,
+    start_date: normalizedStart,
+    end_date: normalizedEnd,
+    date_kind: isRange
+      ? "range"
+      : normalizedEnd && !normalizedStart
+        ? "deadline"
+        : normalizedStart || normalizedEnd
+          ? "point"
+          : "unknown",
+    range_semantics: isRange ? (existing?.range_semantics ?? null) : null,
+    confidence: existing?.confidence || "tentative",
+    granularity: existing?.granularity || "day",
+  };
+}
+
+function hasDependencyCycle(
+  dependencies: TaskDependency[],
+  successorId: string,
+  predecessorId: string,
+): boolean {
+  if (successorId === predecessorId) return true;
+  const adj = new Map<string, string[]>();
+  for (const dep of dependencies) {
+    const list = adj.get(dep.task_id) || [];
+    list.push(dep.depends_on_task_id);
+    adj.set(dep.task_id, list);
+  }
+  const visited = new Set<string>();
+  const stack = [predecessorId];
+  while (stack.length) {
+    const current = stack.pop()!;
+    if (current === successorId) return true;
+    if (visited.has(current)) continue;
+    visited.add(current);
+    for (const next of adj.get(current) || []) stack.push(next);
+  }
+  return false;
+}
+
+function isDescendantOf(tasks: Task[], candidateId: string, ancestorId: string): boolean {
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const visited = new Set<string>();
+  let current: string | null | undefined = candidateId;
+  while (current && !visited.has(current)) {
+    if (current === ancestorId) return true;
+    visited.add(current);
+    current = byId.get(current)?.parent_task_id;
+  }
+  return false;
 }
 
 export function TimelinePage({
   data,
   domain: v2,
   themes,
-  items,
   openDrawer,
   saveEntity,
   saveEntities,
@@ -137,8 +203,7 @@ export function TimelinePage({
     showDependencies,
     showLightning,
     rangeBufferMonths = 0,
-    collapsedThemes,
-    themeCollapseTouched = false,
+    collapsedThemes = [],
     scrollLeft = 0,
   } = prefs;
   const scale = scaleFromDayWidth(dayWidth);
@@ -148,45 +213,457 @@ export function TimelinePage({
   const setCollapsedThemes = (next: string[] | ((current: string[]) => string[])) => {
     setPrefs((current) => ({
       ...current,
-      collapsedThemes: typeof next === "function" ? next(current.collapsedThemes) : next,
+      collapsedThemes: typeof next === "function" ? next(current.collapsedThemes || []) : next,
       themeCollapseTouched: true,
     }));
   };
+
+  const [collapsedNodes, setCollapsedNodes] = useState<string[]>([]);
+  const [showUnscheduledTasks, setShowUnscheduledTasks] = useState(false);
   const [connecting, setConnecting] = useState<ConnectingState | null>(null);
   const [connectMode, setConnectMode] = useState(false);
   const [selectedDep, setSelectedDep] = useState<SelectedDependency | null>(null);
-  const [selectedTimelineItemId, setSelectedTimelineItemId] = useState<string | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState<{ id: string; value: string } | null>(null);
   const [draggingSortId, setDraggingSortId] = useState<string | null>(null);
   const [dropSortTargetId, setDropSortTargetId] = useState<string | null>(null);
   const [slideTimelineOpen, setSlideTimelineOpen] = useState(false);
-  const [optimisticTimelineItems, setOptimisticTimelineItems] = useState<Record<string, Item>>({});
+  const [batchBusyId, setBatchBusyId] = useState<string | null>(null);
+  const [optimisticSchedules, setOptimisticSchedules] = useState<Record<string, Schedule>>({});
+
   const scrollRef = useRef<HTMLDivElement>(null);
   const scrollSaveTimer = useRef<number | null>(null);
-  const canvasRef = useRef<HTMLDivElement>(null);
   const undoStack = useRef<TimelineUndo[]>([]);
-  const timelineWorkspace = legacyTimelineWorkspace(data, v2);
-  const persistedTimelineItems = timelineWorkspace.items || [];
-  const timelineItems = persistedTimelineItems.map(
-    (item) => optimisticTimelineItems[item.id] || item,
-  );
-  const timelineDependencies = timelineWorkspace.dependencies || [];
+
+  const tasks = v2.tasks;
+  const persistedScheduleMap = useMemo(() => buildTaskScheduleMap(v2.schedules), [v2.schedules]);
+  const schedules = useMemo(() => {
+    const merged: Schedule[] = [];
+    const overridden = new Set<string>();
+    for (const schedule of v2.schedules) {
+      if (schedule.owner_type === "task" && optimisticSchedules[schedule.owner_id]) {
+        merged.push(optimisticSchedules[schedule.owner_id]);
+        overridden.add(schedule.owner_id);
+      } else {
+        merged.push(schedule);
+      }
+    }
+    for (const [taskId, schedule] of Object.entries(optimisticSchedules)) {
+      if (!overridden.has(taskId)) merged.push(schedule);
+    }
+    return merged;
+  }, [v2.schedules, optimisticSchedules]);
+  const dependencies = v2.task_dependencies;
 
   useEffect(() => {
-    if (!Object.keys(optimisticTimelineItems).length) return;
-    setOptimisticTimelineItems((current) => {
+    if (!Object.keys(optimisticSchedules).length) return;
+    setOptimisticSchedules((current) => {
       let changed = false;
       const next = { ...current };
-      for (const [id, optimistic] of Object.entries(current)) {
-        const persisted = persistedTimelineItems.find((item) => item.id === id);
-        if (!persisted || sameTimelineItemShape(persisted, optimistic)) {
-          delete next[id];
+      for (const [taskId, opt] of Object.entries(current)) {
+        const persisted = persistedScheduleMap.get(taskId);
+        if (
+          persisted &&
+          persisted.start_date === opt.start_date &&
+          persisted.end_date === opt.end_date
+        ) {
+          delete next[taskId];
           changed = true;
         }
       }
       return changed ? next : current;
     });
-  }, [optimisticTimelineItems, persistedTimelineItems]);
+  }, [optimisticSchedules, persistedScheduleMap]);
+
+  const rows = useMemo(
+    () =>
+      buildWbsTimelineRows({
+        tasks,
+        schedules,
+        dependencies,
+        themes,
+        themeFilter,
+        showCompleted,
+        showUnscheduledTasks,
+        collapsedThemes,
+        collapsedNodes,
+      }),
+    [
+      tasks,
+      schedules,
+      dependencies,
+      themes,
+      themeFilter,
+      showCompleted,
+      showUnscheduledTasks,
+      collapsedThemes,
+      collapsedNodes,
+    ],
+  );
+
+  const unseenBatches = useMemo(
+    () => collectUnseenAiBatches(tasks, themeFilter),
+    [tasks, themeFilter],
+  );
+
+  const groupKeys = useMemo(
+    () => rows.filter((entry) => entry.rowType === "theme").map((entry) => entry.groupKey),
+    [rows],
+  );
+  const allThemesCollapsed =
+    groupKeys.length > 0 && groupKeys.every((key) => collapsedThemes.includes(key));
+
+  const dataExtent = useMemo(() => roadmapDataRange(rows, today, 45), [rows, today]);
+  const baseFiscal = useMemo(
+    () => fiscalRange(today, rangeBufferMonths),
+    [today, rangeBufferMonths],
+  );
+  const range = useMemo(
+    () => ({
+      start: dataExtent.start < baseFiscal.start ? dataExtent.start : baseFiscal.start,
+      end: dataExtent.end > baseFiscal.end ? dataExtent.end : baseFiscal.end,
+    }),
+    [dataExtent, baseFiscal],
+  );
+  const totalDays = Math.max(1, daysBetween(range.start, range.end));
+  const canvasWidth = Math.max(900, Math.round(totalDays * dayWidth));
+  const todayPercent = Math.max(
+    0,
+    Math.min(100, (daysBetween(range.start, today) / totalDays) * 100),
+  );
+  const gridImage = useMemo(
+    () => ganttGridBackground(range.start, range.end, dayWidth),
+    [range.start, range.end, dayWidth],
+  );
+
+  function pushUndo(entry: TimelineUndo) {
+    undoStack.current = [...undoStack.current.slice(-19), entry];
+  }
+
+  async function undoTimelineOperation() {
+    const entry = undoStack.current.pop();
+    if (!entry) {
+      setToast("元に戻せる工程表操作はありません。");
+      return;
+    }
+    try {
+      await entry.run();
+      setToast(`${entry.label}を元に戻しました。`);
+    } catch {
+      setToast("元に戻せませんでした。変更後のデータを確認してください。");
+    }
+  }
+
+  const initialScrollDoneRef = useRef(false);
+
+  const scrollToToday = useCallback(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const targetX = (daysBetween(range.start, today) / totalDays) * canvasWidth;
+    scroller.scrollLeft = Math.max(0, targetX - scroller.clientWidth * 0.45);
+  }, [range.start, today, totalDays, canvasWidth]);
+
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller || !preferenceLoad.isReady || initialScrollDoneRef.current) return;
+    initialScrollDoneRef.current = true;
+    if (scrollLeft > 0) scroller.scrollLeft = scrollLeft;
+    else scrollToToday();
+  }, [preferenceLoad.isReady, scrollLeft, scrollToToday]);
+
+  function applyZoomPreset(nextDayWidth: number) {
+    updatePrefs({ dayWidth: nextDayWidth });
+    requestAnimationFrame(() => {
+      const scroller = scrollRef.current;
+      if (!scroller) return;
+      const nextCanvasWidth = Math.max(900, Math.round(totalDays * nextDayWidth));
+      const targetX = (daysBetween(range.start, today) / totalDays) * nextCanvasWidth;
+      scroller.scrollLeft = Math.max(0, targetX - scroller.clientWidth * 0.45);
+    });
+  }
+
+  function handleScroll() {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    if (scrollSaveTimer.current) window.clearTimeout(scrollSaveTimer.current);
+    scrollSaveTimer.current = window.setTimeout(() => {
+      updatePrefs({ scrollLeft: Math.round(scroller.scrollLeft) });
+    }, 250);
+  }
+
+  async function saveTaskAndSchedule(
+    task: Task,
+    schedule: Schedule | null,
+    message?: string,
+  ): Promise<void> {
+    const ops: SaveOperation[] = [...buildSaveTaskOperations(task)];
+    if (schedule) ops.push(...buildSaveScheduleOperations(schedule));
+    await saveEntities(ops, message);
+  }
+
+  async function handleCreateItem(
+    themeId: string | null,
+    kind: TaskKind,
+    parentTaskId: string | null = null,
+  ) {
+    const siblings = tasks.filter(
+      (task) =>
+        (task.project_id || null) === themeId && (task.parent_task_id || null) === parentTaskId,
+    );
+    const maxOrder = siblings.reduce(
+      (max, entry) =>
+        typeof entry.sort_order === "number" ? Math.max(max, entry.sort_order) : max,
+      -1,
+    );
+    const id = uuid();
+    const span = defaultRangeForKind(kind, today);
+    const title =
+      kind === "period"
+        ? "新しいフェーズ"
+        : kind === "milestone"
+          ? "新しいマイルストーン"
+          : "新しいタスク";
+    const task: Task = {
+      id,
+      title,
+      project_id: themeId,
+      parent_task_id: parentTaskId,
+      task_kind: kind,
+      sort_order: maxOrder + 1,
+      state: "todo",
+      priority: "normal",
+      requester: "self",
+      created_at: new Date().toISOString(),
+    };
+    const schedule = buildScheduleEntity(null, id, span.start, span.end, kind);
+    // 親が折りたたまれている場合は自動で展開して新規行を見せる
+    if (parentTaskId) {
+      setCollapsedNodes((current) => current.filter((nodeId) => nodeId !== parentTaskId));
+    }
+    if (themeId && collapsedThemes.includes(themeId)) {
+      setCollapsedThemes((current) => current.filter((key) => key !== themeId));
+    }
+    await saveTaskAndSchedule(task, schedule, `${KIND_LABELS[kind]}を追加しました。`);
+    setSelectedTaskId(id);
+    setEditingTitle({ id, value: title });
+  }
+
+  async function commitInlineRename(task: Task, rawValue: string) {
+    const trimmed = rawValue.trim();
+    setEditingTitle(null);
+    if (!trimmed || trimmed === task.title) return;
+    const previousTitle = task.title;
+    const updated: Task = { ...task, title: trimmed };
+    await saveEntities(buildSaveTaskOperations(updated), "名前を変更しました。");
+    pushUndo({
+      label: "名前変更",
+      run: async () => {
+        await saveEntities(buildSaveTaskOperations({ ...updated, title: previousTitle }));
+      },
+    });
+  }
+
+  async function handleMoveBar(row: RoadmapTaskRowData, delta: number, mode: DragMode) {
+    if (!delta) return;
+    const baseStart = row.ownStart || row.displayStart || today;
+    const baseEnd = row.ownEnd || row.displayEnd || baseStart;
+    let nextStart = baseStart;
+    let nextEnd = baseEnd;
+    if (row.taskKind === "milestone") {
+      nextStart = addDays(baseEnd, delta);
+      nextEnd = nextStart;
+    } else if (mode === "move") {
+      nextStart = addDays(baseStart, delta);
+      nextEnd = addDays(baseEnd, delta);
+    } else if (mode === "start") {
+      nextStart = addDays(baseStart, delta);
+      if (nextStart > nextEnd) nextStart = nextEnd;
+    } else {
+      nextEnd = addDays(baseEnd, delta);
+      if (nextEnd < nextStart) nextEnd = nextStart;
+    }
+    const previousSchedule = row.schedule;
+    const nextSchedule = buildScheduleEntity(
+      previousSchedule,
+      row.task.id,
+      nextStart,
+      nextEnd,
+      row.taskKind,
+    );
+    setOptimisticSchedules((current) => ({ ...current, [row.task.id]: nextSchedule }));
+    try {
+      await saveEntities(buildSaveScheduleOperations(nextSchedule), "日程を更新しました。");
+      pushUndo({
+        label: "日程変更",
+        run: async () => {
+          if (previousSchedule) {
+            await saveEntities(buildSaveScheduleOperations(previousSchedule));
+          } else {
+            await removeEntityQuiet("schedule", nextSchedule.id);
+          }
+        },
+      });
+    } catch {
+      setOptimisticSchedules((current) => {
+        const next = { ...current };
+        delete next[row.task.id];
+        return next;
+      });
+    }
+  }
+
+  async function handleCreateRange(row: RoadmapTaskRowData, startDate: string, endDate: string) {
+    const nextSchedule = buildScheduleEntity(
+      row.schedule,
+      row.task.id,
+      startDate,
+      endDate,
+      row.taskKind,
+    );
+    setOptimisticSchedules((current) => ({ ...current, [row.task.id]: nextSchedule }));
+    await saveEntities(buildSaveScheduleOperations(nextSchedule), "日程を設定しました。");
+    pushUndo({
+      label: "日程設定",
+      run: async () => {
+        if (row.schedule) await saveEntities(buildSaveScheduleOperations(row.schedule));
+        else await removeEntityQuiet("schedule", nextSchedule.id);
+      },
+    });
+  }
+
+  async function handleDeleteTask(task: Task) {
+    await removeEntityQuiet("task", task.id);
+    if (selectedTaskId === task.id) setSelectedTaskId(null);
+    setToast(`「${task.title}」を削除しました。`);
+  }
+
+  async function handleConnectStep(row: RoadmapTaskRowData) {
+    if (!connecting) {
+      setConnecting({ sourceId: row.task.id, sourceTitle: row.task.title });
+      return;
+    }
+    if (connecting.sourceId === row.task.id) {
+      setConnecting(null);
+      return;
+    }
+    const predecessorId = connecting.sourceId;
+    const successorId = row.task.id;
+    const exists = dependencies.some(
+      (dep) => dep.task_id === successorId && dep.depends_on_task_id === predecessorId,
+    );
+    if (exists) {
+      setToast("この依存関係は既に登録されています。", "warning");
+      setConnecting(null);
+      return;
+    }
+    if (hasDependencyCycle(dependencies, successorId, predecessorId)) {
+      setToast("循環する依存関係は作成できません。", "danger");
+      setConnecting(null);
+      return;
+    }
+    const dep: Entity = {
+      id: uuid(),
+      task_id: successorId,
+      depends_on_task_id: predecessorId,
+      dependency_type: "finish_to_start",
+    };
+    await saveEntity("task_dependency", dep);
+    setToast("依存関係を追加しました。");
+    pushUndo({
+      label: "依存追加",
+      run: async () => {
+        await removeEntityQuiet("task_dependency", dep.id);
+      },
+    });
+    setConnecting(null);
+    if (!connectMode) setConnectMode(false);
+  }
+
+  async function handleDeleteDependency(sel: SelectedDependency) {
+    await removeEntityQuiet("task_dependency", sel.dependency.id);
+    setSelectedDep(null);
+    setToast("依存関係を削除しました。");
+    pushUndo({
+      label: "依存削除",
+      run: async () => {
+        await saveEntity("task_dependency", sel.dependency as unknown as Entity);
+      },
+    });
+  }
+
+  async function handleReorderDrop(sourceId: string, targetRow: RoadmapTaskRowData) {
+    setDraggingSortId(null);
+    setDropSortTargetId(null);
+    if (!sourceId || sourceId === targetRow.task.id) return;
+    const sourceTask = tasks.find((task) => task.id === sourceId);
+    if (!sourceTask) return;
+    if (isDescendantOf(tasks, targetRow.task.id, sourceTask.id)) {
+      setToast("自分の子孫の下には移動できません。", "warning");
+      return;
+    }
+    const targetParentId =
+      targetRow.taskKind === "period" && sourceTask.parent_task_id !== targetRow.task.id
+        ? targetRow.task.id
+        : (targetRow.task.parent_task_id ?? null);
+    const targetThemeId = targetRow.task.project_id ?? null;
+    const siblings = tasks
+      .filter(
+        (task) =>
+          task.id !== sourceTask.id &&
+          (task.project_id ?? null) === targetThemeId &&
+          (task.parent_task_id ?? null) === targetParentId,
+      )
+      .sort((a, b) => (a.sort_order ?? 9999) - (b.sort_order ?? 9999));
+
+    const insertIndex =
+      targetParentId === targetRow.task.id
+        ? siblings.length
+        : Math.max(
+            0,
+            siblings.findIndex((entry) => entry.id === targetRow.task.id),
+          );
+    const reordered = [...siblings];
+    reordered.splice(insertIndex, 0, {
+      ...sourceTask,
+      project_id: targetThemeId,
+      parent_task_id: targetParentId,
+    });
+    const ops: SaveOperation[] = reordered.flatMap((entry, index) =>
+      buildSaveTaskOperations({ ...entry, sort_order: index }),
+    );
+    if (targetParentId) {
+      setCollapsedNodes((current) => current.filter((id) => id !== targetParentId));
+    }
+    await saveEntities(ops, "並び順を更新しました。");
+  }
+
+  async function handleMarkBatchSeen(commandId: string) {
+    setBatchBusyId(commandId);
+    try {
+      const result = await workspaceApi.markAiBatchSeen(commandId);
+      setToast(`${result.updatedCount}件のAI工程案を確認済みにしました。`, "success");
+    } catch {
+      setToast("確認状態を保存できませんでした。", "danger");
+    } finally {
+      setBatchBusyId(null);
+    }
+  }
+
+  async function handleUndoBatch(commandId: string) {
+    setBatchBusyId(commandId);
+    try {
+      const result = await workspaceApi.undoAiChange(commandId);
+      if (result.stopped) {
+        setToast(result.stopped.message, "warning");
+      } else {
+        setToast("AI工程案のバッチを取り消しました。", "success");
+      }
+    } catch {
+      setToast("バッチを取り消せませんでした。", "danger");
+    } finally {
+      setBatchBusyId(null);
+    }
+  }
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -209,946 +686,645 @@ export function TimelinePage({
         setConnecting(null);
         setConnectMode(false);
         setSelectedDep(null);
-        setSelectedTimelineItemId(null);
+        setSelectedTaskId(null);
+        setEditingTitle(null);
       }
-      if ((event.key === "Delete" || event.key === "Backspace") && selectedDep) {
+      if ((event.key === "Delete" || event.key === "Backspace") && selectedDep && !inInput) {
         event.preventDefault();
-        void deleteDependency(selectedDep);
-        return;
-      }
-      if (
-        (event.key === "Delete" || event.key === "Backspace") &&
-        selectedTimelineItemId &&
-        !inInput
-      ) {
-        const item = timelineItems.find((entry) => entry.id === selectedTimelineItemId);
-        if (item && timelineItemLevel(item) === "plan") {
-          event.preventDefault();
-          void deleteItem(item);
-        }
+        void handleDeleteDependency(selectedDep);
       }
     };
     addEventListener("keydown", onKeyDown);
     return () => removeEventListener("keydown", onKeyDown);
-  }, [selectedDep, selectedTimelineItemId, timelineItems]);
+  }, [selectedDep]);
 
-  function pushUndo(entry: TimelineUndo) {
-    undoStack.current = [...undoStack.current.slice(-19), entry];
+  function rowHint(row: RoadmapTaskRowData): string {
+    const start = row.displayStart ? formatDate(row.displayStart) : "未設定";
+    const end = row.displayEnd ? formatDate(row.displayEnd) : "未設定";
+    const dateText =
+      row.taskKind === "milestone"
+        ? `日付: ${end}`
+        : start === end
+          ? `日付: ${start}`
+          : `期間: ${start} 〜 ${end}`;
+    return `${KIND_LABELS[row.taskKind]} / ${dateText}${row.isSummaryBar ? "（子孫の集約）" : ""}`;
   }
 
-  async function undoTimelineOperation() {
-    const entry = undoStack.current.pop();
-    if (!entry) {
-      setToast("元に戻せるガント操作はありません。");
-      return;
-    }
-    try {
-      await entry.run();
-      setToast(`${entry.label}を元に戻しました。`);
-    } catch {
-      setToast("元に戻せませんでした。変更後のデータを確認してください。");
-    }
-  }
-
-  async function deleteDependency(sel: SelectedDependency) {
-    try {
-      const domainDependencyId = findPlanDependencyId(sel.dependency, v2);
-      const depId = domainDependencyId || sel.dependency.id;
-      const planDep = v2.plan_dependencies.find((pd) => pd.id === depId);
-      await removeEntityQuiet("plan_dependency", depId);
-      pushUndo({
-        label: "依存削除",
-        run: async () => {
-          if (planDep) {
-            await saveEntity("plan_dependency", planDep as unknown as Record<string, unknown>);
-          }
-        },
-      });
-      setToast("依存を削除しました。Ctrl+Zで元に戻せます。");
-    } catch {
-      setToast("依存を削除できませんでした。");
-    }
-    setSelectedDep(null);
-  }
-
-  const handleConnect = useCallback(
-    async (target: Item) => {
-      if (!connecting) return;
-      if (target.id === connecting.sourceId) {
-        setConnecting(null);
-        return;
-      }
-      const exists = timelineDependencies.some(
-        (d) => d.source_item_id === connecting.sourceId && d.target_item_id === target.id,
-      );
-      if (exists) {
-        setToast("この依存関係はすでに登録されています。");
-        setConnecting(null);
-        return;
-      }
-      try {
-        const result = timelineAddDependencyOperations(connecting.sourceId, target.id, v2);
-        if (result) {
-          await saveEntities(result.ops, `依存を追加: ${connecting.sourceTitle} → ${target.title}`);
-          const depId = result.planDepId;
-          pushUndo({
-            label: "依存追加",
-            run: async () => {
-              await removeEntityQuiet("plan_dependency", depId);
-            },
-          });
-        } else {
-          setToast("対応する計画ノードが見つかりません。先にPlanNodeを追加してください。");
-        }
-      } catch {
-        // saveEntity already shows error toast
-      }
-      setConnecting(null);
-      setConnectMode(false);
-    },
-    [connecting, timelineDependencies, v2, saveEntity, saveEntities, setToast],
-  );
-
-  function startConnecting(item: Item) {
-    if (!connecting && !connectMode) return;
-    if (!connecting || !connecting.sourceId) {
-      setConnecting({ sourceId: item.id, sourceTitle: item.title });
-    } else {
-      handleConnect(item);
-    }
-  }
-
-  function handleCtrlClick(item: Item) {
-    if (!connecting) {
-      setConnecting({ sourceId: item.id, sourceTitle: item.title });
-      setSelectedDep(null);
-    } else {
-      handleConnect(item);
-    }
-  }
-
-  function selectTimelineItem(item: Item) {
-    setSelectedTimelineItemId(item.id);
-    setSelectedDep(null);
-  }
-  const range = fiscalRange(today, rangeBufferMonths);
-  const visibleTimelineItems = timelineItems.filter((item) => {
-    if (!showCompleted && isTimelineCompleted(item)) return false;
-    if (themeFilter !== "all" && timelineThemeId(item) !== themeFilter) return false;
-    return true;
-  });
-  const rows = buildTimelineRows({ items: visibleTimelineItems, themes, collapsedThemes, scale });
-  const groupKeys = rows
-    .filter((row) => row.rowType === "theme")
-    .map((row) => (row as Extract<typeof row, { rowType: "theme" }>).groupKey);
-  // 一括開閉は一つのtoggleにする（#318）。すべて畳んでいるときだけ「展開」を出す。
-  const allThemesCollapsed =
-    groupKeys.length > 0 && groupKeys.every((key) => collapsedThemes.includes(key));
-  // 初回表示で全テーマを展開しない。ユーザーが開閉を選んだ後はその状態を尊重する。
-  const didDefaultThemeCollapse = useRef(false);
-  useEffect(() => {
-    if (!preferenceLoad.isReady || didDefaultThemeCollapse.current) return;
-    didDefaultThemeCollapse.current = true;
-    if (themeCollapseTouched || collapsedThemes.length > 0 || groupKeys.length < 2) return;
-    setPrefs((current) => ({
-      ...current,
-      collapsedThemes: groupKeys,
-      themeCollapseTouched: true,
-    }));
-  }, [preferenceLoad.isReady, themeCollapseTouched, collapsedThemes.length, groupKeys, setPrefs]);
-
-  /** 表示倍率の変更。中心位置を保ったまま拡大縮小する。 */
-  function applyZoom(nextDayWidth: number) {
-    const scroll = scrollRef.current;
-    if (scroll) {
-      const cx = scroll.clientWidth / 2;
-      pendingScroll.current = { cursorDayOffset: daysBetween(range.start, today), mouseX: cx };
-    }
-    updatePrefs({ dayWidth: nextDayWidth });
-  }
-  const days = Math.max(1, daysBetween(range.start, range.end));
-  const canvasWidth = Math.round(days * dayWidth);
-  const gridBackground = ganttGridBackground(range.start, range.end, dayWidth);
-  const todayLeft = (daysBetween(range.start, today) / days) * 100;
-  const outsideCount = visibleTimelineItems.filter((item) => {
-    const span = timelineItemDateSpan(item);
-    const start = span.start || span.end;
-    const end = span.end || span.start;
-    return start && end && (end < range.start || start > range.end);
-  }).length;
-
-  const didInitialScroll = useRef(false);
-  useLayoutEffect(() => {
-    if (!preferenceLoad.isReady || didInitialScroll.current || !scrollRef.current) return;
-    const element = scrollRef.current;
-    const maxScrollLeft = Math.max(0, element.scrollWidth - element.clientWidth);
-    const defaultScrollLeft = Math.max(
-      0,
-      (element.scrollWidth * todayLeft) / 100 - element.clientWidth / 2,
-    );
-    element.scrollLeft = Math.max(
-      0,
-      Math.min(maxScrollLeft, preferenceLoad.hasStoredValue ? scrollLeft : defaultScrollLeft),
-    );
-    didInitialScroll.current = true;
-  }, [canvasWidth, preferenceLoad.hasStoredValue, preferenceLoad.isReady, scrollLeft, todayLeft]);
-
-  function rememberScrollPosition() {
-    if (scrollSaveTimer.current !== null) window.clearTimeout(scrollSaveTimer.current);
-    scrollSaveTimer.current = window.setTimeout(() => {
-      scrollSaveTimer.current = null;
-      const element = scrollRef.current;
-      if (element) updatePrefs({ scrollLeft: Math.round(element.scrollLeft) });
-    }, 250);
-  }
-
-  useEffect(
-    () => () => {
-      if (scrollSaveTimer.current !== null) window.clearTimeout(scrollSaveTimer.current);
-    },
-    [],
-  );
-
-  const dayWidthRef = useRef(dayWidth);
-  dayWidthRef.current = dayWidth;
-  const pendingScroll = useRef<{ cursorDayOffset: number; mouseX: number } | null>(null);
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey && !e.metaKey) return;
-      e.preventDefault();
-      const mouseX = e.clientX - el.getBoundingClientRect().left;
-      const cursorDayOffset = (el.scrollLeft + mouseX) / dayWidthRef.current;
-      const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
-      const next = Math.min(MAX_DAY_WIDTH, Math.max(MIN_DAY_WIDTH, dayWidthRef.current * factor));
-      if (Math.abs(next - dayWidthRef.current) > 0.01) {
-        pendingScroll.current = { cursorDayOffset, mouseX };
-        updatePrefs({ dayWidth: next });
-      }
-    };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
-  }, []);
-
-  useLayoutEffect(() => {
-    if (pendingScroll.current && scrollRef.current) {
-      const { cursorDayOffset, mouseX } = pendingScroll.current;
-      const nextScrollLeft = cursorDayOffset * dayWidth - mouseX;
-      const maxScrollLeft = Math.max(
-        0,
-        scrollRef.current.scrollWidth - scrollRef.current.clientWidth,
-      );
-      scrollRef.current.scrollLeft = Math.max(0, Math.min(maxScrollLeft, nextScrollLeft));
-      pendingScroll.current = null;
-    }
-  }, [dayWidth]);
-
-  function dateHint(item: Item): string {
-    if (!timelineItemHasSchedule(item)) return `${item.title}（予定なし）`;
-    const spanDates = timelineItemDateSpan(item);
-    const span = `${formatDate(spanDates.start)} 〜 ${formatDate(spanDates.end)}`;
-    return `${item.title}\n${span}`;
-  }
-
-  function resolveDropTarget(clientY: number): Item | null | undefined {
-    const canvas = canvasRef.current;
-    if (!canvas) return undefined;
-    const y = clientY - canvas.getBoundingClientRect().top - 44;
-    let top = 0;
-    const row = rows.find((entry) => {
-      const height =
-        entry.rowType === "item"
-          ? ganttRowHeight(entry.laneItems.length ? entry.laneItems : [entry.item])
-          : 44;
-      const hit = y >= top && y < top + height;
-      top += height;
-      return hit;
-    });
-    if (!row || row.rowType !== "item" || timelineItemLevel(row.item) !== "plan") return undefined;
-    return row.item;
-  }
-
-  async function renameItem(item: Item, title: string) {
-    const nextTitle = title.trim();
-    setEditingTitle(null);
-    if (!nextTitle || nextTitle === item.title) return;
-    const next = { ...item, title: nextTitle };
-    const ops = timelineSaveItemOperations(next, v2);
-    if (!ops.length) return;
-    await saveEntities(ops);
-    pushUndo({
-      label: "名称変更",
-      run: async () => {
-        await saveEntities(timelineSaveItemOperations(item, v2));
-      },
-    });
-  }
-
-  async function moveItem(
-    item: Item,
-    delta: number,
-    mode: DragMode = "move",
-    targetParent?: Item | null,
-  ) {
-    if (!delta && targetParent === undefined) return;
-    let next: Item = { ...item };
-    const currentSpan = timelineItemDateSpan(item);
-    if (delta) {
-      const shifted = timelineShiftItemDraft(item, delta, mode);
-      if (!shifted) return;
-      next = shifted;
-    }
-    next = timelineReparentItemDraft(next, targetParent);
-    const nextSpan = timelineItemDateSpan(next);
-    const dateChanged =
-      currentSpan.start !== nextSpan.start ||
-      currentSpan.end !== nextSpan.end ||
-      item.due_date !== next.due_date;
-    const parentChanged =
-      item.parent_item_id !== next.parent_item_id ||
-      timelineThemeId(item) !== timelineThemeId(next);
-    if (!dateChanged && !parentChanged) return;
-    if (nextSpan.start && nextSpan.end && nextSpan.end < nextSpan.start) {
-      setToast("開始日と終了日の順序が逆になるため変更しませんでした。");
-      return;
-    }
-    const ops = timelineSaveItemOperations(next, v2);
-    if (!ops.length) return;
-    setOptimisticTimelineItems((current) => ({ ...current, [next.id]: next }));
-    try {
-      await saveEntities(ops, dateChanged ? "日程を移動しました。Ctrl+Zで戻せます。" : undefined);
-      pushUndo({
-        label: "計画変更",
-        run: async () => {
-          await saveEntities(timelineSaveItemOperations(item, v2));
-        },
-      });
-    } catch (error) {
-      setOptimisticTimelineItems((current) => {
-        const { [next.id]: _removed, ...rest } = current;
-        return rest;
-      });
-      throw error;
-    }
-  }
-
-  function planNodeFor(item: Item) {
-    return v2.plan_nodes.find((node) => node.legacy_item_id === item.id || node.id === item.id);
-  }
-
-  function scheduleForPlanNode(planNodeId: string) {
-    return v2.schedules.find(
-      (schedule) => schedule.owner_type === "plan_node" && schedule.owner_id === planNodeId,
+  function toggleThemeCollapse(groupKey: string) {
+    setCollapsedThemes((current) =>
+      current.includes(groupKey)
+        ? current.filter((key) => key !== groupKey)
+        : [...current, groupKey],
     );
   }
 
-  function createMilestone(themeId: string | null, date: string) {
+  function toggleNodeCollapse(taskId: string) {
+    setCollapsedNodes((current) =>
+      current.includes(taskId) ? current.filter((id) => id !== taskId) : [...current, taskId],
+    );
+  }
+
+  function openTaskDetail(row: RoadmapTaskRowData) {
     openDrawer({
-      type: "plan_node",
       mode: "edit",
+      type: "task",
       entity: {
-        type: "milestone",
-        node_type: "milestone",
-        state: "planned",
-        node_state: "planned",
-        project_id: themeId,
-        _focusTitle: true,
-        _schedule: {
-          id: uuid(),
-          owner_type: "plan_node",
-          owner_id: "",
-          start_date: date,
-          end_date: date,
-          date_kind: "point",
-          confidence: "fixed",
-          granularity: "day",
-        },
+        ...(row.task as unknown as Entity),
+        _schedule: row.schedule || undefined,
       },
     });
   }
 
-  function openPlanNode(item: Item) {
-    selectTimelineItem(item);
-    const planNode = planNodeFor(item);
-    openDrawer({
-      type: "plan_node",
-      mode: "edit",
-      entity: { ...(planNode || item) } as Record<string, unknown>,
-    });
-  }
-
-  async function createRangeFromRow(parent: Item, startDate: string, endDate: string) {
-    const start = startDate <= endDate ? startDate : endDate;
-    const end = endDate >= startDate ? endDate : startDate;
-    const planNodeId = uuid();
-    const parentPlanNodeId = timelineResolveParentPlanNodeId(v2, parent.id);
-    const siblings = timelineItems.filter(
-      (item) =>
-        item.parent_item_id === parent.id && timelineThemeId(item) === timelineThemeId(parent),
-    );
-    const sortOrder = Math.max(0, ...siblings.map((item) => Number(item.sort_order) || 0)) + 10;
-    const planNode: PlanNode = {
-      id: planNodeId,
-      title: "無題の計画",
-      project_id: parent.theme_id || null,
-      parent_plan_node_id: parentPlanNodeId,
-      type: "phase",
-      state: "planned",
-      sort_order: sortOrder,
-      description: null,
-      created_at: new Date().toISOString(),
-    };
-    const schedule: Schedule = {
-      id: uuid(),
-      owner_type: "plan_node",
-      owner_id: planNodeId,
-      start_date: start,
-      end_date: end,
-      date_kind: "range",
-      confidence: "tentative",
-      granularity: "day",
-    };
-    await saveEntities(
-      [
-        {
-          action: "save",
-          type: "plan_node",
-          entity: planNode as unknown as SaveOperation["entity"],
-        },
-        {
-          action: "save",
-          type: "schedule",
-          entity: schedule as unknown as SaveOperation["entity"],
-        },
-      ],
-      "計画を追加しました。Ctrl+Zで戻せます。",
-    );
-    pushUndo({
-      label: "計画追加",
-      run: async () => {
-        await removeEntityQuiet("plan_node", planNodeId);
-      },
-    });
-    setSelectedTimelineItemId(planNodeId);
-    openDrawer({
-      type: "plan_node",
-      mode: "edit",
-      entity: { ...planNode, _schedule: schedule, _focusTitle: true } as unknown as Record<
-        string,
-        unknown
-      >,
-    });
-  }
-
-  async function reorderItemToTarget(item: Item, target: Item) {
-    if (item.id === target.id) return;
-    if (
-      item.parent_item_id !== target.parent_item_id ||
-      timelineThemeId(item) !== timelineThemeId(target)
-    ) {
-      setToast("同じ階層の計画同士で並び替えてください。");
-      return;
-    }
-    const siblings = timelineItems
-      .filter(
-        (entry) =>
-          entry.kind !== "milestone" &&
-          entry.parent_item_id === item.parent_item_id &&
-          timelineThemeId(entry) === timelineThemeId(item),
-      )
-      .sort(
-        (a, b) =>
-          (Number(a.sort_order) || 0) - (Number(b.sort_order) || 0) ||
-          String(a.title).localeCompare(String(b.title)),
-      );
-    const fromIndex = siblings.findIndex((entry) => entry.id === item.id);
-    const toIndex = siblings.findIndex((entry) => entry.id === target.id);
-    if (fromIndex < 0 || toIndex < 0) return;
-    const reordered = [...siblings];
-    const [moved] = reordered.splice(fromIndex, 1);
-    reordered.splice(toIndex, 0, moved);
-    const ops = reordered.flatMap((entry, orderIndex) =>
-      timelineSaveItemOperations({ ...entry, sort_order: (orderIndex + 1) * 10 }, v2),
-    );
-    const previousOptimistic = optimisticTimelineItems;
-    setOptimisticTimelineItems((current) => ({
-      ...current,
-      ...Object.fromEntries(
-        reordered.map((entry, orderIndex) => [
-          entry.id,
-          { ...entry, sort_order: (orderIndex + 1) * 10 },
-        ]),
-      ),
-    }));
-    try {
-      await saveEntities(ops, "並び順を変更しました。Ctrl+Zで戻せます。");
-      pushUndo({
-        label: "並び替え",
-        run: async () => {
-          await saveEntities(siblings.flatMap((entry) => timelineSaveItemOperations(entry, v2)));
-        },
-      });
-    } catch {
-      setOptimisticTimelineItems(previousOptimistic);
-      setToast("並び替えを保存できませんでした。再試行してください。", "danger");
-    }
-  }
-
-  async function deleteItem(item: Item) {
-    const planNode = planNodeFor(item);
-    if (!planNode) {
-      setToast("削除対象の計画ノードが見つかりません。");
-      return;
-    }
-    const schedule = scheduleForPlanNode(planNode.id);
-    const deps = v2.plan_dependencies.filter(
-      (dep) => dep.plan_node_id === planNode.id || dep.depends_on_plan_node_id === planNode.id,
-    );
-    await removeEntityQuiet("plan_node", planNode.id);
-    pushUndo({
-      label: "計画削除",
-      run: async () => {
-        await saveEntities([
-          {
-            action: "save",
-            type: "plan_node",
-            entity: planNode as unknown as SaveOperation["entity"],
-          },
-          ...(schedule
-            ? [
-                {
-                  action: "save" as const,
-                  type: "schedule" as const,
-                  entity: schedule as unknown as SaveOperation["entity"],
-                },
-              ]
-            : []),
-          ...deps.map((dep) => ({
-            action: "save" as const,
-            type: "plan_dependency" as const,
-            entity: dep as unknown as SaveOperation["entity"],
-          })),
-        ]);
-      },
-    });
-    setSelectedTimelineItemId((current) => (current === item.id ? null : current));
-    setToast("計画を削除しました。Ctrl+Zで元に戻せます。");
-  }
+  const totalItemRows = rows.filter((entry) => entry.rowType === "item").length;
 
   return (
-    <div className="page timeline-wide">
-      <PageHeader route="timeline">
-        <Button variant="secondary" onClick={() => setSlideTimelineOpen(true)}>
-          <IconPresentationAnalytics size={16} />
-          スライド用
-        </Button>
-        <Button
-          variant="secondary"
-          onClick={() =>
-            createMilestone(
-              themeFilter === "all" || themeFilter === "none" ? null : themeFilter,
-              today,
-            )
-          }
-        >
-          <IconCalendarPlus size={16} />
-          マイルストーンを追加
-        </Button>
-        <Button
-          variant="primary"
-          onClick={() =>
-            openDrawer({
-              type: "plan_node",
-              mode: "edit",
-              entity: { node_type: "phase", node_state: "planned" },
-            })
-          }
-        >
-          <IconPlus size={16} />
-          実施事項を追加
-        </Button>
-      </PageHeader>
-      {/* 狭幅では横一列に詰め込まず、意味単位で行送りする。表示切替と一括開閉は
-          利用頻度が低いのでメニューへ畳み、幅が変わっても位置を動かさない（#300）。 */}
-      <section className="timeline-toolbar toolbar-row panel">
-        <label>
-          Theme
+    <div className="page-shell timeline-wide wbs-timeline-page">
+      <PageHeader title="工程表">
+        <div className="timeline-toolbar">
           <ThemePickerSelect
             themes={themes}
             value={themeFilter}
-            onChange={(next) => updatePrefs({ themeFilter: next })}
+            onChange={(value) => updatePrefs({ themeFilter: value })}
             allowAll
             allowNone
-            allLabel="すべて"
-            ariaLabel="Themeで絞り込み"
+            allLabel="すべてのテーマ"
           />
-        </label>
-        <div className="segmented" aria-label="表示範囲">
-          {RANGE_BUFFER_OPTIONS.map((option) => (
-            <button
-              key={option.value}
-              className={rangeBufferMonths === option.value ? "is-active" : ""}
-              onClick={() => updatePrefs({ rangeBufferMonths: option.value })}
-            >
-              {option.label}
-            </button>
-          ))}
-        </div>
-        {/* 中長期の把握が主用途（#318）。週間はTodayと役割が重なるのでmenuへ畳む。 */}
-        <div className="segmented" aria-label="表示倍率">
-          {LONG_RANGE_ZOOM_PRESETS.map(({ id, label, dayWidth: pw }) => (
-            <button
-              key={id}
-              className={Math.abs(dayWidth - pw) < 0.5 ? "is-active" : ""}
-              onClick={() => applyZoom(pw)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        <Button
-          variant="secondary"
-          compact
-          className={connectMode || connecting ? "is-active" : ""}
-          onClick={() => {
-            const next = !(connectMode || connecting);
-            setConnectMode(next);
-            setConnecting(next ? { sourceId: "", sourceTitle: "" } : null);
-            setSelectedDep(null);
-          }}
-        >
-          依存をつなぐ
-        </Button>
-        {/* 展開と折りたたみは同時に出さず、いまの状態から次の操作だけを出す（#318）。 */}
-        <Button
-          variant="secondary"
-          compact
-          aria-expanded={!allThemesCollapsed}
-          onClick={() => setCollapsedThemes(allThemesCollapsed ? [] : groupKeys)}
-        >
-          {allThemesCollapsed ? "すべて展開" : "すべて折りたたむ"}
-        </Button>
-        <ToolbarOverflow label="表示" ariaLabel="タイムラインの表示切替">
-          <label className="toggle">
-            <input
-              type="checkbox"
-              checked={showCompleted}
-              onChange={(event) => updatePrefs({ showCompleted: event.target.checked })}
-            />
-            完了タスク
-          </label>
-          <label className="toggle">
-            <input
-              type="checkbox"
-              checked={showDependencies}
-              onChange={(event) => updatePrefs({ showDependencies: event.target.checked })}
-            />
-            依存線
-          </label>
-          <label className="toggle">
-            <input
-              type="checkbox"
-              checked={showLightning}
-              onChange={(event) => updatePrefs({ showLightning: event.target.checked })}
-            />
-            イナズマ線
-          </label>
-          <hr />
-          {SHORT_RANGE_ZOOM_PRESETS.map(({ id, label, dayWidth: pw }) => (
-            <button key={id} type="button" role="menuitem" onClick={() => applyZoom(pw)}>
-              {label}表示にする
-            </button>
-          ))}
-        </ToolbarOverflow>
-      </section>
-      <section className={`split-gantt panel ${connecting ? "is-connecting" : ""}`}>
-        {connecting && (
-          <div className="connect-status-popover" role="status" aria-live="polite">
-            <span>
-              {connecting.sourceTitle ? (
-                <>
-                  先行: <strong>{connecting.sourceTitle}</strong> → 後続タスクをクリック
-                </>
-              ) : (
-                "先行タスクをクリック"
-              )}
-            </span>
-            <Button
-              variant="secondary"
-              compact
-              onClick={() => {
-                setConnecting(null);
-                setConnectMode(false);
-              }}
-            >
-              キャンセル
-            </Button>
-          </div>
-        )}
-        <div className="gantt-table">
-          <div className="gantt-table-head">
-            <span>実施事項 / 計画</span>
-            <span>操作</span>
-          </div>
-          {rows.map((row) => {
-            if (row.rowType === "theme") {
-              const collapsed = collapsedThemes.includes(row.groupKey);
-              return (
-                <div className="gantt-theme-row" key={`theme-${row.groupKey}`}>
-                  <button
-                    className="gantt-theme-toggle"
-                    onClick={() =>
-                      setCollapsedThemes((current) =>
-                        current.includes(row.groupKey)
-                          ? current.filter((key) => key !== row.groupKey)
-                          : [...current, row.groupKey],
-                      )
-                    }
-                    aria-expanded={!collapsed}
-                  >
-                    <span className="gantt-theme-caret">{collapsed ? "▸" : "▾"}</span>
-                    <strong>{themeLabel(row.theme, "個人業務 / Themeなし")}</strong>
-                    {row.theme?.code && <span className="theme-code">{row.theme.code}</span>}
-                  </button>
-                  <span className="gantt-theme-count">
-                    実施事項 {row.initiativeCount} / 計画 {row.planCount}
-                  </span>
-                </div>
-              );
-            }
-            if (row.rowType === "milestones") {
-              return (
-                <div className="gantt-milestone-table-row" key={`milestones-${row.groupKey}`}>
-                  <span>Milestones</span>
-                  <div className="gantt-milestone-actions">
-                    <strong>{row.milestones.length}</strong>
-                    <button
-                      type="button"
-                      className="gantt-add-milestone-button"
-                      onClick={() => createMilestone(row.theme?.id || null, today)}
-                      title="このThemeにマイルストーンを追加"
-                    >
-                      <IconCalendarPlus size={14} />
-                      追加
-                    </button>
-                  </div>
-                </div>
-              );
-            }
-            const { item, depth } = row;
-            const isPlan = timelineItemLevel(item) === "plan";
-            const rowHeight = ganttRowHeight(row.laneItems.length ? row.laneItems : [item]);
-            const scheduleKind = timelineItemScheduleKind(item);
-            const timelineState = timelineItemState(item, today);
-            return (
-              <div
-                className={`gantt-table-row level-${timelineItemLevel(item)} ${connecting?.sourceId === item.id ? "is-connect-source" : ""} ${selectedTimelineItemId === item.id ? "is-selected" : ""} ${draggingSortId === item.id ? "is-row-dragging" : ""} ${dropSortTargetId === item.id ? "is-row-drop-target" : ""}`}
-                key={item.id}
-                style={{ minHeight: rowHeight }}
-                onClick={() => selectTimelineItem(item)}
-                onDragOver={(event) => {
-                  if (!isPlan || !draggingSortId || draggingSortId === item.id) return;
-                  event.preventDefault();
-                  setDropSortTargetId(item.id);
-                }}
-                onDragLeave={() => dropSortTargetId === item.id && setDropSortTargetId(null)}
-                onDrop={(event) => {
-                  event.preventDefault();
-                  const sourceId = event.dataTransfer.getData("text/plain") || draggingSortId;
-                  const source = timelineItems.find((entry) => entry.id === sourceId);
-                  setDraggingSortId(null);
-                  setDropSortTargetId(null);
-                  if (source && isPlan) void reorderItemToTarget(source, item);
-                }}
+          <div className="zoom-preset-group" role="group" aria-label="表示スケール">
+            {LONG_RANGE_ZOOM_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                className={`zoom-preset-button ${scale === preset.id ? "is-active" : ""}`}
+                aria-label={`${preset.label}表示にする`}
+                onClick={() => applyZoomPreset(preset.dayWidth)}
               >
-                <div
-                  className="gantt-name"
-                  style={{ paddingLeft: `calc(var(--space-2) + ${depth * 14}px)` }}
+                {preset.label}
+              </button>
+            ))}
+          </div>
+          <Button variant="secondary" onClick={scrollToToday}>
+            今日
+          </Button>
+          <Button
+            variant="secondary"
+            onClick={() => setCollapsedThemes(allThemesCollapsed ? [] : groupKeys)}
+          >
+            {allThemesCollapsed ? "すべて展開" : "すべて折りたたむ"}
+          </Button>
+          <Button
+            variant={connectMode || connecting ? "primary" : "secondary"}
+            onClick={() => {
+              if (connectMode || connecting) {
+                setConnectMode(false);
+                setConnecting(null);
+              } else {
+                setConnectMode(true);
+              }
+            }}
+          >
+            <IconLink size={15} />
+            依存をつなぐ
+          </Button>
+          <Button variant="secondary" onClick={() => setSlideTimelineOpen(true)}>
+            <IconPresentationAnalytics size={15} />
+            スライド用出力
+          </Button>
+          <ToolbarOverflow label="表示設定" ariaLabel="工程表の表示設定">
+            <div className="toolbar-menu-section">
+              {SHORT_RANGE_ZOOM_PRESETS.map(({ id, label, dayWidth: presetWidth }) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`toolbar-menu-item ${scale === id ? "is-active" : ""}`}
+                  onClick={() => applyZoomPreset(presetWidth)}
                 >
-                  {editingTitle?.id === item.id ? (
-                    <input
-                      className="gantt-title-input"
-                      autoFocus
-                      value={editingTitle.value}
-                      onChange={(event) =>
-                        setEditingTitle({ id: item.id, value: event.target.value })
-                      }
-                      onBlur={() => renameItem(item, editingTitle.value)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter") event.currentTarget.blur();
-                        if (event.key === "Escape") setEditingTitle(null);
-                      }}
-                    />
-                  ) : (
-                    <>
-                      <button
-                        className="gantt-title-button"
-                        // 長いタイトルは省略表示になるので、全文はtooltipで読めるようにする（#318）。
-                        title={item.title}
-                        onClick={(e) => {
-                          if ((e.ctrlKey || e.metaKey) && !isPlan) {
-                            handleCtrlClick(item);
-                            return;
-                          }
-                          isPlan && !connectMode && !connecting
-                            ? setEditingTitle({ id: item.id, value: item.title })
-                            : connecting || connectMode
-                              ? startConnecting(item)
-                              : openPlanNode(item);
-                        }}
-                      >
-                        {item.title}
-                      </button>
-                      {(timelineState !== "ongoing" ||
-                        scheduleKind === "execution_window" ||
-                        scheduleKind === "unspecified_range") && (
-                        <span className="gantt-name-meta">
-                          {/* 状態は色だけで伝えず、語でも読めるようにする（#312 / #318）。 */}
-                          {timelineState !== "ongoing" && (
-                            <StatusBadge
-                              value={timelineState}
-                              label={TIMELINE_ITEM_STATE_LABELS[timelineState]}
-                              className={`timeline-state-chip is-state-${timelineState}`}
-                            />
-                          )}
-                          {(scheduleKind === "execution_window" ||
-                            scheduleKind === "unspecified_range") && (
-                            <span className={`timeline-range-chip is-range-${scheduleKind}`}>
-                              {SCHEDULE_KIND_LABELS[scheduleKind]}
-                            </span>
-                          )}
-                        </span>
-                      )}
-                    </>
-                  )}
+                  {label}表示にする
+                </button>
+              ))}
+              <label className="toolbar-menu-toggle">
+                <input
+                  type="checkbox"
+                  checked={showCompleted}
+                  onChange={(event) => updatePrefs({ showCompleted: event.target.checked })}
+                />
+                完了・中止も表示
+              </label>
+              <label className="toolbar-menu-toggle">
+                <input
+                  type="checkbox"
+                  checked={showUnscheduledTasks}
+                  onChange={(event) => setShowUnscheduledTasks(event.target.checked)}
+                />
+                日程なしの通常タスクも表示
+              </label>
+              <label className="toolbar-menu-toggle">
+                <input
+                  type="checkbox"
+                  checked={showDependencies}
+                  onChange={(event) => updatePrefs({ showDependencies: event.target.checked })}
+                />
+                依存線を表示
+              </label>
+              <label className="toolbar-menu-toggle">
+                <input
+                  type="checkbox"
+                  checked={showLightning}
+                  onChange={(event) => updatePrefs({ showLightning: event.target.checked })}
+                />
+                イナズマ線を表示
+              </label>
+              <div className="toolbar-menu-range">
+                <span>表示幅</span>
+                <div className="toolbar-menu-pills">
+                  {RANGE_BUFFER_OPTIONS.map((option) => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      className={rangeBufferMonths === option.value ? "is-active" : ""}
+                      onClick={() => updatePrefs({ rangeBufferMonths: option.value })}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
                 </div>
-                {isPlan ? (
-                  <div className="gantt-row-actions">
-                    {dropSortTargetId === item.id && draggingSortId && (
-                      <span className="gantt-drop-label">ここへ移動</span>
-                    )}
-                    <button
-                      className="gantt-row-action drag"
-                      draggable
-                      aria-label={`${item.title}をドラッグで並べ替え`}
-                      title="ドラッグで並べ替え"
-                      onDragStart={(event) => {
-                        event.dataTransfer.effectAllowed = "move";
-                        event.dataTransfer.setData("text/plain", item.id);
-                        selectTimelineItem(item);
-                        setDraggingSortId(item.id);
-                        setDropSortTargetId(null);
-                      }}
-                      onDragEnd={() => {
-                        setDraggingSortId(null);
-                        setDropSortTargetId(null);
-                      }}
-                    >
-                      <IconGripVertical size={15} />
-                    </button>
-                    <button
-                      className="gantt-row-action danger"
-                      aria-label={`${item.title}を削除`}
-                      title="削除"
-                      onClick={() => deleteItem(item)}
-                    >
-                      <IconTrash size={14} />
-                    </button>
-                  </div>
-                ) : (
-                  <StatusBadge
-                    value={timelineItemStatusValue(item)}
-                    label={timelineItemStatusLabel(item)}
-                  />
-                )}
+              </div>
+              <div className="toolbar-menu-range">
+                <span>ズーム微調整</span>
+                <input
+                  type="range"
+                  min={MIN_DAY_WIDTH}
+                  max={MAX_DAY_WIDTH}
+                  value={dayWidth}
+                  onChange={(event) => updatePrefs({ dayWidth: Number(event.target.value) })}
+                />
+              </div>
+            </div>
+          </ToolbarOverflow>
+        </div>
+      </PageHeader>
+
+      {unseenBatches.length > 0 && (
+        <div className="roadmap-ai-review-strip" role="region" aria-label="AIが投入した工程案">
+          {unseenBatches.map((batch) => {
+            const busy = batchBusyId === batch.commandId;
+            return (
+              <div key={batch.commandId} className="roadmap-ai-batch-card">
+                <div className="roadmap-ai-batch-info">
+                  <span className="roadmap-ai-batch-badge">
+                    <IconSparkles size={14} aria-hidden="true" />
+                    AI工程案（未確認 {batch.count}件）
+                  </span>
+                  <span className="roadmap-ai-batch-meta">
+                    {batch.caller}
+                    {batch.receivedAt ? ` · ${batch.receivedAt.slice(0, 10)}` : ""}
+                  </span>
+                  {batch.reason && <span className="roadmap-ai-batch-reason">{batch.reason}</span>}
+                </div>
+                <div className="roadmap-ai-batch-actions">
+                  <Button
+                    variant="secondary"
+                    disabled={busy}
+                    onClick={() => void handleMarkBatchSeen(batch.commandId)}
+                  >
+                    <IconCheck size={14} />
+                    まとめて見た
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    disabled={busy}
+                    onClick={() => void handleUndoBatch(batch.commandId)}
+                  >
+                    <IconRotate2 size={14} />
+                    この案を取り消す
+                  </Button>
+                </div>
               </div>
             );
           })}
         </div>
-        <div className="gantt-scroll" ref={scrollRef} onScroll={rememberScrollPosition}>
-          <div
-            className="gantt-canvas"
-            ref={canvasRef}
-            style={
-              { width: canvasWidth, "--gantt-grid-image": gridBackground } as React.CSSProperties
-            }
-            onClick={() => selectedDep && setSelectedDep(null)}
-          >
-            <TimeAxis start={range.start} end={range.end} dayWidth={dayWidth} />
-            <div className="gantt-today" style={{ left: `${todayLeft}%` }}>
-              <span>今日</span>
-            </div>
-            {rows.map((row) => {
-              if (row.rowType === "theme")
-                return <div className="gantt-canvas-theme-row" key={`theme-${row.groupKey}`} />;
-              if (row.rowType === "milestones") {
-                const colorKey = themeColor(row.theme, themes.indexOf(row.theme ?? themes[0]));
-                return (
-                  <MilestoneLane
-                    key={`milestones-${row.groupKey}`}
-                    milestones={row.milestones}
-                    range={range}
-                    dayWidth={dayWidth}
-                    hint={dateHint}
-                    onOpen={openPlanNode}
-                    onMove={(item, delta) => {
-                      selectTimelineItem(item);
-                      moveItem(item, delta, "move");
-                    }}
-                    onCreateMilestone={(date) => createMilestone(row.theme?.id || null, date)}
-                    themeColorKey={colorKey}
-                  />
-                );
-              }
-              const itemTheme = themes.find((t) => t.id === row.item.theme_id);
-              const colorKey = themeColor(itemTheme, themes.indexOf(itemTheme ?? themes[0]));
-              return (
-                <GanttItemRow
-                  key={row.item.id}
-                  item={row.item}
-                  laneItems={row.laneItems}
-                  range={range}
-                  hint={dateHint}
-                  selectedItemId={selectedTimelineItemId}
-                  onOpen={(item) => (connecting ? startConnecting(item) : openPlanNode(item))}
-                  onSelect={selectTimelineItem}
-                  onMove={(item, delta, mode, targetParent) => {
-                    selectTimelineItem(item);
-                    moveItem(item, delta, mode, targetParent);
-                  }}
-                  connecting={connecting}
-                  onConnect={startConnecting}
-                  onCreateRange={createRangeFromRow}
-                  themeColorKey={colorKey}
-                  resolveDropTarget={resolveDropTarget}
-                  onCtrlClick={handleCtrlClick}
-                />
-              );
-            })}
-            {showDependencies && (
-              <DependencyOverlay
-                dependencies={timelineDependencies}
-                rows={rows}
-                range={range}
-                selected={selectedDep}
-                onSelect={setSelectedDep}
-              />
-            )}
-            {showLightning && <LightningOverlay rows={rows} range={range} today={today} />}
-          </div>
-        </div>
-      </section>
-      {outsideCount > 0 && (
-        <div className="timeline-range-note">
-          表示範囲外の計画が {outsideCount} 件あります。前後期間を広げると確認できます。
+      )}
+
+      {(connectMode || connecting || selectedDep) && (
+        <div className="roadmap-mode-banner" role="status">
+          {connecting ? (
+            <>
+              <span>
+                依存の接続中: <strong>{connecting.sourceTitle}</strong> →
+                後続となる項目をクリックしてください
+              </span>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setConnecting(null);
+                  setConnectMode(false);
+                }}
+              >
+                キャンセル
+              </Button>
+            </>
+          ) : connectMode ? (
+            <>
+              <span>依存の接続モード: 先行となる項目をクリックしてください（Escで終了）</span>
+              <Button variant="secondary" onClick={() => setConnectMode(false)}>
+                終了
+              </Button>
+            </>
+          ) : selectedDep ? (
+            <>
+              <span>
+                選択中の依存: <strong>{selectedDep.sourceTitle}</strong> →{" "}
+                <strong>{selectedDep.targetTitle}</strong>
+              </span>
+              <Button variant="danger" onClick={() => void handleDeleteDependency(selectedDep)}>
+                <IconTrash size={14} />
+                依存を削除
+              </Button>
+              <Button variant="secondary" onClick={() => setSelectedDep(null)}>
+                選択解除
+              </Button>
+            </>
+          ) : null}
         </div>
       )}
+
+      {rows.length === 0 ? (
+        <EmptyState title="表示できる工程項目がありません" />
+      ) : (
+        <div
+          className="wbs-gantt-split"
+          style={{ "--gantt-grid-image": gridImage } as React.CSSProperties}
+        >
+          <div className="gantt-table wbs-tree-pane">
+            <div className="gantt-table-head wbs-table-head">
+              <span>WBS 項目（{totalItemRows}）</span>
+              <span>状態 / 操作</span>
+            </div>
+            {rows.map((entry) => {
+              if (entry.rowType === "theme") {
+                const isCollapsed = collapsedThemes.includes(entry.groupKey);
+                const colorKey = entry.theme ? themeColor(entry.theme) : undefined;
+                return (
+                  <div
+                    key={`theme:${entry.groupKey}`}
+                    className="gantt-theme-row wbs-theme-row"
+                    style={{ height: WBS_THEME_ROW_HEIGHT }}
+                  >
+                    <button
+                      type="button"
+                      className="gantt-theme-toggle"
+                      onClick={() => toggleThemeCollapse(entry.groupKey)}
+                      aria-expanded={!isCollapsed}
+                    >
+                      <span className="gantt-theme-caret" aria-hidden="true">
+                        {isCollapsed ? (
+                          <IconChevronRight size={15} />
+                        ) : (
+                          <IconChevronDown size={15} />
+                        )}
+                      </span>
+                      {colorKey && (
+                        <span
+                          className="wbs-theme-dot"
+                          style={{ background: `var(--color-${colorKey})` }}
+                          aria-hidden="true"
+                        />
+                      )}
+                      <strong>{themeLabel(entry.theme)}</strong>
+                      <span className="gantt-theme-count">
+                        {entry.periodCount + entry.milestoneCount + entry.taskCount}
+                      </span>
+                      {entry.unseenAiCount > 0 && (
+                        <span className="wbs-unseen-pill">AI未確認 {entry.unseenAiCount}</span>
+                      )}
+                    </button>
+                    <div className="wbs-theme-quick-actions">
+                      <button
+                        type="button"
+                        className="gantt-add-milestone-button"
+                        title="このテーマにフェーズを追加"
+                        onClick={() =>
+                          void handleCreateItem(entry.theme?.id || null, "period", null)
+                        }
+                      >
+                        <IconPlus size={13} />
+                        フェーズ
+                      </button>
+                      <button
+                        type="button"
+                        className="gantt-add-milestone-button"
+                        title="このテーマにマイルストーンを追加"
+                        onClick={() =>
+                          void handleCreateItem(entry.theme?.id || null, "milestone", null)
+                        }
+                      >
+                        <IconDiamond size={12} />
+                        MS
+                      </button>
+                    </div>
+                  </div>
+                );
+              }
+
+              const { row } = entry;
+              const { task } = row;
+              const timelineState = timelineItemState(roadmapRowStateInput(row), today);
+              const scheduleKind = timelineItemScheduleKind(roadmapRowStateInput(row));
+              const isSelected = selectedTaskId === task.id;
+              const isEditing = editingTitle?.id === task.id;
+              const isDragging = draggingSortId === task.id;
+              const isDropTarget = dropSortTargetId === task.id && draggingSortId !== task.id;
+
+              return (
+                <div
+                  key={`item:${task.id}`}
+                  className={[
+                    "gantt-table-row",
+                    "wbs-item-row",
+                    `kind-${row.taskKind}`,
+                    `depth-${Math.min(row.depth, 4)}`,
+                    isSelected ? "is-selected" : "",
+                    row.aiUnseen ? "is-ai-unseen" : "",
+                    isDragging ? "is-row-dragging" : "",
+                    isDropTarget ? "is-row-drop-target" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  style={{ height: WBS_ITEM_ROW_HEIGHT }}
+                  draggable={!isEditing}
+                  onDragStart={(event) => {
+                    setDraggingSortId(task.id);
+                    event.dataTransfer.effectAllowed = "move";
+                    event.dataTransfer.setData("text/plain", task.id);
+                  }}
+                  onDragOver={(event) => {
+                    if (!draggingSortId || draggingSortId === task.id) return;
+                    event.preventDefault();
+                    setDropSortTargetId(task.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dropSortTargetId === task.id) setDropSortTargetId(null);
+                  }}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    const sourceId = draggingSortId || event.dataTransfer.getData("text/plain");
+                    void handleReorderDrop(sourceId, row);
+                  }}
+                  onDragEnd={() => {
+                    setDraggingSortId(null);
+                    setDropSortTargetId(null);
+                  }}
+                >
+                  <div
+                    className="gantt-name wbs-name-cell"
+                    style={{ paddingLeft: `${row.depth * 18}px` }}
+                  >
+                    <span className="wbs-tree-lead">
+                      {row.hasChildren ? (
+                        <button
+                          type="button"
+                          className="wbs-expand-button"
+                          aria-label={row.isExpanded ? "折りたたむ" : "展開する"}
+                          aria-expanded={row.isExpanded}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            toggleNodeCollapse(task.id);
+                          }}
+                        >
+                          {row.isExpanded ? (
+                            <IconChevronDown size={14} />
+                          ) : (
+                            <IconChevronRight size={14} />
+                          )}
+                        </button>
+                      ) : (
+                        <span className="wbs-expand-spacer" aria-hidden="true" />
+                      )}
+                      <span
+                        className={`wbs-kind-icon kind-${row.taskKind}`}
+                        title={KIND_LABELS[row.taskKind]}
+                        aria-hidden="true"
+                      >
+                        {row.taskKind === "period" ? (
+                          <IconFolder size={14} />
+                        ) : row.taskKind === "milestone" ? (
+                          <IconDiamond size={13} />
+                        ) : (
+                          <IconSquareCheck size={14} />
+                        )}
+                      </span>
+                    </span>
+                    {isEditing ? (
+                      <input
+                        className="gantt-title-input"
+                        autoFocus
+                        value={editingTitle.value}
+                        onChange={(event) =>
+                          setEditingTitle({ id: task.id, value: event.target.value })
+                        }
+                        onBlur={() => void commitInlineRename(task, editingTitle.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            void commitInlineRename(task, editingTitle.value);
+                          } else if (event.key === "Escape") {
+                            setEditingTitle(null);
+                          }
+                        }}
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        className="gantt-title-button"
+                        title={task.title}
+                        onClick={() => {
+                          setSelectedTaskId(task.id);
+                          if (connectMode || connecting) {
+                            void handleConnectStep(row);
+                            return;
+                          }
+                          openTaskDetail(row);
+                        }}
+                        onDoubleClick={(event) => {
+                          event.stopPropagation();
+                          setEditingTitle({ id: task.id, value: task.title });
+                        }}
+                      >
+                        {task.title}
+                      </button>
+                    )}
+                    <AiCreationMark entity={task} detail type="task" />
+                  </div>
+
+                  <div className="gantt-row-actions wbs-row-right">
+                    <StatusBadge
+                      className={`timeline-state-chip is-state-${timelineState}`}
+                      label={TIMELINE_ITEM_STATE_LABELS[timelineState]}
+                    />
+                    {scheduleKind === "execution_window" && (
+                      <span
+                        className="timeline-range-chip is-range-execution_window"
+                        title={SCHEDULE_KIND_LABELS[scheduleKind]}
+                      >
+                        ◇
+                      </span>
+                    )}
+                    <span className="wbs-hover-actions">
+                      {row.taskKind === "period" && (
+                        <>
+                          <button
+                            type="button"
+                            className="gantt-row-action"
+                            title="配下にタスクを追加"
+                            aria-label={`${task.title} にタスクを追加`}
+                            onClick={() => void handleCreateItem(row.themeId, "task", task.id)}
+                          >
+                            <IconPlus size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className="gantt-row-action"
+                            title="配下にマイルストーンを追加"
+                            aria-label={`${task.title} にマイルストーンを追加`}
+                            onClick={() => void handleCreateItem(row.themeId, "milestone", task.id)}
+                          >
+                            <IconDiamond size={13} />
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        className="gantt-row-action"
+                        title="この項目から依存をつなぐ"
+                        aria-label={`${task.title} から依存をつなぐ`}
+                        onClick={() => {
+                          setConnectMode(true);
+                          setConnecting({ sourceId: task.id, sourceTitle: task.title });
+                        }}
+                      >
+                        <IconLink size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="gantt-row-action danger"
+                        title="削除"
+                        aria-label={`${task.title} を削除`}
+                        onClick={() => void handleDeleteTask(task)}
+                      >
+                        <IconTrash size={13} />
+                      </button>
+                      <span className="gantt-row-action drag" title="ドラッグして並び替え・親変更">
+                        <IconGripVertical size={13} />
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="gantt-scroll wbs-gantt-scroll" ref={scrollRef} onScroll={handleScroll}>
+            <div className="gantt-canvas" style={{ width: canvasWidth }}>
+              <TimeAxis start={range.start} end={range.end} dayWidth={dayWidth} />
+              <div className="gantt-today" style={{ left: `${todayPercent}%` }}>
+                <span>今日</span>
+              </div>
+
+              {rows.map((entry) => {
+                if (entry.rowType === "theme") {
+                  const colorKey = entry.theme ? themeColor(entry.theme) : undefined;
+                  const hasBand = Boolean(entry.summaryStart && entry.summaryEnd);
+                  const bandStart = hasBand
+                    ? entry.summaryStart! < range.start
+                      ? range.start
+                      : entry.summaryStart!
+                    : "";
+                  const bandEnd = hasBand
+                    ? entry.summaryEnd! > range.end
+                      ? range.end
+                      : entry.summaryEnd!
+                    : "";
+                  const bandVisible =
+                    hasBand && entry.summaryEnd! >= range.start && entry.summaryStart! <= range.end;
+                  const bandLeft = bandVisible
+                    ? Math.max(0, (daysBetween(range.start, bandStart) / totalDays) * 100)
+                    : 0;
+                  const bandWidth = bandVisible
+                    ? Math.max(
+                        0.6,
+                        Math.min(
+                          100 - bandLeft,
+                          ((daysBetween(bandStart, bandEnd) + 1) / totalDays) * 100,
+                        ),
+                      )
+                    : 0;
+                  return (
+                    <div
+                      key={`canvas-theme:${entry.groupKey}`}
+                      className="gantt-canvas-theme-row wbs-canvas-theme-row"
+                      style={{ height: WBS_THEME_ROW_HEIGHT }}
+                    >
+                      {bandVisible && (
+                        <span
+                          className="wbs-theme-summary-band"
+                          style={
+                            {
+                              left: `${bandLeft}%`,
+                              width: `${bandWidth}%`,
+                              "--bar-color": colorKey ? `var(--color-${colorKey})` : undefined,
+                            } as React.CSSProperties
+                          }
+                          title={`${themeLabel(entry.theme)}: ${formatDate(entry.summaryStart!)} 〜 ${formatDate(entry.summaryEnd!)}`}
+                        />
+                      )}
+                    </div>
+                  );
+                }
+
+                const { row } = entry;
+                const theme = themes.find((t) => t.id === row.themeId) || null;
+                return (
+                  <WbsGanttRow
+                    key={`canvas-item:${row.task.id}`}
+                    row={row}
+                    range={range}
+                    hint={rowHint}
+                    selectedTaskId={selectedTaskId}
+                    onOpen={openTaskDetail}
+                    onSelect={(selected) => setSelectedTaskId(selected.task.id)}
+                    onMove={(moved, delta, mode) => void handleMoveBar(moved, delta, mode)}
+                    connecting={connecting}
+                    onConnect={(target) => void handleConnectStep(target)}
+                    onCreateRange={(target, startDate, endDate) =>
+                      void handleCreateRange(target, startDate, endDate)
+                    }
+                    themeColorKey={theme ? themeColor(theme) : undefined}
+                    onCtrlClick={(target) => {
+                      setConnectMode(true);
+                      void handleConnectStep(target);
+                    }}
+                  />
+                );
+              })}
+
+              {showDependencies && (
+                <DependencyOverlay
+                  dependencies={dependencies}
+                  rows={rows}
+                  range={range}
+                  selected={selectedDep}
+                  onSelect={setSelectedDep}
+                />
+              )}
+              {showLightning && <LightningOverlay rows={rows} range={range} today={today} />}
+            </div>
+          </div>
+        </div>
+      )}
+
       {slideTimelineOpen && (
         <SlideTimelineDialog
           domain={v2}
-          statusUpdates={data.status_updates}
+          statusUpdates={data.status_updates || []}
           themes={themes}
           initialThemeId={themeFilter}
           initialStart={range.start}

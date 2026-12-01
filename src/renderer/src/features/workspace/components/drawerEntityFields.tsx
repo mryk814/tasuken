@@ -133,6 +133,11 @@ export function TaskFields({
         section_id: normalizeTaskSectionId(entity.section_id, taskSections, str(entity.project_id)),
         plan_node_id: (entity.plan_node_id as string | null) ?? null,
         parent_task_id: (entity.parent_task_id as string | null) ?? null,
+        task_kind:
+          entity.task_kind === "period" || entity.task_kind === "milestone"
+            ? entity.task_kind
+            : "task",
+        sort_order: typeof entity.sort_order === "number" ? entity.sort_order : undefined,
         state: (str(entity.state) || "todo") as Task["state"],
         requester: (str(entity.requester) || "self") as Task["requester"],
         // 委任の欄は書かない（#755 束10b）。保存済みの値だけをそのまま運ぶ（無ければ欄を持たない）。
@@ -218,6 +223,33 @@ export function TaskFields({
           ))}
         </select>
       </Field>
+      <div className="form-grid">
+        <Field label="種別">
+          <select name="task_kind" defaultValue={str(entity.task_kind) || "task"}>
+            <option value="task">タスク</option>
+            <option value="period">フェーズ（期間）</option>
+            <option value="milestone">マイルストーン</option>
+          </select>
+        </Field>
+        <Field label="親工程">
+          <select name="parent_task_id" defaultValue={str(entity.parent_task_id)}>
+            <option value="">なし（最上位）</option>
+            {(data.tasks || [])
+              .filter(
+                (candidate) =>
+                  candidate.id !== entity.id &&
+                  !candidate.deleted_at &&
+                  (candidate.task_kind === "period" || candidate.id === entity.parent_task_id) &&
+                  (!entity.project_id || candidate.project_id === entity.project_id),
+              )
+              .map((candidate) => (
+                <option key={str(candidate.id)} value={str(candidate.id)}>
+                  {str(candidate.title) || "無題"}
+                </option>
+              ))}
+          </select>
+        </Field>
+      </div>
       <input type="hidden" name="planning_shelf" defaultValue={preservedShelf} />
       <Field label="リマインダー">
         <input
