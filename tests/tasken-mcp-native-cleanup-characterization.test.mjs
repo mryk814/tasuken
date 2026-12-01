@@ -12,6 +12,7 @@ const forbidden =
 const readTools = [
   "tasken.search_items",
   "tasken.list_open_items",
+  "tasken.get_roadmap",
   "tasken.get_task_context",
   "tasken.get_note",
   "tasken.search_notes",
@@ -51,6 +52,8 @@ const directWriteTools = [
   "tasken.edit_note",
   // Document の直接作成（#789）。
   "tasken.create_document",
+  // 工程表の一括投入（#883）。
+  "tasken.apply_roadmap_bundle",
 ];
 
 function toolBlock(value, toolName) {
