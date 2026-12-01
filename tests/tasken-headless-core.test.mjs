@@ -153,7 +153,7 @@ test("Headless Core serves MCP reads without Electron and stops cleanly", async 
       );
     }
 
-    client = await connectMcp(userDataPath);
+    client = await connectMcp(userDataPath, { TASKEN_MCP_TOOLSETS: "all,proposals_write" });
     const listed = await client.listTools();
     // 書き込みを公開しないCoreでは、bridgeがwrite可能でも使えない書き込みtoolを並べない。
     // 読み取りは16から14（list_agent_ready_tasks・get_task_assignmentを#755 束10aで外した）。
@@ -328,7 +328,7 @@ test("Headless replicaが受けたProposalはDesktopへ届き、採否はreplica
     });
     try {
       // replicaのCoreへ書き込む。MCP bridgeのread-only指定を付けない場合の経路。
-      client = await connectMcp(replicaUserData);
+      client = await connectMcp(replicaUserData, { TASKEN_MCP_TOOLSETS: "all,proposals_write" });
       const inspected = await new TaskenCoreClient({ userDataPath: replicaUserData }).inspect();
       for (const capability of ["propose_content", "propose_repository_task"]) {
         assert.ok(inspected.capabilities.includes(capability), capability);
@@ -432,7 +432,7 @@ test("replicaが受けたtask_id付きの作業の記録はDesktopへ届き、�
     });
     let recordId;
     try {
-      client = await connectMcp(replicaUserData);
+      client = await connectMcp(replicaUserData, { TASKEN_MCP_TOOLSETS: "all,proposals_write" });
       const recorded = await client.callTool({
         name: "tasken.report_work",
         arguments: {
@@ -552,7 +552,7 @@ test("replicaが受けたNote編集案とFeedの返信はDesktopへ届き、古�
       writeMode: "proposals",
     });
     try {
-      client = await connectMcp(replicaUserData);
+      client = await connectMcp(replicaUserData, { TASKEN_MCP_TOOLSETS: "all,proposals_write" });
       const edit = async (note, key) => {
         const queued = await client.callTool({
           name: "tasken.propose_note_edit",
@@ -659,7 +659,7 @@ test("proposalsモードのHeadless Coreは許可した種類だけを受け付�
   const handle = await startTaskenHeadlessCore({ userDataPath, writeMode: "proposals" });
   let client;
   try {
-    client = await connectMcp(userDataPath);
+    client = await connectMcp(userDataPath, { TASKEN_MCP_TOOLSETS: "all,proposals_write" });
 
     // 許可: テキストの読み物投稿・Feedの返信・Note案・Note編集案・Task作業報告。
     for (const [name, args] of [
@@ -739,6 +739,7 @@ test("proposalsモードのHeadless Coreは許可した種類だけを受け付�
     assert.deepEqual(capabilities.structuredContent.writes, {
       task_create: false,
       note_direct_create: false,
+      document_create: false,
       note_direct_images: false,
       task_edit: false,
       undo: false,
@@ -768,7 +769,7 @@ test("proposalsモードのHeadless Coreは許可した種類だけを受け付�
         reason: "missing_capability:ai_direct_write",
         listed: false,
       },
-      { name: "tasken.edit_note", reason: "missing_capability:ai_direct_write", listed: false },
+      { name: "tasken.edit_note", reason: "missing_capability:note.ai_edit", listed: false },
       { name: "tasken.undo_change", reason: "missing_capability:task.ai_change", listed: false },
     ]);
 

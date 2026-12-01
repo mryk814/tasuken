@@ -18,7 +18,12 @@ if (packaged && !fs.existsSync(executablePath)) {
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "tasken-live-proposal-"));
 fs.chmodSync(root, 0o700);
-const environment = { ...process.env, TASKEN_USER_DATA_DIR: root };
+const environment = {
+  ...process.env,
+  TASKEN_USER_DATA_DIR: root,
+  // 提案フローの到達性を検証する smoke のため opt-in の proposals_write を明示する（#882）。
+  TASKEN_MCP_TOOLSETS: "all,proposals_write",
+};
 const serverPath = packaged
   ? path.join(path.dirname(executablePath), "resources", "mcp", "server.mjs")
   : path.resolve("scripts", "mcp-server.mjs");

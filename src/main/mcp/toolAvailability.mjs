@@ -1,5 +1,6 @@
 import {
   TASKEN_CORE_AI_DIRECT_WRITE_CAPABILITY,
+  TASKEN_CORE_AI_NOTE_EDIT_CAPABILITY,
   TASKEN_CORE_AI_TASK_CHANGE_CAPABILITY,
   TASKEN_CORE_CREATE_AI_ITEM_CAPABILITY,
   TASKEN_CORE_CREATE_AI_DOCUMENT_CAPABILITY,
@@ -64,7 +65,7 @@ export const MCP_TOOL_REQUIREMENTS = Object.freeze({
   "tasken.edit_note": {
     toolset: "write",
     access: "direct_write",
-    capability: TASKEN_CORE_AI_DIRECT_WRITE_CAPABILITY,
+    capability: TASKEN_CORE_AI_NOTE_EDIT_CAPABILITY,
     setting: "direct_write",
   },
   "tasken.undo_change": {
@@ -139,20 +140,21 @@ export const MCP_TOOL_REQUIREMENTS = Object.freeze({
     capability: TASKEN_CORE_LIST_PROPOSALS_CAPABILITY,
   },
   "tasken.get_capabilities": { toolset: "meta", access: "read", capability: null },
-  // AIの作業の記録（#751）。task_idを付けても、そのTaskを結び付けた記録になる（#755 束10b）。
+  // AIの作業の記録（#751）。task_idを付けても、そのTaskを結び付けた直接記録になる（#755・#882）。
   "tasken.report_work": {
     toolset: "write",
-    access: "proposal",
+    access: "direct_write",
     capability: TASKEN_CORE_RECORD_AGENT_WORK_CAPABILITY,
   },
+  // Note提案はopt-inのproposals_writeツールセットへ分離（#882。既定はcreate_note / edit_note）。
   "tasken.propose_note": {
-    toolset: "write",
+    toolset: "proposals_write",
     access: "proposal",
     capability: TASKEN_CORE_PROPOSE_CONTENT_CAPABILITY,
     kind: "note_create",
   },
   "tasken.propose_note_edit": {
-    toolset: "write",
+    toolset: "proposals_write",
     access: "proposal",
     capability: TASKEN_CORE_PROPOSE_CONTENT_CAPABILITY,
     kind: "note_edit",
@@ -177,6 +179,8 @@ export const MCP_TOOLSETS = Object.freeze([
   "coding",
   "context",
   "proposals",
+  // Noteの提案フロー（propose_note / propose_note_edit）。既定のall・writeには含めずopt-inにする（#882）。
+  "proposals_write",
   "meta",
   "write",
   // 旧名3道具（append_work_receipt・report_task_done・report_task_blocked）の組。道具は外したので
@@ -198,6 +202,7 @@ export function parseMcpToolsets(value) {
 }
 
 export function mcpToolsetEnabled(requirement, toolsets) {
+  if (requirement.toolset === "proposals_write") return toolsets.includes("proposals_write");
   return toolsets.includes(requirement.toolset) || toolsets.includes("all");
 }
 
@@ -252,19 +257,21 @@ export function mcpToolAvailability(capabilities, options = {}) {
     writes: {
       task_create: tools["tasken.create_task"].available,
       note_direct_create: tools["tasken.create_note"].available,
+      document_create: tools["tasken.create_document"].available,
       task_edit: tools["tasken.change_task"].available,
       undo: tools["tasken.undo_change"].available,
       note_edit_direct: tools["tasken.edit_note"].available,
       proposal_decision: tools["tasken.decide_proposal"].available,
       feed_post: canContent("feed_post"),
       feed_reply: canContent("feed_reply"),
-      note_create: canContent("note_create"),
+      note_create: tools["tasken.propose_note"].available,
       // proposals配備は画像のstage先を持たないため、画像付きNoteを受け付けない。
       // 画像付きの「Note の Proposal」を受けるか。直接の create_note・edit_note の画像は
       // note_direct_images で別に示す（create-only の NAS でも直接作成は画像を受ける。#790）。
-      note_images: canContent("note_create") && !["proposals", "create-only"].includes(profile),
+      note_images:
+        tools["tasken.propose_note"].available && !["proposals", "create-only"].includes(profile),
       note_direct_images: tools["tasken.create_note"].available,
-      note_edit: canContent("note_edit"),
+      note_edit: tools["tasken.propose_note_edit"].available,
       // AIの作業の記録（report_work）。案を通さずにすぐ残る。
       agent_work_record:
         tools["tasken.report_work"].available &&

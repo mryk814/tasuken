@@ -46,10 +46,14 @@ export const TASKEN_CORE_CREATE_AI_ITEM_CAPABILITY = "create_ai_item";
 // create-only の直接書き込みで、使えるかは create_ai_item と同じ条件（Desktopは本人の
 // 設定、NAS replicaは配備の書き込み範囲）で決まる。
 export const TASKEN_CORE_CREATE_AI_DOCUMENT_CAPABILITY = "create_ai_document";
-// 本人の言葉を根拠にした既存Taskの直接変更と、その取り消し（#703）。取り消せる書き込みだけなので、
+// 既存Taskの直接変更と、直接書き込み全般の取り消し（#703・#882）。
 // Desktopに加えて、私用のWorkspaceのNAS replicaも明示したときだけ公開する（#688）。
 // Desktopでは本人の設定（aiDirectWriteEnabled）を要求のたびに読む。
 export const TASKEN_CORE_AI_TASK_CHANGE_CAPABILITY = "task.ai_change";
-// Desktopだけが公開する、取り消せない直接の書き込み（Noteの編集と、作業報告・Note案の採否。#703）。
+// 既存Noteの直接編集（#882）。変更前をChange Eventに残してundo_changeで取り消せるため、
+// Desktopに加えて、私用のWorkspaceのNAS replicaも明示したときだけ公開する。
+// Desktopでは本人の設定（aiDirectWriteEnabled）を要求のたびに読む。
+export const TASKEN_CORE_AI_NOTE_EDIT_CAPABILITY = "note.ai_edit";
+// Desktopだけが公開する、取り消せない直接の書き込み（前の版で届いた作業報告・Note案の採否。#703）。
 // 使えるかは本人の設定（aiDirectWriteEnabled）を要求のたびに読む。
 export const TASKEN_CORE_AI_DIRECT_WRITE_CAPABILITY = "ai_direct_write";

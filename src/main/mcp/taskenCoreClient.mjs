@@ -42,6 +42,7 @@ import {
 } from "../../shared/contracts/task/public.ts";
 import {
   TASKEN_CORE_AI_DIRECT_WRITE_CAPABILITY,
+  TASKEN_CORE_AI_NOTE_EDIT_CAPABILITY,
   TASKEN_CORE_AI_TASK_CHANGE_CAPABILITY,
   TASKEN_CORE_API_VERSION,
   TASKEN_CORE_CREATE_AI_ITEM_CAPABILITY,
@@ -117,7 +118,9 @@ export const TASKEN_MCP_REQUIRED_CORE_CAPABILITIES = Object.freeze([
   TASKEN_CORE_PROPOSE_REPOSITORY_TASK_CAPABILITY,
   TASKEN_CORE_PROPOSE_CONTENT_CAPABILITY,
   TASKEN_CORE_CREATE_AI_ITEM_CAPABILITY,
+  TASKEN_CORE_CREATE_AI_DOCUMENT_CAPABILITY,
   TASKEN_CORE_AI_TASK_CHANGE_CAPABILITY,
+  TASKEN_CORE_AI_NOTE_EDIT_CAPABILITY,
   TASKEN_CORE_AI_DIRECT_WRITE_CAPABILITY,
 ]);
 
@@ -549,7 +552,7 @@ export class TaskenCoreClient {
     const extraHeaders = hasImages ? { "x-tasken-note-images": "1" } : {};
     return this.request(
       "/v1/commands/edit-note",
-      TASKEN_CORE_AI_DIRECT_WRITE_CAPABILITY,
+      TASKEN_CORE_AI_NOTE_EDIT_CAPABILITY,
       request,
       aiNoteEditResponseSchema,
       "edit-note",

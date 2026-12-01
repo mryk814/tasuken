@@ -147,6 +147,7 @@ test("canonical MCP launcher fails closed for migrated reads without Core and ex
       TASKEN_DB_PATH: dbPath,
       TASKEN_USER_DATA_DIR: root,
       TASKEN_MCP_INBOX_PATH: inboxPath,
+      TASKEN_MCP_TOOLSETS: "all,proposals_write",
     },
     stderr: "pipe",
   });

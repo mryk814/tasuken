@@ -26,8 +26,8 @@ const readTools = [
   "tasken.get_capabilities",
 ];
 // 旧名の append_work_receipt・report_task_done・report_task_blocked は外した（#755）。
+// report_work は直接記録（DIRECT_WRITE_ANNOTATIONS）へ移した（#882）。
 const proposalTools = [
-  "tasken.report_work",
   "tasken.propose_note",
   "tasken.propose_note_edit",
   "tasken.propose_feed_post",
@@ -40,10 +40,11 @@ const proposalTools = [
  */
 const imageTools = [];
 /**
- * Proposalを作らず直接書き込むtool（本人の設定と言葉を根拠にする）。AI Readyの開始は #755 束10a で外した。
+ * Proposalを作らず直接書き込むtool。AI Readyの開始は #755 束10a で外した。
  * 注釈が `PROPOSAL_ANNOTATIONS` ではないので、proposal群とは分けて検査する。
  */
 const directWriteTools = [
+  "tasken.report_work",
   "tasken.change_task",
   "tasken.undo_change",
   "tasken.decide_proposal",

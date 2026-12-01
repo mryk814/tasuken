@@ -54,6 +54,7 @@ async function withMcp(run) {
   const server = createTaskenMcpServer({
     coreClient,
     readOnly: false,
+    toolsets: ["all", "proposals_write"],
     capabilities: (await coreClient.status()).capabilities,
   });
   const client = new Client({ name: "tasken-dry-run-test", version: "1.0.0" });

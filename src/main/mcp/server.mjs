@@ -80,7 +80,7 @@ const DAILY_REPORT_WRITING_GUIDANCE = [
   "Use short paragraphs and bullets; optional sections such as 今日進んだこと, 判断・未解決事項, 振り返り are a starting point, not fields to fill. Omit unsupported or empty sections and incidental tool statistics or terminology reviews. Keep the title separate (日報 YYYY-MM-DD); do not repeat it as an H1. Use only identifiers or links actually present in the context, without claiming they create Task relations.",
   "End with one or two adaptive questions grounded in a specific incident in this day's evidence, not a generic daily questionnaire. Prefer one useful question; add a second only for a distinct useful perspective. Ask what informed a choice, what would resolve an uncertainty, or what small experiment could test a pattern. Do not assume failure, feelings, or a decision not in the record. If evidence is too thin, say so instead of fabricating a question. Leave a blank > 回答： after each question; never fill human answers.",
   "Respect truncation. If evidence is partial, briefly state the coverage limit instead of implying a complete day. Prior reports and human answers are not evidence of today's work and must not be overwritten.",
-  "To save, use tasken.propose_note with note_type `report` and report_date from the context. Omit theme unless the user specified a Theme, so the report belongs to 個人業務. The user reviews and accepts the proposal in Agent Desk, then edits the Markdown in Notes. Report the returned Proposal ID as pending, not as a saved Note. Do not complete Tasks or create relations as a side effect.",
+  "To save, use tasken.create_note with note_type `report` and report_date from the context. Omit theme_id unless the user specified a Theme, so the report belongs to 個人業務. The report is saved directly with an AI-created mark and can be reviewed, edited, or undone in Tasken. Do not complete Tasks or create relations as a side effect.",
 ].join("\n\n");
 
 function toolResult(value) {
@@ -258,8 +258,8 @@ export function createTaskenMcpServer(options = {}) {
     {
       instructions: `${
         readOnly
-          ? "Tasken is read-only; use the listed bounded context and detail tools. No writes or Proposals are exposed."
-          : "Tasken manages work and knowledge. Check tasken.get_capabilities before writes when listed; Core may still refuse them. Proposals stay unofficial until human adoption; done reports never complete Tasks. Feed posts/replies appear immediately. Direct create_*/change_task tools need the user's grant (on Desktop, a Tasken setting; get_capabilities shows it); they are the only way to change Tasks directly. Reuse idempotency_key with identical content on retries and use dry_run for validation. Read tasken://guide/{feed_post,note_article,work_report,proposals} for details; never expose secrets or publish outside Tasken."
+          ? "Tasken is read-only; use the listed bounded context and detail tools. No writes are exposed."
+          : "Tasken manages work and knowledge. Check tasken.get_capabilities before writes when listed. Direct writes are the default (create_task, create_note, create_document, change_task, edit_note, report_work): saved immediately with an AI mark, recorded in Activity, and undoable via undo_change. Reuse idempotency_key with identical content on retries. Feed posts/replies appear immediately. Read tasken://guide/{document,feed_post,note_article,work_report,proposals} for details; never expose secrets or publish outside Tasken."
       }${sourceInstruction}`,
     },
   );
@@ -509,7 +509,7 @@ export function createTaskenMcpServer(options = {}) {
     "tasken.get_note",
     {
       description:
-        "Read one Note body by stable ID with a text limit. Use its next_tools guidance to reopen Task context or queue a reviewed Note edit proposal.",
+        "Read one Note body by stable ID with a text limit. Full reads return body_signature for direct editing with tasken.edit_note.",
       inputSchema: {
         note_id: z.string().trim().min(1).max(200),
         max_text_length: boundedTextLength,
@@ -973,7 +973,7 @@ export function createTaskenMcpServer(options = {}) {
       description:
         "Record what you did this session, once at the end: saved at once, never changes Tasks; task_id links the Task it was about. See tasken://guide/work_report.",
       inputSchema: workReportSchema,
-      annotations: PROPOSAL_ANNOTATIONS,
+      annotations: DIRECT_WRITE_ANNOTATIONS,
     },
     withCoreClient(recordAgentWork),
   );
@@ -1038,7 +1038,7 @@ export function createTaskenMcpServer(options = {}) {
     "tasken.change_task",
     {
       description:
-        "Update, complete, reopen or delete one Task directly; recorded and undoable. Put the user's words in said (why alone may get ASK_USER). place_reminder: user-given coordinates only.",
+        "Update, complete, reopen or delete one Task directly; recorded in Activity and undoable via undo_change. Pass reason, why, or said. place_reminder: user-given coordinates only.",
       inputSchema: aiTaskChangeRequestSchema,
       annotations: DESTRUCTIVE_WRITE_ANNOTATIONS,
     },
@@ -1063,15 +1063,19 @@ export function createTaskenMcpServer(options = {}) {
     })
     .strict()
     .superRefine((value, context) => {
-      if (!value.said && !value.why)
-        context.addIssue({ code: "custom", path: ["said"], message: "saidかwhyが必要です。" });
+      if (!value.said && !value.why && !value.reason)
+        context.addIssue({
+          code: "custom",
+          path: ["reason"],
+          message: "reason・why・saidのいずれかが必要です。",
+        });
     });
 
   server.registerTool(
     "tasken.edit_note",
     {
       description:
-        "Replace Note title/body (+optional images); needs base_version & body_signature from full get_note. Put user's words in said. Not undoable.",
+        "Edit Note title/body directly (+optional images); needs base_version & body_signature from full get_note. Pass reason, why, or said. Undoable via undo_change.",
       inputSchema: noteEditInputSchema,
       annotations: DIRECT_WRITE_ANNOTATIONS,
     },
@@ -1090,7 +1094,7 @@ export function createTaskenMcpServer(options = {}) {
     "tasken.undo_change",
     {
       description:
-        "Undo a direct change or AI-created Task by change_id, or a conversation's Task changes by undo_session (newest first). Changes made on the user's words need said.",
+        "Undo a direct change or creation (Task, Note, Document, or AI work record) by change_id, or a session's changes by undo_session (newest first). Pass reason, why, or said.",
       inputSchema: aiChangeUndoRequestSchema,
       annotations: DIRECT_WRITE_ANNOTATIONS,
     },

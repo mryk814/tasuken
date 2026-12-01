@@ -18,6 +18,7 @@ export interface TaskenHeadlessCoreArgs {
   syncDirectory?: string;
   writeMode: TaskenHeadlessWriteMode;
   allowAiTaskChange?: boolean;
+  allowAiNoteEdit?: boolean;
   mobileGateway?: boolean;
   mobileGatewayPort?: number;
   help: boolean;
@@ -74,6 +75,7 @@ export function parseTaskenHeadlessCoreArgs(
       // 名前だけ受けて使わない（HTTPのclient設定のallowStartと同じ扱い）。
       "allow-ai-task-start": { type: "boolean" },
       "allow-ai-task-change": { type: "boolean" },
+      "allow-ai-note-edit": { type: "boolean" },
       "mobile-gateway": { type: "boolean" },
       "mobile-gateway-port": { type: "string" },
       help: { type: "boolean", short: "h" },
@@ -132,6 +134,11 @@ export function parseTaskenHeadlessCoreArgs(
     ...(values["allow-ai-task-change"] || env.TASKEN_CORE_AI_TASK_CHANGE === "1"
       ? { allowAiTaskChange: true }
       : {}),
+    ...(values["allow-ai-note-edit"] !== undefined
+      ? { allowAiNoteEdit: values["allow-ai-note-edit"] }
+      : env.TASKEN_CORE_AI_NOTE_EDIT !== undefined
+        ? { allowAiNoteEdit: env.TASKEN_CORE_AI_NOTE_EDIT === "1" }
+        : {}),
     ...(userDataPath ? { userDataPath: path.resolve(userDataPath) } : {}),
     ...(databasePath ? { databasePath: path.resolve(databasePath) } : {}),
     ...(syncDirectory ? { syncDirectory: path.resolve(syncDirectory) } : {}),
@@ -173,6 +180,7 @@ async function run(): Promise<void> {
       ...(args.syncDirectory ? { syncDirectory: args.syncDirectory } : {}),
       writeMode: args.writeMode,
       ...(args.allowAiTaskChange ? { allowAiTaskChange: true } : {}),
+      ...(args.allowAiNoteEdit !== undefined ? { allowAiNoteEdit: args.allowAiNoteEdit } : {}),
       ...(args.mobileGateway ? { mobileGateway: true } : {}),
       ...(args.mobileGatewayPort === undefined
         ? {}

@@ -81,6 +81,8 @@ const PUBLIC_METADATA_KEYS = new Set([
   "proposal_id",
   // AIの直接変更の根拠（本人の言葉かAIの理由）と取り消しの状態（#703）。
   "ai_direct",
+  // AIの直接作成の出所（#882）。Activityで作成元の表示と取り消しに使う。
+  "ai_creation",
   "caller",
   "source_session",
   "idempotency_key",
@@ -119,6 +121,10 @@ const PUBLIC_METADATA_OBJECT_FIELDS = new Map([
   [
     "ai_direct",
     ["action", "decision", "said", "why", "caller", "source_session", "by", "undo_of", "undone_by"],
+  ],
+  [
+    "ai_creation",
+    ["schema", "command_id", "caller", "source_app", "source_session", "received_at", "reason"],
   ],
   [
     "note_ai_command_marker",
@@ -427,6 +433,7 @@ function eventAllowedByDefault(event) {
   if (event.event_kind === "schedule_updated") return false;
   if (event.metadata?.include_in_activity === false) return false;
   if (event.metadata?.include_in_activity === true) return true;
+  if (event.metadata?.ai_creation) return true;
   if (!DEFAULT_ACTIVITY_KINDS.has(event.event_kind)) return false;
   if (event.entity_ref?.type === "capture_entry") return Boolean(event.metadata?.formalized);
   if (

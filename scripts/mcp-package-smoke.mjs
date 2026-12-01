@@ -47,7 +47,7 @@ const environment = {
   TASKEN_USER_DATA_DIR: root,
   TASKEN_DB_PATH: fakeDbPath,
   TASKEN_MCP_INBOX_PATH: legacyInboxPath,
-  TASKEN_MCP_TOOLSETS: "all",
+  TASKEN_MCP_TOOLSETS: "all,proposals_write",
 };
 const coreClient = new TaskenCoreClient({ env: environment, timeoutMs: 2_000 });
 function launchDesktop(args) {

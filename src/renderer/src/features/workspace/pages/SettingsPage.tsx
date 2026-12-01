@@ -1935,7 +1935,7 @@ export function SettingsPage({
                 <IntegrationStatus label={mcpSummary.label} tone={mcpSummary.tone} />
               </div>
               <p className="field-help">
-                外部AIはTaskenを読み取り、変更は提案として送ります。AIがTaskを直接動かせるのは、次の設定を有効にした時だけです。
+                AI書き込みの既定は「直接書き込み＋AI印」です。入った項目はAI印で見分けられ、Activityから取り消せます。
               </p>
               <label className="toggle">
                 ローカルのAIに直接の書き込みを許す
@@ -1948,7 +1948,7 @@ export function SettingsPage({
               </label>
               <p className="field-help">
                 Claude
-                CodeなどこのPCのAIが、あなたの言葉を根拠にTask・Noteの作成と編集、Taskの完了・削除、提案の採否を直接行えます。AIの操作として記録され、日誌のActivityから取り消せます。
+                CodeなどこのPCのAIが、Task・Note・Documentの作成と編集、Taskの完了・削除、作業の記録を承認なしで直接行えます。すべての作成・変更はActivityに残り、その場で修正・削除・取り消しできます。
               </p>
               <dl className="settings-meta-list">
                 <div>
@@ -1979,8 +1979,8 @@ export function SettingsPage({
                   <dd>
                     {mcpInfo?.coreWriteProfile === "full"
                       ? aiDirectWriteEnabled
-                        ? "提案と直接の書き込みを受け付ける"
-                        : "提案だけを受け付ける"
+                        ? "直接書き込み＋AI印（Task・Note・Documentの作成/編集・作業記録・取り消し）"
+                        : "読み取り・作業記録のみ（直接書き込みは無効）"
                       : mcpInfo?.coreWriteProfile === "proposals"
                         ? "Text Proposal（近況の投稿・Note案・Task案・作業報告）のみ受け付ける"
                         : mcpInfo?.coreWriteProfile === "read-only"

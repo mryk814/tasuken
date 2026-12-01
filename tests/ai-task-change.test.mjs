@@ -23,8 +23,12 @@ await build({
     contents: `
     export { WorkspaceService } from "./src/main/services/workspaceService.ts";
     export { ApplicationCommandService } from "./src/main/services/applicationCommandService.ts";
+    export { createAiDocumentCreationPort } from "./src/main/composition/aiDocumentCreationPort.ts";
     export { createAiItemCreationPort } from "./src/main/composition/aiItemCreationPort.ts";
-    export { createAiTaskChangeService } from "./src/main/composition/aiTaskChangePort.ts";
+    export {
+      createAiNoteEditService,
+      createAiTaskChangeService,
+    } from "./src/main/composition/aiTaskChangePort.ts";
     export { TaskenCoreRuntime } from "./src/main/composition/taskenCoreRuntime.ts";
   `,
     resolveDir: process.cwd(),
@@ -40,7 +44,9 @@ await build({
 const {
   WorkspaceService,
   ApplicationCommandService,
+  createAiDocumentCreationPort,
   createAiItemCreationPort,
+  createAiNoteEditService,
   createAiTaskChangeService,
   TaskenCoreRuntime,
 } = await import(pathToFileURL(path.join(bundles, "core.mjs")));
@@ -62,8 +68,10 @@ async function desktop(t, { enabled = true } = {}) {
     isEnabled,
     scope: "any",
   });
-  const changes = createAiTaskChangeService(db, commands, isEnabled);
+  runtime.enableAiDocumentCreation(createAiDocumentCreationPort(dir), { isEnabled });
+  const changes = createAiTaskChangeService(db, commands, isEnabled, undefined, workspace);
   runtime.enableAiTaskChange(changes);
+  runtime.enableAiNoteEdit(createAiNoteEditService(db, workspace, { isEnabled }), { isEnabled });
   await runtime.start();
   t.after(async () => {
     await runtime.stop();
@@ -126,18 +134,21 @@ test("設定が無効なら断り、有効にするとその場で使える", as
   assert.equal(db.get("task", task.id).title, "変更");
 });
 
-test("本人が作ったTaskは本人の言葉が要り、根拠と出所が来歴に残る", async (t) => {
+test("本人が作ったTaskもreason/whyだけで直接変更でき、根拠と出所が来歴に残る（#882）", async (t) => {
   const { db, core } = await desktop(t);
   const task = humanTask(db, "task-human");
-  const asked = await refused(
-    core.changeTask(change(task, { changes: { title: "AIの判断" }, why: "古そうだったので" })),
-    "ASK_USER",
+  const byReason = await core.changeTask(
+    change(task, { changes: { title: "AIの整理案" }, reason: "表現を整理した" }),
   );
-  assert.equal(asked.status, 422);
-  assert.equal(asked.details.reason, "needs_user_words");
-  assert.equal(db.get("task", task.id).title, "四半期の資料");
+  assert.equal(byReason.status, "applied");
+  assert.equal(db.get("task", task.id).title, "AIの整理案");
+  assert.equal(
+    db.listChangeEventsByCommandId(byReason.change_id)[0].metadata.ai_direct.why,
+    "表現を整理した",
+  );
 
-  const applyRequest = change(task, {
+  const currentAfterReason = db.get("task", task.id);
+  const applyRequest = change(currentAfterReason, {
     changes: {
       title: "四半期の資料（確定版）",
       priority: "high",
@@ -225,7 +236,7 @@ test("AIが作って本人がまだ触っていないTaskは、本人の言葉�
     change(task, { changes: { title: "AIが直した題名" }, why: "誤字を直す" }),
   );
   assert.equal(edited.status, "applied");
-  // 本人が一度でも触ったら、本人の言葉が要る。
+  // 本人が触った後もwhyだけで直接直せる（#882）。ただし作成時の取り消しは版が進んでいるので断る。
   task = db.get("task", task.id);
   commands.execute({
     commandId: "human-edit",
@@ -237,13 +248,14 @@ test("AIが作って本人がまだ触っていないTaskは、本人の言葉�
     expectedVersions: [{ type: "task", id: task.id, version: task.version }],
   });
   task = db.get("task", task.id);
-  await refused(
-    core.changeTask(change(task, { changes: { title: "また直す" }, why: "誤字" })),
-    "ASK_USER",
+  const editedAgain = await core.changeTask(
+    change(task, { changes: { title: "また直す" }, why: "誤字" }),
   );
-  // AIの作成そのものを取り消せる（本人が触った後は、版が進んでいるので断る）。
+  assert.equal(editedAgain.status, "applied");
+  assert.equal(db.get("task", task.id).title, "また直す");
+  // AIの作成そのものを取り消せる（後から編集されているので版が進んでおり断る）。
   const undone = await core.undoChange({
-    change_id: created.entity.ai_creation.command_id,
+    change_id: created.change_id,
     why: "間違えて作った",
     idempotency_key: "undo-created",
     caller: "Claude Code",
@@ -363,9 +375,8 @@ test("取り消し: 前の値に戻し、二度は戻さず、後から変わっ
     source_session: "conversation-a",
     ...extra,
   });
-  // 本人の言葉で決めた変更は、本人の言葉なしに戻さない。
-  await refused(core.undoChange(undoRequest({ why: "戻したい" })), "ASK_USER");
-  const undone = await core.undoChange(undoRequest({ said: "さっきの戻して" }));
+  // whyだけで取り消せる（#882）。
+  const undone = await core.undoChange(undoRequest({ why: "さっきの戻す" }));
   assert.equal(undone.undone.length, 1);
   const back = db.get("task", task.id);
   assert.equal(back.title, "四半期の資料");
@@ -574,16 +585,15 @@ test("実stdioのMCP: 一覧に出て、設定の状態を返し、本人の言�
     .structuredContent;
   assert.equal(caps.core.write_profile, "full");
   assert.equal(caps.writes.task_edit, true);
-  const asked = await client.callTool({
+  const byReason = await client.callTool({
     name: "tasken.change_task",
-    arguments: change(task, { changes: { title: "x" }, why: "AIの判断" }),
+    arguments: change(task, { changes: { title: "AIが整理した題名" }, reason: "AIの整理" }),
   });
-  assert.equal(asked.isError, true);
-  assert.equal(asked.structuredContent.error.code, "ASK_USER");
-  assert.match(asked.structuredContent.error.next_action, /said/);
+  assert(!byReason.isError, JSON.stringify(byReason));
+  assert.equal(db.get("task", task.id).title, "AIが整理した題名");
   const done = await client.callTool({
     name: "tasken.change_task",
-    arguments: change(task, {
+    arguments: change(db.get("task", task.id), {
       changes: { theme_id: "theme-personal-default" },
       said: "個人に移して",
     }),
@@ -693,19 +703,19 @@ test("レビューの指摘: 元に無かった欄の取り消し、本人の言
   assert.equal(undone.stopped, null);
   assert.deepEqual(db.get("task", task.id).checklist_items, []);
 
-  // 本人の言葉で一度決めたTaskは、AIが作ったものでも次から本人の言葉が要る。
+  // 本人の言葉で決めたTaskも、AI印＋取り消し可能を前提にwhyだけで直せる（#882）。
   task = db.get("task", task.id);
   const decided = await core.changeTask(
     change(task, { changes: { title: "本人が決めた題名" }, said: "題名はこれにして" }),
   );
-  await refused(
-    core.changeTask(change(decided.task, { changes: { title: "AIの題名" }, why: "整える" })),
-    "ASK_USER",
+  const polished = await core.changeTask(
+    change(decided.task, { changes: { title: "AIの題名" }, why: "整える" }),
   );
+  assert.equal(polished.status, "applied");
 
   // 値の変わらない変更は、取り消しても何も変えず、二度は対象にしない。
   const same = await core.changeTask(
-    change(decided.task, { changes: { title: "本人が決めた題名" }, said: "そのままで" }),
+    change(polished.task, { changes: { title: "AIの題名" }, said: "そのままで" }),
   );
   const first = await core.undoChange({
     change_id: same.change_id,
@@ -892,4 +902,95 @@ test("期限の時刻（#785）: 時刻だけの知らせや日単位でない�
     );
   }
   assert.equal(db.list("schedule").filter((entry) => entry.owner_id === task.id).length, 0);
+});
+
+test("#882: Noteの直接作成（長文・noteエイリアス）・直接編集（Proposalなし・長文・reasonのみ）・Document作成がいずれも取り消せる", async (t) => {
+  const { db, core, changes } = await desktop(t);
+  const longBody = "あ".repeat(25_000);
+  const createdNote = await core.createAiItem({
+    kind: "note",
+    title: "長文メモ",
+    body: longBody,
+    note_type: "note",
+    caller: "Claude Code",
+    source_session: "session-882",
+    idempotency_key: "note-882-create",
+    reason: "調査メモを直接保存",
+  });
+  assert.equal(createdNote.status, "created");
+  assert.equal(createdNote.change_id, createdNote.entity.ai_creation.command_id);
+  assert.equal(db.get("note", createdNote.entity.id).note_type, "memo");
+
+  // 全文取得して body_signature を得たうえで、Proposal を作らず 65KB 超へ直接編集（reason のみ）
+  const fetched = await core.getNote({ note_id: createdNote.entity.id, max_text_length: 100_000 });
+  assert.equal(fetched.truncated, false);
+  assert.ok(fetched.body_signature);
+  const updatedBody = "い".repeat(70_000);
+  const edited = await core.editNote({
+    note_id: createdNote.entity.id,
+    base_version: fetched.note.version,
+    base_signature: fetched.body_signature,
+    title: "長文メモ（改訂）",
+    body: updatedBody,
+    reason: "内容を追記した",
+    caller: "Claude Code",
+    source_session: "session-882",
+    idempotency_key: "note-882-edit",
+  });
+  assert.equal(edited.status, "applied");
+  assert.equal(edited.proposal_id, null);
+  assert.equal(db.list("ai_proposal").length, 0);
+  assert.equal(db.get("note", createdNote.entity.id).title, "長文メモ（改訂）");
+  assert.equal(db.get("note", createdNote.entity.id).body_markdown.length, 70_000);
+
+  // undo_change で Note 編集を元の題名・本文に戻せる
+  const undoEdit = await core.undoChange({
+    change_id: edited.change_id,
+    reason: "元に戻す",
+    caller: "Claude Code",
+    source_session: "session-882",
+    idempotency_key: "note-882-undo-edit",
+  });
+  assert.equal(undoEdit.stopped, null);
+  assert.equal(undoEdit.undone.length, 1);
+  assert.equal(undoEdit.undone[0].note_id, createdNote.entity.id);
+  assert.equal(db.get("note", createdNote.entity.id).title, "長文メモ");
+  assert.equal(db.get("note", createdNote.entity.id).body_markdown, longBody);
+
+  // 新規作成した Note 自体を Activity UI（undoByUser）で取り消せる
+  const disposableNote = await core.createAiItem({
+    kind: "note",
+    title: "消すメモ",
+    body: "下書き",
+    caller: "Claude Code",
+    idempotency_key: "note-882-disposable",
+    reason: "仮メモ",
+  });
+  const undoNoteCreate = changes.undoByUser(disposableNote.change_id);
+  assert.equal(undoNoteCreate.stopped, null);
+  assert.equal(undoNoteCreate.undone[0].note_id, disposableNote.entity.id);
+  assert.equal(db.get("note", disposableNote.entity.id), null);
+
+  // Document 作成も change_id で取り消せる
+  const parentTask = humanTask(db, "task-for-doc-882");
+  const createdDoc = await core.createAiDocument({
+    task_id: parentTask.id,
+    title: "解析レポート",
+    file_name: "report.html",
+    content: "<html><body>ok</body></html>",
+    caller: "Claude Code",
+    idempotency_key: "doc-882-create",
+    reason: "レポート作成",
+  });
+  assert.equal(createdDoc.change_id, createdDoc.entity.ai_creation.command_id);
+  const undoDoc = await core.undoChange({
+    change_id: createdDoc.change_id,
+    reason: "不要になった",
+    caller: "Claude Code",
+    source_session: "session-882",
+    idempotency_key: "doc-882-undo",
+  });
+  assert.equal(undoDoc.stopped, null);
+  assert.equal(undoDoc.undone[0].document_id, createdDoc.entity.id);
+  assert.equal(db.get("document", createdDoc.entity.id), null);
 });

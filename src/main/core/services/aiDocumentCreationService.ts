@@ -293,9 +293,12 @@ export class AiDocumentCreationService {
   private readback(id: string, status: "created" | "duplicate") {
     const entity = this.persistence.get("document", id, true);
     if (!entity) throw new Error("保存済みDocumentを読み戻せません。");
+    const origin = entity.ai_creation as { command_id?: unknown } | undefined;
+    const changeId = typeof origin?.command_id === "string" ? origin.command_id : id;
     return aiDocumentCreationResponseSchema.parse({
       schema: "tasken-ai-document-creation/v1",
       status,
+      change_id: changeId,
       workspace_id: this.persistence.workspaceId,
       canonical_node: "this_node",
       entity: {

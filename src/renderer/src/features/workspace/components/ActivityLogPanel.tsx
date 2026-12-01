@@ -238,8 +238,8 @@ function isAiActivityEvent(event: StructuredActivityEvent): boolean {
   );
 }
 
-/** 画面から取り消せるAIの直接変更（Taskの変更だけ。Note編集・採否は取り消しの対象外）。 */
-const AI_UNDOABLE_TASK_ACTIONS = new Set(["update", "complete", "reopen", "delete"]);
+/** 画面から取り消せるAIの直接変更（Taskの変更とNoteの直接編集。#703・#882）。 */
+const AI_UNDOABLE_TASK_ACTIONS = new Set(["update", "complete", "reopen", "delete", "edit_note"]);
 
 /** AIの直接変更（#703）の根拠と取り消しの状態。Activityの公開metadataに残る分だけを読む。 */
 function aiDirectOf(event: StructuredActivityEvent): {
@@ -250,6 +250,18 @@ function aiDirectOf(event: StructuredActivityEvent): {
   undone_by?: string;
 } | null {
   const value = event.metadata?.ai_direct;
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, string>)
+    : null;
+}
+
+/** AIの直接作成（#882）の出所。Task・Note・Documentの作成をActivityから取り消すのに使う。 */
+function aiCreationOf(event: StructuredActivityEvent): {
+  command_id?: string;
+  caller?: string;
+  reason?: string;
+} | null {
+  const value = event.metadata?.ai_creation;
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, string>)
     : null;
@@ -655,9 +667,21 @@ export function ActivityLogPanel({
     expandedTimelineItem?.item_type === "burst" ? expandedTimelineItem.events : [];
   const expandedEventActor = expandedEvent ? actorLabel(expandedEvent) : null;
   const expandedAiDirect = expandedEvent ? aiDirectOf(expandedEvent) : null;
+  const expandedAiCreation = expandedEvent ? aiCreationOf(expandedEvent) : null;
   const expandedCommandId = expandedEvent
-    ? String(expandedEvent.origin?.command_id || expandedEvent.metadata?.command_id || "")
+    ? String(
+        expandedEvent.origin?.command_id ||
+          expandedEvent.metadata?.command_id ||
+          expandedAiCreation?.command_id ||
+          "",
+      )
     : "";
+  const expandedCanUndoAi = Boolean(
+    expandedCommandId &&
+    ((expandedAiDirect && AI_UNDOABLE_TASK_ACTIONS.has(String(expandedAiDirect.action))) ||
+      (expandedAiCreation &&
+        ["task", "note", "document"].includes(String(expandedRef.type || "")))),
+  );
   const hasTimelineItems = allEvents.length > 0 || agentSessions.length > 0;
   const hasSelectedDateActivity = datedEvents.length > 0 || sessionContexts.length > 0;
   const hasActiveFilter = themeFilter !== "all" || Boolean(typeFilter);
@@ -1513,16 +1537,22 @@ export function ActivityLogPanel({
                             <span>{expandedEvent.changed_fields.join(" / ")}</span>
                           </div>
                         ) : null}
-                        {expandedAiDirect?.said || expandedAiDirect?.why ? (
+                        {expandedAiDirect?.said ||
+                        expandedAiDirect?.why ||
+                        expandedAiCreation?.reason ? (
                           <div className="activity-timeline-detail-section">
-                            <span>{expandedAiDirect.said ? "本人の言葉" : "AIの理由"}</span>
-                            <span>「{expandedAiDirect.said || expandedAiDirect.why}」</span>
+                            <span>{expandedAiDirect?.said ? "本人の言葉" : "AIの理由"}</span>
+                            <span>
+                              「
+                              {expandedAiDirect?.said ||
+                                expandedAiDirect?.why ||
+                                expandedAiCreation?.reason}
+                              」
+                            </span>
                           </div>
                         ) : null}
-                        {expandedAiDirect &&
-                        AI_UNDOABLE_TASK_ACTIONS.has(String(expandedAiDirect.action)) &&
-                        expandedCommandId ? (
-                          expandedAiDirect.undone_by ? (
+                        {expandedCanUndoAi ? (
+                          expandedAiDirect?.undone_by ? (
                             <span className="activity-event-state">取り消し済み</span>
                           ) : (
                             <Button
@@ -1531,7 +1561,7 @@ export function ActivityLogPanel({
                               disabled={undoingAiChange}
                               onClick={() => void undoAiChange(expandedCommandId)}
                             >
-                              AIの変更を取り消す
+                              {expandedAiCreation ? "AIの作成を取り消す" : "AIの変更を取り消す"}
                             </Button>
                           )
                         ) : null}

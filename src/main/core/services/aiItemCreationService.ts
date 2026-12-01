@@ -159,7 +159,7 @@ export class AiItemCreationService {
           }
         : {
             body_markdown: preparedImages?.body ?? request.body,
-            note_type: request.note_type || "memo",
+            note_type: request.note_type === "note" ? "memo" : request.note_type || "memo",
             // 日報の日付は、提案の採用と同じくproperties_json.daily_reportに置く（Debriefが読む場所）。
             ...(request.report_date
               ? { properties_json: { daily_report: { date: request.report_date } } }
@@ -380,9 +380,12 @@ export class AiItemCreationService {
           taskId = reference.target_id;
       }
     }
+    const origin = entity.ai_creation as { command_id?: unknown } | undefined;
+    const changeId = typeof origin?.command_id === "string" ? origin.command_id : id;
     return aiItemCreationResponseSchema.parse({
       schema: "tasken-ai-item-creation/v1",
       status,
+      change_id: changeId,
       workspace_id: this.persistence.workspaceId,
       canonical_node: "this_node",
       entity: {

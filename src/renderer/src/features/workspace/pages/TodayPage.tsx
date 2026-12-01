@@ -27,6 +27,7 @@ import { taskShelfStatus } from "../lib/taskShelves";
 
 import { Button, EmptyState, PageHeader, ThemePickerSelect } from "../components/common";
 import { ReminderDueBanner, useReminderNow } from "../components/common";
+import { AiCreationMark } from "../components/AiCreationMark";
 import { isReminderDue } from "../lib/reminders";
 import { DeadlineTimeMeta } from "../components/DeadlineTimeMeta";
 import { isScheduleOverdueAt } from "../../../../../shared/scheduleSemantics.mjs";
@@ -249,47 +250,50 @@ function TodayRows({
                 {isToday ? <IconCalendarCheck size={16} /> : <IconCalendarPlus size={16} />}
               </button>
               <div className="row-title-main">
-                <button
-                  className="today-task-title"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onOpenDetail(row);
-                  }}
-                >
-                  <strong>
-                    <StruckTitle
-                      text={row.title}
-                      seed={row.id}
-                      struck={striking || Boolean(task && row.status === "done")}
-                      drawing={striking}
-                    />
-                  </strong>
-                  <span>
-                    {theme?.name || "個人業務"} / {row.kindLabel}
-                    {row.v2?.type === "task" && (
-                      <ChecklistProgressBadge items={row.v2.task.checklist_items} />
-                    )}
-                  </span>
-                  {row.v2?.type === "task" && row.v2.task.repeat_rule && (
-                    <small>{repeatRuleLabel(row.v2.task.repeat_rule)}</small>
-                  )}
-                  <DeadlineTimeMeta
-                    schedule={rowSchedule}
-                    rowDate={row.date}
-                    now={reminderNow}
-                    done={done}
-                  />
-                  {reminder && (
-                    <small className={`row-reminder-meta${reminderDue ? " is-due" : ""}`}>
-                      {reminderDue ? (
-                        <IconBellRinging size={13} aria-hidden="true" />
-                      ) : (
-                        <IconClock size={13} />
+                <span className="row-title-head">
+                  <button
+                    className="today-task-title"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onOpenDetail(row);
+                    }}
+                  >
+                    <strong>
+                      <StruckTitle
+                        text={row.title}
+                        seed={row.id}
+                        struck={striking || Boolean(task && row.status === "done")}
+                        drawing={striking}
+                      />
+                    </strong>
+                    <span>
+                      {theme?.name || "個人業務"} / {row.kindLabel}
+                      {row.v2?.type === "task" && (
+                        <ChecklistProgressBadge items={row.v2.task.checklist_items} />
                       )}
-                      {reminderDue ? `リマインダー ${reminder}` : reminder}
-                    </small>
-                  )}
-                </button>
+                    </span>
+                    {row.v2?.type === "task" && row.v2.task.repeat_rule && (
+                      <small>{repeatRuleLabel(row.v2.task.repeat_rule)}</small>
+                    )}
+                    <DeadlineTimeMeta
+                      schedule={rowSchedule}
+                      rowDate={row.date}
+                      now={reminderNow}
+                      done={done}
+                    />
+                    {reminder && (
+                      <small className={`row-reminder-meta${reminderDue ? " is-due" : ""}`}>
+                        {reminderDue ? (
+                          <IconBellRinging size={13} aria-hidden="true" />
+                        ) : (
+                          <IconClock size={13} />
+                        )}
+                        {reminderDue ? `リマインダー ${reminder}` : reminder}
+                      </small>
+                    )}
+                  </button>
+                  {task && <AiCreationMark key={task.id} entity={task} />}
+                </span>
                 {row.v2?.type === "task" && (
                   <InlineTaskChecklist
                     items={row.v2.task.checklist_items}
@@ -516,25 +520,28 @@ function ExecutionWindowTaskRows({
             >
               {done && <IconCheck size={13} stroke={2.4} />}
             </button>
-            <button
-              className="today-task-title"
-              onClick={(event) => {
-                event.stopPropagation();
-                onOpenDetail(row);
-              }}
-            >
-              <strong>
-                <StruckTitle
-                  text={row.task.title}
-                  seed={row.task.id}
-                  struck={striking || done}
-                  drawing={striking}
-                />
-              </strong>
-              <span>
-                {theme?.name || "個人業務"} / {remaining}
-              </span>
-            </button>
+            <span className="row-title-head">
+              <button
+                className="today-task-title"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onOpenDetail(row);
+                }}
+              >
+                <strong>
+                  <StruckTitle
+                    text={row.task.title}
+                    seed={row.task.id}
+                    struck={striking || done}
+                    drawing={striking}
+                  />
+                </strong>
+                <span>
+                  {theme?.name || "個人業務"} / {remaining}
+                </span>
+              </button>
+              <AiCreationMark key={row.task.id} entity={row.task} />
+            </span>
             <time>{scheduleRangeLabel(row.schedule)}</time>
             <span className="today-postpone-actions">
               <button
@@ -609,28 +616,31 @@ function OngoingPeriodTaskRows({
             <span className="period-progress-badge">
               {row.dayIndex}/{row.totalDays}
             </span>
-            <button
-              className="today-task-title"
-              onClick={(event) => {
-                event.stopPropagation();
-                onOpenDetail(row);
-              }}
-            >
-              <strong>
-                <StruckTitle
-                  text={row.task.title}
-                  seed={row.task.id}
-                  struck={striking || done}
-                  drawing={striking}
-                />
-              </strong>
-              <span>
-                {theme?.name || "個人業務"} /{" "}
-                {row.pastEnd
-                  ? "継続予定期間が終了しました"
-                  : `${row.dayIndex}日目 / 終了まであと${row.daysRemaining}日`}
-              </span>
-            </button>
+            <span className="row-title-head">
+              <button
+                className="today-task-title"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onOpenDetail(row);
+                }}
+              >
+                <strong>
+                  <StruckTitle
+                    text={row.task.title}
+                    seed={row.task.id}
+                    struck={striking || done}
+                    drawing={striking}
+                  />
+                </strong>
+                <span>
+                  {theme?.name || "個人業務"} /{" "}
+                  {row.pastEnd
+                    ? "継続予定期間が終了しました"
+                    : `${row.dayIndex}日目 / 終了まであと${row.daysRemaining}日`}
+                </span>
+              </button>
+              <AiCreationMark key={row.task.id} entity={row.task} />
+            </span>
             <time>{scheduleRangeLabel(row.schedule)}</time>
             {/* 完了は共通の左端チェック、今日へ追加は共通のカレンダー操作に揃える。 */}
             <span className="period-row-actions" onClick={(event) => event.stopPropagation()}>
@@ -684,13 +694,16 @@ function CandidateTaskRows({
             aria-busy={pending || undefined}
           >
             <span className="shelf-theme-bar" />
-            <button className="shelf-task-title" onClick={() => onOpenDetail(row)}>
-              <strong>{row.task.title}</strong>
-              <span>
-                {theme?.name || "個人業務"} /{" "}
-                {formatDate(row.schedule?.end_date || row.schedule?.start_date) || "予定なし"}
-              </span>
-            </button>
+            <span className="row-title-head">
+              <button className="shelf-task-title" onClick={() => onOpenDetail(row)}>
+                <strong>{row.task.title}</strong>
+                <span>
+                  {theme?.name || "個人業務"} /{" "}
+                  {formatDate(row.schedule?.end_date || row.schedule?.start_date) || "予定なし"}
+                </span>
+              </button>
+              <AiCreationMark key={row.task.id} entity={row.task} />
+            </span>
             <button
               className="postpone-button period-action-button"
               onClick={(event) => {

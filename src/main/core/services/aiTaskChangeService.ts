@@ -15,7 +15,7 @@ import {
   type TaskCommandResponse,
   type TaskReadModel,
 } from "../../../shared/contracts/task/public.ts";
-import type { Entity } from "../../../shared/types/workspace.ts";
+import type { CanonicalNoteEditCompanion, Entity } from "../../../shared/types/workspace.ts";
 import { scheduleEnd } from "../../../shared/scheduleSemantics.mjs";
 import { CorePublicError, directWriteDisabled } from "./corePublicError.ts";
 
@@ -73,6 +73,16 @@ export interface AiTaskChangePort {
   ): void;
   /** 削除済みを含む今のTask（日程つき）。 */
   readTask(taskId: string): TaskReadModel | null;
+  /** Noteの直接編集を取り消すときに前の本文・題名へ戻す（#882）。 */
+  saveNote?(
+    note: Entity,
+    expectedRevision: number,
+    companion: CanonicalNoteEditCompanion,
+  ): Record<string, unknown>;
+  /** AIが直接作成したNoteを取り消す（soft delete。#882）。 */
+  removeNote?(noteId: string): Record<string, unknown> | null;
+  /** AIが直接作成したDocumentを取り消す（soft delete。#882）。 */
+  removeDocument?(documentId: string): Record<string, unknown> | null;
 }
 
 export interface AiTaskChangeOptions {
@@ -103,6 +113,15 @@ function changePrefix(app: string, session: string): string {
 }
 function undoPrefix(app: string, session: string): string {
   return `ai-undo:${sessionKey(app, session)}:`;
+}
+
+function eventRecordType(event: Entity | undefined): string {
+  return String(
+    event?.record_type ||
+      event?.entity_type ||
+      (event?.entity_ref as { type?: unknown } | undefined)?.type ||
+      "",
+  );
 }
 
 function aiDirect(event: Entity | undefined): Record<string, unknown> | null {
@@ -197,20 +216,14 @@ export class AiTaskChangeService {
     if (Number(task.version) !== request.expected_version) throw this.conflict(request.task_id);
     this.refuse(task, request.action);
     this.refuseNewDelegation(task, request);
-    if (!request.said && this.needsUserWords(task))
-      throw new CorePublicError(
-        "ASK_USER",
-        "このTaskの変更には本人の言葉が要ります。保存していません。",
-        422,
-        { reason: "needs_user_words" },
-      );
     this.checkBulk(request);
     const command = this.taskCommand(request, task, changeId);
     if (!command) return this.changeResponse("no_change", changeId, request.task_id);
+    const why = request.why ?? request.reason;
     const result = this.port.executeTaskCommand(command, {
       schema: "tasken-ai-direct/v1",
       action: request.action,
-      ...(request.said ? { said: request.said } : { why: request.why }),
+      ...(request.said ? { said: request.said } : { why }),
       caller: request.caller,
       source_app: request.source_app,
       source_session: request.source_session,
@@ -241,26 +254,19 @@ export class AiTaskChangeService {
           .filter((change) => !aiDirect(change.events[0])?.undone_by)
           .map((change) => change.commandId);
     const plans = targets.map((commandId) => this.undoPlan(commandId));
-    // 本人の言葉で決めた変更は、本人の言葉なしに戻さない。どれか一つでも要るなら、何も戻さず聞く。
-    if (!request.said && plans.some((plan) => plan.needsUserWords))
-      throw new CorePublicError(
-        "ASK_USER",
-        "本人の言葉で決めた変更を戻すには、本人の言葉が要ります。何も戻していません。",
-        422,
-        { reason: "needs_user_words" },
-      );
     const undone: AiChangeUndoResponse["undone"] = [];
     let stopped: AiChangeUndoResponse["stopped"] = null;
-    // この取り消しの中で戻したTaskは、今の版が「戻した変更の前の版」と同じ中身になる。
-    // 同じ会話で同じTaskを二度変えていても、新しい方を戻した後に古い方を続けて戻せるようにする。
+    // この取り消しの中で戻したEntityは、今の版が「戻した変更の前の版」と同じ中身になる。
+    // 同じ会話で同じTask・Noteを二度変えていても、新しい方を戻した後に古い方を続けて戻せるようにする。
     const equivalent = new Map<string, { version: number; sameAs: number }>();
+    const why = request.why ?? request.reason;
     const who: UndoActor = {
       actor: { kind: "ai_agent", id: request.caller },
       source: "mcp",
       annotation: {
         schema: "tasken-ai-direct/v1",
         action: "undo",
-        ...(request.said ? { said: request.said } : { why: request.why }),
+        ...(request.said ? { said: request.said } : { why }),
         caller: request.caller,
         source_app: request.source_app,
         source_session: request.source_session,
@@ -274,17 +280,14 @@ export class AiTaskChangeService {
         stopped = { change_id: plan.commandId, ...failure };
         break;
       }
-      const now = this.persistence.get("task", plan.taskId, true);
+      const entityKey = `${plan.recordType}:${plan.entityId}`;
+      const now = this.persistence.get(plan.recordType, plan.entityId, true);
       if (now && plan.before && Number.isInteger(plan.before.version))
-        equivalent.set(plan.taskId, {
+        equivalent.set(entityKey, {
           version: Number(now.version),
           sameAs: Number(plan.before.version),
         });
-      undone.push({
-        change_id: plan.commandId,
-        undo_change_id: undoChangeId,
-        task_id: plan.taskId,
-      });
+      undone.push(this.undoneEntry(plan.recordType, plan.commandId, undoChangeId, plan.entityId));
     }
     return aiChangeUndoResponseSchema.parse({
       schema: "tasken-ai-change-undo/v1",
@@ -294,7 +297,7 @@ export class AiTaskChangeService {
   }
 
   /**
-   * 本人がDesktopの画面（Activity）からAIの直接変更を一つ取り消す。本人の操作として記録し、
+   * 本人がDesktopの画面（Activity）からAIの直接変更・作成を一つ取り消す。本人の操作として記録し、
    * 設定で直接の書き込みを止めた後でも使える。同じ変更は一度しか戻さない。
    */
   undoByUser(changeId: string): AiChangeUndoResponse {
@@ -316,7 +319,7 @@ export class AiTaskChangeService {
       schema: "tasken-ai-change-undo/v1",
       undone: failure
         ? []
-        : [{ change_id: changeId, undo_change_id: undoChangeId, task_id: plan.taskId }],
+        : [this.undoneEntry(plan.recordType, changeId, undoChangeId, plan.entityId)],
       stopped: failure ? { change_id: changeId, ...failure } : null,
     });
   }
@@ -372,23 +375,7 @@ export class AiTaskChangeService {
       );
   }
 
-  /**
-   * 本人の言葉が要らないのは、AIが作ったTaskを本人がまだ一度も触っていないときだけ（3.3）。
-   * Taskの版の数だけAIのChange Eventがあることで確かめる。既読（ai_seen_at）や他端末からの同期など、
-   * Eventの残らない変更があれば版が先へ進むので、本人が触ったとみなす（安全な側に倒す）。
-   */
-  private needsUserWords(task: Entity): boolean {
-    if (!task.ai_creation) return true;
-    const events = this.persistence
-      .listChangeEventsForEntity("task", String(task.id))
-      .filter((event) => !event.no_change);
-    if (events.some((event) => event.actor_kind !== "ai_agent")) return true;
-    // 本人の言葉で一度でも決めたTaskは、本人が手を入れたものとして扱う。
-    if (events.some((event) => aiDirect(event)?.said)) return true;
-    return events.length !== Number(task.version);
-  }
-
-  /** この会話の直接変更。新しい順。`confirm_bulk`は変えたTaskの数え直しの起点。 */
+  /** この会話の直接変更（Task・Note）。新しい順。`confirm_bulk`は変えたTaskの数え直しの起点。 */
   private sessionChanges(
     app: string,
     session: string,
@@ -396,21 +383,24 @@ export class AiTaskChangeService {
     return (
       [...this.persistence.changeEventCommandIdsWithPrefix(changePrefix(app, session))]
         .map((commandId) => {
-          const events = this.persistence
-            .listChangeEventsByCommandId(commandId)
-            .filter((event) => event.record_type === "task");
+          const events = this.persistence.listChangeEventsByCommandId(commandId).filter((event) => {
+            const kind = eventRecordType(event);
+            return kind === "task" || kind === "note";
+          });
           const version = Number(parseJson(events[0]?.after_json)?.version || 0);
           return { commandId, events, at: String(events[0]?.created_at || ""), version };
         })
         .filter((change) => change.events.length > 0)
-        // 同じミリ秒の変更もあるので、同じTaskならあとの版を新しいとみなす。
+        // 同じミリ秒の変更もあるので、同じEntityならあとの版を新しいとみなす。
         .sort((left, right) => right.at.localeCompare(left.at) || right.version - left.version)
     );
   }
 
   private checkBulk(request: ReturnType<typeof aiTaskChangeRequestSchema.parse>): void {
     if (request.confirm_bulk) return;
-    const changes = this.sessionChanges(request.source_app, request.source_session);
+    const changes = this.sessionChanges(request.source_app, request.source_session).filter(
+      (change) => eventRecordType(change.events[0]) === "task",
+    );
     const lastConfirm = changes.findIndex((change) => aiDirect(change.events[0])?.confirm_bulk);
     const window = new Set(
       (lastConfirm >= 0 ? changes.slice(0, lastConfirm + 1) : changes).map((change) =>
@@ -545,24 +535,41 @@ export class AiTaskChangeService {
 
   private undoPlan(commandId: string): UndoPlan {
     const events = this.persistence.listChangeEventsByCommandId(commandId);
-    const taskEvent = events.find((event) => event.record_type === "task" && !event.no_change);
-    const scheduleEvent = events.find((event) => event.record_type === "schedule");
-    const taskId = String(taskEvent?.entity_id || events[0]?.entity_id || "");
+    const taskEvent = events.find((event) => eventRecordType(event) === "task" && !event.no_change);
+    const noteEvent = !taskEvent
+      ? events.find(
+          (event) =>
+            eventRecordType(event) === "note" &&
+            (event.command_name === "CreateAiItem" || event.command_name === "EditAiNote"),
+        )
+      : undefined;
+    const documentEvent =
+      !taskEvent && !noteEvent
+        ? events.find(
+            (event) =>
+              eventRecordType(event) === "document" && event.command_name === "CreateAiDocument",
+          )
+        : undefined;
+    const primaryEvent = taskEvent || noteEvent || documentEvent;
+    const recordType: UndoRecordType = noteEvent ? "note" : documentEvent ? "document" : "task";
+    const entityId = String(primaryEvent?.entity_id || events[0]?.entity_id || "");
     const plan = (failure: UndoPlan["failure"]): UndoPlan => ({
       commandId,
-      taskId,
+      recordType,
+      entityId,
       commandName: "",
-      needsUserWords: false,
       failure,
     });
-    if (!taskEvent)
+    if (!primaryEvent)
       return plan({
         code: "NOT_FOUND",
         message: "取り消せる変更がありません。",
         current_task: null,
       });
-    const marker = aiDirect(events.find((event) => aiDirect(event)) || taskEvent);
-    const isAiCreation = events.some((event) => event.command_name === "CreateAiItem");
+    const marker = aiDirect(events.find((event) => aiDirect(event)) || primaryEvent);
+    const isAiCreation = events.some(
+      (event) => event.command_name === "CreateAiItem" || event.command_name === "CreateAiDocument",
+    );
     if (!marker && !isAiCreation)
       return plan({
         code: "NOT_AI_CHANGE",
@@ -575,31 +582,50 @@ export class AiTaskChangeService {
         message: "この変更は取り消し済みです。",
         current_task: null,
       });
-    // 取り消しそのものは取り消さない（本人の取り消しを、本人の言葉なしにやり直せないように）。
-    // やり直すなら、change_taskで根拠を添えて改めて変える。
+    // 取り消しそのものは取り消さない。やり直すならchange_taskやedit_noteで改めて変える。
     if (marker?.action === "undo")
       return plan({
         code: "NOT_AI_CHANGE",
-        message: "取り消しは取り消せません。やり直すならchange_taskで改めて変えてください。",
+        message: "取り消しは取り消せません。やり直すなら改めて変更してください。",
         current_task: null,
       });
-    const receipt = parseJson(taskEvent.receipt_json) as {
+    const commandName = String(primaryEvent.command_name || "");
+    if (recordType === "note" || recordType === "document") {
+      const after = parseJson(primaryEvent.after_json);
+      const afterVersion =
+        commandName === "CreateAiItem" || commandName === "CreateAiDocument"
+          ? 1
+          : Number(after?.version || 0) || null;
+      return {
+        commandId,
+        recordType,
+        entityId,
+        commandName,
+        afterVersion,
+        before: parseJson(primaryEvent.before_json),
+        after,
+        events,
+        failure: null,
+      };
+    }
+    const scheduleEvent = events.find((event) => eventRecordType(event) === "schedule");
+    const receipt = parseJson(primaryEvent.receipt_json) as {
       changes?: Array<{ type: string; entity: Entity }>;
     } | null;
     const after = receipt?.changes?.find((change) => change.type === "task")?.entity;
     return {
       commandId,
-      taskId,
-      commandName: String(taskEvent.command_name || ""),
+      recordType: "task",
+      entityId,
+      commandName,
       afterVersion: after ? Number(after.version) : null,
-      before: parseJson(taskEvent.before_json),
-      after: parseJson(taskEvent.after_json),
+      before: parseJson(primaryEvent.before_json),
+      after: parseJson(primaryEvent.after_json),
       scheduleBefore: scheduleEvent ? parseJson(scheduleEvent.before_json) : undefined,
       scheduleAfterVersion: scheduleEvent
         ? Number(parseJson(scheduleEvent.after_json)?.version || 0)
         : undefined,
       events,
-      needsUserWords: Boolean(marker?.said),
       failure: null,
     };
   }
@@ -610,8 +636,11 @@ export class AiTaskChangeService {
     who: UndoActor,
     equivalent: Map<string, { version: number; sameAs: number }>,
   ): UndoPlan["failure"] {
-    const current = this.persistence.get("task", plan.taskId, true);
-    const same = equivalent.get(plan.taskId);
+    if (plan.recordType === "note") return this.applyNoteUndo(plan, undoChangeId, who, equivalent);
+    if (plan.recordType === "document") return this.applyDocumentUndo(plan, undoChangeId, who);
+
+    const current = this.persistence.get("task", plan.entityId, true);
+    const same = equivalent.get(`task:${plan.entityId}`);
     const untouched =
       Number(current?.version) === plan.afterVersion ||
       (same !== undefined &&
@@ -621,13 +650,13 @@ export class AiTaskChangeService {
       return {
         code: "CONFLICT",
         message: "後から別の変更が入っているので戻せません。",
-        current_task: this.port.readTask(plan.taskId),
+        current_task: this.port.readTask(plan.entityId),
       };
-    if (this.persistence.hasSyncConflict("task", plan.taskId))
+    if (this.persistence.hasSyncConflict("task", plan.entityId))
       return {
         code: "SYNC_CONFLICT",
         message: "同期の競合を本人が選ぶ前なので戻せません。",
-        current_task: this.port.readTask(plan.taskId),
+        current_task: this.port.readTask(plan.entityId),
       };
     const annotation = { ...who.annotation, undo_of: plan.commandId };
     const issuedAt = this.now();
@@ -639,14 +668,14 @@ export class AiTaskChangeService {
       entrypoint: who.source === "mcp" ? "mcp" : "main_ui",
       issued_at: issuedAt,
     };
-    const target = { task_id: plan.taskId, expected_version: Number(current.version) };
+    const target = { task_id: plan.entityId, expected_version: Number(current.version) };
     let command: TaskCommand;
     if (plan.commandName === "DeleteTask") {
       try {
         this.port.restoreTask(
           {
             commandId: undoChangeId,
-            taskId: plan.taskId,
+            taskId: plan.entityId,
             expectedVersion: Number(current.version),
             actor: who.actor,
             source: who.source === "mcp" ? "mcp" : "main_ui",
@@ -659,7 +688,7 @@ export class AiTaskChangeService {
         return {
           code: String((error as { code?: unknown }).code || "INTERNAL_ERROR"),
           message: error instanceof Error ? error.message : "Taskを戻せませんでした。",
-          current_task: this.port.readTask(plan.taskId),
+          current_task: this.port.readTask(plan.entityId),
         };
       }
     } else if (plan.commandName === "CompleteTask")
@@ -697,7 +726,7 @@ export class AiTaskChangeService {
         return {
           code: "CANNOT_UNDO_EXACTLY",
           message: "委任の欄を変えた前の版の変更は、委任の値を書かないので取り消せません。",
-          current_task: this.port.readTask(plan.taskId),
+          current_task: this.port.readTask(plan.entityId),
         };
       const changes: Record<string, unknown> = {};
       for (const key of REVERTIBLE_TASK_FIELDS) {
@@ -707,13 +736,13 @@ export class AiTaskChangeService {
       }
       let scheduleChange: Record<string, unknown> | undefined;
       if (plan.scheduleBefore !== undefined) {
-        const schedule = this.port.readTask(plan.taskId)?.schedule || null;
+        const schedule = this.port.readTask(plan.entityId)?.schedule || null;
         // 日程だけが後から変わっていないかも確かめる。
         if (schedule && plan.scheduleAfterVersion && schedule.version !== plan.scheduleAfterVersion)
           return {
             code: "CONFLICT",
             message: "後から日程が変わっているので戻せません。",
-            current_task: this.port.readTask(plan.taskId),
+            current_task: this.port.readTask(plan.entityId),
           };
         if (schedule)
           scheduleChange = {
@@ -757,8 +786,201 @@ export class AiTaskChangeService {
     return {
       code: result.error.code,
       message: result.error.message,
-      current_task: this.port.readTask(plan.taskId),
+      current_task: this.port.readTask(plan.entityId),
     };
+  }
+
+  private applyNoteUndo(
+    plan: UndoPlan,
+    undoChangeId: string,
+    who: UndoActor,
+    equivalent: Map<string, { version: number; sameAs: number }>,
+  ): UndoPlan["failure"] {
+    const current = this.persistence.get("note", plan.entityId, true);
+    const same = equivalent.get(`note:${plan.entityId}`);
+    const untouched =
+      Number(current?.version) === plan.afterVersion ||
+      (same !== undefined &&
+        same.version === Number(current?.version) &&
+        same.sameAs === plan.afterVersion);
+    if (!current || current.deleted_at || plan.afterVersion === null || !untouched)
+      return {
+        code: "CONFLICT",
+        message: "後から別の変更が入っているのでNoteを戻せません。",
+        current_task: null,
+      };
+    if (this.persistence.hasSyncConflict("note", plan.entityId))
+      return {
+        code: "SYNC_CONFLICT",
+        message: "同期の競合を本人が選ぶ前なので戻せません。",
+        current_task: null,
+      };
+    const annotation = { ...who.annotation, undo_of: plan.commandId };
+    const issuedAt = this.now();
+    if (plan.commandName === "CreateAiItem") {
+      if (!this.port.removeNote)
+        return {
+          code: "NOT_AI_CHANGE",
+          message: "この環境ではNote作成の取り消しを利用できません。",
+          current_task: null,
+        };
+      try {
+        this.port.removeNote(plan.entityId);
+      } catch (error) {
+        return {
+          code: "SAVE_FAILED",
+          message: error instanceof Error ? error.message : "Noteを取り消せませんでした。",
+          current_task: null,
+        };
+      }
+      this.persistence.save("change_event", {
+        id: `ai-undo-note-${sha256(undoChangeId).slice(0, 32)}`,
+        entity_type: "note",
+        record_type: "note",
+        entity_id: plan.entityId,
+        change_type: "deleted",
+        changed_at: issuedAt,
+        event_kind: "entity_deleted",
+        occurred_at: issuedAt,
+        entity_ref: { type: "note", id: plan.entityId },
+        actor_kind: who.actor.kind,
+        ...(who.actor.id ? { actor_id: who.actor.id } : {}),
+        source: who.source === "mcp" ? "ai" : "manual",
+        command_source: who.source === "mcp" ? "mcp" : "main_ui",
+        command_id: undoChangeId,
+        command_name: "UndoAiNoteCreation",
+        command_fingerprint: sha256(undoChangeId),
+        before_json: JSON.stringify(current),
+        after_json: "null",
+        metadata: { include_in_activity: true, ai_direct: annotation },
+      });
+      this.markUndone(plan, undoChangeId);
+      return null;
+    }
+    if (plan.commandName === "EditAiNote") {
+      if (!this.port.saveNote || !plan.before)
+        return {
+          code: "NOT_AI_CHANGE",
+          message: "この環境ではNote編集の取り消しを利用できません。",
+          current_task: null,
+        };
+      const restored: Entity = {
+        ...current,
+        title: String(plan.before.title ?? current.title ?? "無題"),
+        body_markdown: String(plan.before.body_markdown ?? ""),
+      };
+      const nextVersion = Number(current.version || 0) + 1;
+      const undoEvent: Entity = {
+        id: `ai-undo-note-${sha256(undoChangeId).slice(0, 32)}`,
+        entity_type: "note",
+        record_type: "note",
+        entity_id: plan.entityId,
+        change_type: "updated",
+        changed_at: issuedAt,
+        event_kind: "note_updated",
+        occurred_at: issuedAt,
+        entity_ref: { type: "note", id: plan.entityId },
+        changed_fields: ["title", "body_markdown"],
+        actor_kind: who.actor.kind,
+        ...(who.actor.id ? { actor_id: who.actor.id } : {}),
+        source: who.source === "mcp" ? "ai" : "manual",
+        command_source: who.source === "mcp" ? "mcp" : "main_ui",
+        command_id: undoChangeId,
+        command_name: "EditAiNote",
+        command_fingerprint: sha256(undoChangeId),
+        before_json: JSON.stringify(current),
+        after_json: JSON.stringify({ ...restored, version: nextVersion }),
+        metadata: { include_in_activity: true, ai_direct: annotation },
+      };
+      try {
+        this.port.saveNote(restored, Number(current.version || 0), {
+          schema: "tasken-note-edit-companion/v1",
+          noteId: plan.entityId,
+          commandId: undoChangeId,
+          event: undoEvent,
+        });
+      } catch (error) {
+        return {
+          code: "SAVE_FAILED",
+          message: error instanceof Error ? error.message : "Noteを元に戻せませんでした。",
+          current_task: null,
+        };
+      }
+      this.markUndone(plan, undoChangeId);
+      return null;
+    }
+    return {
+      code: "NOT_AI_CHANGE",
+      message: "この種類のNote変更は取り消せません。",
+      current_task: null,
+    };
+  }
+
+  private applyDocumentUndo(
+    plan: UndoPlan,
+    undoChangeId: string,
+    who: UndoActor,
+  ): UndoPlan["failure"] {
+    const current = this.persistence.get("document", plan.entityId, true);
+    if (!current || current.deleted_at || Number(current.version) !== plan.afterVersion)
+      return {
+        code: "CONFLICT",
+        message: "後から変更が入っているためDocumentを取り消せません。",
+        current_task: null,
+      };
+    if (!this.port.removeDocument)
+      return {
+        code: "NOT_AI_CHANGE",
+        message: "この環境ではDocument作成の取り消しを利用できません。",
+        current_task: null,
+      };
+    const annotation = { ...who.annotation, undo_of: plan.commandId };
+    const issuedAt = this.now();
+    try {
+      this.port.removeDocument(plan.entityId);
+    } catch (error) {
+      return {
+        code: "SAVE_FAILED",
+        message: error instanceof Error ? error.message : "Documentを取り消せませんでした。",
+        current_task: null,
+      };
+    }
+    this.persistence.save("change_event", {
+      id: `ai-undo-document-${sha256(undoChangeId).slice(0, 32)}`,
+      entity_type: "document",
+      record_type: "document",
+      entity_id: plan.entityId,
+      change_type: "deleted",
+      changed_at: issuedAt,
+      event_kind: "entity_deleted",
+      occurred_at: issuedAt,
+      entity_ref: { type: "document", id: plan.entityId },
+      actor_kind: who.actor.kind,
+      ...(who.actor.id ? { actor_id: who.actor.id } : {}),
+      source: who.source === "mcp" ? "ai" : "manual",
+      command_source: who.source === "mcp" ? "mcp" : "main_ui",
+      command_id: undoChangeId,
+      command_name: "UndoAiDocumentCreation",
+      command_fingerprint: sha256(undoChangeId),
+      before_json: JSON.stringify(current),
+      after_json: "null",
+      metadata: { include_in_activity: true, ai_direct: annotation },
+    });
+    this.markUndone(plan, undoChangeId);
+    return null;
+  }
+
+  private undoneEntry(
+    recordType: UndoRecordType,
+    changeId: string,
+    undoChangeId: string,
+    entityId: string,
+  ): AiChangeUndoResponse["undone"][number] {
+    if (recordType === "note")
+      return { change_id: changeId, undo_change_id: undoChangeId, note_id: entityId };
+    if (recordType === "document")
+      return { change_id: changeId, undo_change_id: undoChangeId, document_id: entityId };
+    return { change_id: changeId, undo_change_id: undoChangeId, task_id: entityId };
   }
 
   private markUndone(plan: UndoPlan, undoChangeId: string): void {
@@ -793,11 +1015,18 @@ export class AiTaskChangeService {
       );
     return aiChangeUndoResponseSchema.parse({
       schema: "tasken-ai-change-undo/v1",
-      undone: done.map((entry) => ({
-        change_id: String(entry.marker?.undo_of || ""),
-        undo_change_id: entry.commandId,
-        task_id: String(entry.events[0]?.entity_id || ""),
-      })),
+      undone: done.map((entry) => {
+        const first = entry.events[0];
+        const kind = eventRecordType(first);
+        const recordType: UndoRecordType =
+          kind === "note" ? "note" : kind === "document" ? "document" : "task";
+        return this.undoneEntry(
+          recordType,
+          String(entry.marker?.undo_of || ""),
+          entry.commandId,
+          String(first?.entity_id || ""),
+        );
+      }),
       stopped: null,
     });
   }
@@ -845,9 +1074,12 @@ interface UndoActor {
   annotation: Record<string, unknown>;
 }
 
+type UndoRecordType = "task" | "note" | "document";
+
 interface UndoPlan {
   commandId: string;
-  taskId: string;
+  recordType: UndoRecordType;
+  entityId: string;
   commandName: string;
   afterVersion?: number | null;
   before?: Entity | null;
@@ -856,6 +1088,5 @@ interface UndoPlan {
   scheduleBefore?: Entity | null;
   scheduleAfterVersion?: number;
   events?: Entity[];
-  needsUserWords: boolean;
   failure: { code: string; message: string; current_task: TaskReadModel | null } | null;
 }

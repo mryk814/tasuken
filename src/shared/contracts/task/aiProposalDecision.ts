@@ -62,8 +62,8 @@ export const aiProposalDecisionResponseSchema = z
   .strict();
 
 /**
- * Noteの直接編集。本文は全部の置き換え。中身は「Note編集のProposalを作り、その場で採用する」で、
- * 採用の版の照合と保存（Canonical Markdown）はDesktopの採用と同じ経路を通る。
+ * Noteの直接編集（#882）。本文は全部の置き換え。Proposalを通さず直接Noteを更新し、
+ * 変更前をChange Eventに残してundo_change・Activityから取り消せるようにする。
  */
 export const aiNoteEditFields = {
   note_id: entityIdSchema,
@@ -78,11 +78,7 @@ export const aiNoteEditFields = {
     ),
   body: z
     .string()
-    .max(60_000)
-    .refine((value) => new TextEncoder().encode(value).length <= 56_000, {
-      message:
-        "本文が大きすぎて直接編集できません（約56KB まで）。本人に画面で直してもらってください。",
-    })
+    .max(200_000)
     .describe("Full replacement Markdown; keep existing attachment URLs."),
   images: z
     .array(noteProposalImageSchema)
@@ -96,8 +92,21 @@ export const aiNoteEditFields = {
     .min(1)
     .max(2_000)
     .optional()
-    .describe("The user's own words that asked for this, quoted as said."),
-  why: z.string().trim().min(1).max(2_000).optional(),
+    .describe("The user's own words that asked for this, if quoted."),
+  why: z
+    .string()
+    .trim()
+    .min(1)
+    .max(2_000)
+    .optional()
+    .describe("Your reason for this edit (or pass reason)."),
+  reason: z
+    .string()
+    .trim()
+    .min(1)
+    .max(2_000)
+    .optional()
+    .describe("Alias for why: your reason for this edit."),
   idempotency_key: z.string().trim().min(1).max(200),
   ...callFields,
 };
@@ -106,8 +115,12 @@ export const aiNoteEditRequestSchema = z
   .object(aiNoteEditFields)
   .strict()
   .superRefine((value, context) => {
-    if (!value.said && !value.why)
-      context.addIssue({ code: "custom", path: ["said"], message: "saidかwhyが必要です。" });
+    if (!value.said && !value.why && !value.reason)
+      context.addIssue({
+        code: "custom",
+        path: ["reason"],
+        message: "reason・why・saidのいずれかが必要です。",
+      });
   });
 
 export const aiNoteEditResponseSchema = z
@@ -115,7 +128,7 @@ export const aiNoteEditResponseSchema = z
     schema: z.literal("tasken-ai-note-edit/v1"),
     status: z.enum(["applied", "duplicate"]),
     change_id: z.string(),
-    proposal_id: z.string(),
+    proposal_id: z.string().nullable(),
     note: z.object({ id: z.string(), version: z.number().int(), title: z.string() }).strict(),
   })
   .strict();

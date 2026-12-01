@@ -381,6 +381,26 @@ function normalizeCanonicalNoteAiCompanion(
       throw new Error("canonical Note creation companionが不正です。");
     return companion as unknown as CanonicalNoteCommitCompanion;
   }
+  if (companion.schema === "tasken-note-edit-companion/v1") {
+    const event = objectValue(companion.event);
+    const before = parsedRecord(event.before_json);
+    const after = parsedRecord(event.after_json);
+    if (
+      companion.noteId !== noteId ||
+      event.entity_id !== noteId ||
+      event.entity_type !== "note" ||
+      event.record_type !== "note" ||
+      event.command_name !== "EditAiNote" ||
+      event.command_id !== companion.commandId ||
+      typeof event.command_fingerprint !== "string" ||
+      !event.command_fingerprint ||
+      !["ai_agent", "user"].includes(String(event.actor_kind || "")) ||
+      before.id !== noteId ||
+      after.id !== noteId
+    )
+      throw new Error("canonical Note edit companionが不正です。");
+    return companion as unknown as CanonicalNoteCommitCompanion;
+  }
   const proposal = objectValue(companion.proposal);
   const event = objectValue(companion.event);
   const metadata = objectValue(event.metadata);
@@ -458,6 +478,9 @@ function canonicalNoteAiOperations(
         { action: "save", type: "change_event", entity: companion.taskLink.event },
       );
     return operations;
+  }
+  if (companion.schema === "tasken-note-edit-companion/v1") {
+    return [{ action: "save", type: "change_event", entity: companion.event }];
   }
   return [
     { action: "save", type: "ai_proposal", entity: companion.proposal },

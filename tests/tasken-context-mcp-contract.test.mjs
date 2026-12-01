@@ -255,8 +255,8 @@ test("Daily report prompt is listed and keeps user-owned boundaries", async () =
     assert.match(debriefText, /daily report draft/);
     assert.match(debriefText, /report_date/);
     const tools = await client.listTools();
-    const noteSchema = tools.tools.find((tool) => tool.name === "tasken.propose_note").inputSchema;
-    assert.ok(Object.hasOwn(noteSchema.properties, "theme"));
+    const noteSchema = tools.tools.find((tool) => tool.name === "tasken.create_note").inputSchema;
+    assert.ok(Object.hasOwn(noteSchema.properties, "theme_id"));
   });
 });
 

@@ -43,12 +43,14 @@ async function connect(t, options = {}) {
 // AI Readyの一覧・割り当て（読み取り2つ）と開始（書き込み1つ）を外した（#755 束10a）。read 16→14、all 28→25。
 // 期限の時刻と知らせ（#785）の 2 欄が create_task・change_task の日程に載り、型だけで約 500 字増えた
 // （説明は最短に詰めた後）。その分だけ all を 36000→36500 にした。
-test("discovery budgets: default read=14, write=26, core=6; legacy adds nothing", async (t) => {
+// Note提案（propose_note・propose_note_edit）はopt-inのproposals_writeへ移した（#882）。all 26→24。
+test("discovery budgets: default read=14, write=24, core=6; proposals_write opts in to 26; legacy adds nothing", async (t) => {
   for (const [label, options, count, budget] of [
     ["read-only", { readOnly: true }, 14, 11000],
-    ["all", { readOnly: false }, 26, 36500],
+    ["all", { readOnly: false }, 24, 36500],
+    ["proposals_write", { readOnly: false, toolsets: ["all", "proposals_write"] }, 26, 38000],
     ["core", { readOnly: true, env: { TASKEN_MCP_TOOLSETS: "core" } }, 6, 6000],
-    ["legacy", { readOnly: false, toolsets: ["all", "legacy"] }, 26, 36500],
+    ["legacy", { readOnly: false, toolsets: ["all", "legacy"] }, 24, 36500],
   ]) {
     const client = await connect(t, options);
     const { tools } = await client.listTools();

@@ -5,6 +5,11 @@ export {
   AiTaskChangeService,
   type AiTaskChangePort,
 } from "./services/aiTaskChangeService.ts";
+export {
+  AiNoteEditService,
+  type AiNoteEditOptions,
+  type AiNoteEditPort,
+} from "./services/aiNoteEditService.ts";
 export { AgentWorkspaceQueryService } from "./services/agentWorkspaceQueryService.ts";
 export { TaskContextQueryService } from "./services/taskContextQueryService.ts";
 export { ItemQueryService } from "./services/itemQueryService.ts";

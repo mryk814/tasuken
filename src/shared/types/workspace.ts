@@ -160,8 +160,16 @@ export interface CanonicalNoteCreationCompanion {
   taskLink?: { reference: Entity; event: Entity };
 }
 
+/** Direct AI edit (or undo of direct edit) on an existing Note; no Proposal. */
+export interface CanonicalNoteEditCompanion {
+  schema: "tasken-note-edit-companion/v1";
+  noteId: string;
+  commandId: string;
+  event: Entity;
+}
+
 export type CanonicalNoteCommitCompanion =
-  CanonicalNoteAiCompanion | CanonicalNoteCreationCompanion;
+  CanonicalNoteAiCompanion | CanonicalNoteCreationCompanion | CanonicalNoteEditCompanion;
 
 export interface SaveOperation {
   action: "save";

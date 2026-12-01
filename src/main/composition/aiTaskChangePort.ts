@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
 
-import { AiTaskChangeService } from "../core/public.ts";
+import { AiNoteEditService, AiTaskChangeService, type AiNoteEditOptions } from "../core/public.ts";
 import type { ApplicationCommandService } from "../services/applicationCommandService.ts";
 import { TaskCapabilityService, type WorkspaceTaskPersistence } from "../modules/task/public.ts";
 import { TASK_CONTRACT_SCHEMA_VERSION } from "../../shared/contracts/task/public.ts";
 import type { CommandReceipt } from "../../shared/applicationCommand.ts";
-import type { Entity } from "../../shared/types/workspace.ts";
+import type {
+  CanonicalNoteCommitCompanion,
+  DocumentSaveRequest,
+  Entity,
+} from "../../shared/types/workspace.ts";
 
 type Persistence = WorkspaceTaskPersistence & {
   readonly workspaceId: string;
@@ -15,8 +19,51 @@ type Persistence = WorkspaceTaskPersistence & {
   hasSyncConflict(entityType: string, entityId: string): boolean;
 };
 
+export interface AiWorkspaceWriteAdapter {
+  recoverCanonicalMarkdownReceipts(): void;
+  saveCanonicalNote(
+    request: DocumentSaveRequest,
+    companion?: CanonicalNoteCommitCompanion,
+  ): Record<string, unknown>;
+  removeEntity(type: string, id: string): Record<string, unknown> | null;
+}
+
+/** AIの直接Note編集（#882）を、Desktopと同じCanonical Markdown保存へ繋ぐ。 */
+export function createAiNoteEditService(
+  persistence: Persistence,
+  workspace: AiWorkspaceWriteAdapter,
+  options: AiNoteEditOptions & { onCommitted?: () => void } = {},
+): AiNoteEditService {
+  const { onCommitted, ...serviceOptions } = options;
+  return new AiNoteEditService(
+    persistence,
+    {
+      recoverNotes() {
+        workspace.recoverCanonicalMarkdownReceipts();
+      },
+      saveNote(note, expectedRevision, companion) {
+        const saved = workspace.saveCanonicalNote(
+          {
+            entity: note,
+            snapshot: {
+              owner: { recordType: "note", entityId: String(note.id) },
+              body: String(note.body_markdown || ""),
+              expectedRevision,
+            },
+            options: { source: "ai", reason: "ai_note_edited" },
+          },
+          companion,
+        );
+        onCommitted?.();
+        return saved;
+      },
+    },
+    serviceOptions,
+  );
+}
+
 /**
- * AIの直接変更（#703）を、Desktopと同じTask serviceとApplication Commandへ繋ぐ。
+ * AIの直接変更・取り消し（#703・#882）を、Desktopと同じTask service・Note/Document操作へ繋ぐ。
  * Desktopと、配備で明示したNAS replica（#688）が使う。
  * `isEnabled`はDesktopでは本人の設定（NASは配備で許した時点で常に真）、`onCommitted`は画面の更新。
  */
@@ -25,6 +72,8 @@ export function createAiTaskChangeService(
   commands: ApplicationCommandService,
   isEnabled: () => boolean,
   onCommitted?: (receipt: CommandReceipt) => void,
+  workspace?: AiWorkspaceWriteAdapter,
+  onWorkspaceChanged?: () => void,
 ): AiTaskChangeService {
   const execute = (annotation: Record<string, unknown>) => (envelope: unknown) => {
     const receipt = commands.executeAiTaskChange(envelope, annotation);
@@ -61,6 +110,36 @@ export function createAiTaskChangeService(
         });
         return result.ok && result.value.name === "GetTask" ? result.value.task : null;
       },
+      ...(workspace
+        ? {
+            saveNote: (note, expectedRevision, companion) => {
+              const saved = workspace.saveCanonicalNote(
+                {
+                  entity: note,
+                  snapshot: {
+                    owner: { recordType: "note", entityId: String(note.id) },
+                    body: String(note.body_markdown || ""),
+                    expectedRevision,
+                  },
+                  options: { source: "manual", reason: "ai_note_edit_undone" },
+                },
+                companion,
+              );
+              onWorkspaceChanged?.();
+              return saved;
+            },
+            removeNote: (noteId) => {
+              const removed = workspace.removeEntity("note", noteId);
+              onWorkspaceChanged?.();
+              return removed;
+            },
+            removeDocument: (documentId) => {
+              const removed = workspace.removeEntity("document", documentId);
+              onWorkspaceChanged?.();
+              return removed;
+            },
+          }
+        : {}),
     },
     { isEnabled },
   );

@@ -7,6 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 
 import {
+  TASKEN_CORE_AI_NOTE_EDIT_CAPABILITY,
   TASKEN_CORE_AI_TASK_CHANGE_CAPABILITY,
   coreWriteProfile,
 } from "../../shared/contracts/core/public.mjs";
@@ -172,7 +173,15 @@ export function parseHttpClients(value) {
       typeof client !== "object" ||
       Array.isArray(client) ||
       Object.keys(client).some(
-        (key) => !["token", "readOnly", "toolsets", "allowStart", "allowTaskChange"].includes(key),
+        (key) =>
+          ![
+            "token",
+            "readOnly",
+            "toolsets",
+            "allowStart",
+            "allowTaskChange",
+            "allowNoteEdit",
+          ].includes(key),
       ) ||
       typeof client.token !== "string" ||
       !/^[A-Za-z0-9_-]{43}$/.test(client.token) ||
@@ -182,6 +191,7 @@ export function parseHttpClients(value) {
       // 起動を断らないよう、名前と型だけ受けて使わない。
       (client.allowStart !== undefined && typeof client.allowStart !== "boolean") ||
       (client.allowTaskChange !== undefined && typeof client.allowTaskChange !== "boolean") ||
+      (client.allowNoteEdit !== undefined && typeof client.allowNoteEdit !== "boolean") ||
       tokens.has(client.token)
     )
       invalid();
@@ -193,12 +203,16 @@ export function parseHttpClients(value) {
       invalid();
     }
     tokens.add(client.token);
+    const allowTaskChange = client.allowTaskChange === true;
     return {
       name,
       tokenHash: digest(client.token),
       readOnly: client.readOnly !== false,
-      // 既存Taskの直接変更と取り消し（#688）も、clientごとに明示したときだけ出す。
-      allowTaskChange: client.allowTaskChange === true,
+      // 既存Taskの直接変更と取り消し（#688）はclientごとに明示したときだけ出す。
+      allowTaskChange,
+      // 既存Noteの直接編集（#882）は未指定ならallowTaskChangeに従う。
+      allowNoteEdit:
+        client.allowNoteEdit !== undefined ? client.allowNoteEdit === true : allowTaskChange,
       toolsets,
     };
   });
@@ -328,10 +342,12 @@ export async function startTaskenMcpHttpServer(options = {}) {
     try {
       const readOnly = globalReadOnly || client.readOnly;
       const core = await coreClient.status();
-      // 直接変更(task.ai_change)はallowTaskChangeのclientにだけ見せる。
+      // 直接変更(task.ai_change)と直接Note編集(note.ai_edit)は許可されたclientにだけ見せる。
       // 外したcapabilityで作るので、そのclientから見たprofileからも外れ、toolは一覧から外れる。
-      const withheldCapabilities =
-        client.allowTaskChange && !readOnly ? [] : [TASKEN_CORE_AI_TASK_CHANGE_CAPABILITY];
+      const withheldCapabilities = [
+        ...(client.allowTaskChange && !readOnly ? [] : [TASKEN_CORE_AI_TASK_CHANGE_CAPABILITY]),
+        ...(client.allowNoteEdit && !readOnly ? [] : [TASKEN_CORE_AI_NOTE_EDIT_CAPABILITY]),
+      ];
       const capabilities = Array.isArray(core.capabilities)
         ? core.capabilities.filter((value) => !withheldCapabilities.includes(value))
         : core.capabilities;

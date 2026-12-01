@@ -615,7 +615,10 @@ test("all proposal tools use their authenticated Core command owner", () => {
     const start = registrations[0].index;
     const next = source.indexOf("server.registerTool(", start + registrations[0][0].length);
     const block = source.slice(start, next === -1 ? source.length : next);
-    assert.match(block, /annotations: PROPOSAL_ANNOTATIONS/);
+    assert.match(
+      block,
+      index < 1 ? /annotations: DIRECT_WRITE_ANNOTATIONS/ : /annotations: PROPOSAL_ANNOTATIONS/,
+    );
     assert.match(block, index < 1 ? /withCoreClient\(recordAgentWork\)/ : /queueContent/);
     assert.match(block, /withCoreClient/);
     assert.doesNotMatch(block, /queueMcpProposal/);

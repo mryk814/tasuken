@@ -131,9 +131,9 @@ export class ContentDetailQueryService {
       next_tools: [
         TASK_CONTEXT_GUIDANCE,
         {
-          tool: "tasken.propose_note_edit",
+          tool: "tasken.edit_note",
           description:
-            "書き換えが必要なら、Proposal toolが利用可能な場合だけ利用者レビュー用の編集案をqueueする。",
+            "書き換えが必要なら、全文読み取りのbase_versionとbody_signatureで直接編集する（取り消し可能）。",
         },
       ],
     };
@@ -174,9 +174,8 @@ export class ContentDetailQueryService {
       next_tools: [
         TASK_CONTEXT_GUIDANCE,
         {
-          tool: "tasken.propose_note",
-          description:
-            "会話から記録を残すなら、Proposal toolが利用可能な場合だけ利用者レビュー用Note案をqueueする。",
+          tool: "tasken.create_note",
+          description: "会話から記録を残すなら、AI作成印付きでNoteを直接作成する。",
         },
       ],
     };

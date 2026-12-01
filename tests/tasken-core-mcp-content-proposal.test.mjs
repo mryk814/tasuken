@@ -121,6 +121,7 @@ async function connectMcp(root) {
       ...process.env,
       TASKEN_USER_DATA_DIR: root,
       TASKEN_MCP_INBOX_PATH: path.join(root, "legacy-inbox-must-not-exist"),
+      TASKEN_MCP_TOOLSETS: "all,proposals_write",
     },
     stderr: "pipe",
   });
@@ -167,11 +168,11 @@ test("two content tools persist exact canonical proposals over actual stdio/Core
     const noteEditTool = listed.tools.find((tool) => tool.name === "tasken.propose_note_edit");
     const guide = (await client.readResource({ uri: "tasken://guide/note_article" })).contents[0]
       .text;
-    assert.match(guide, /Proposal ID, not a Note ID/);
-    assert.match(guide, /does not create a Task or Reference relation/);
+    assert.match(guide, /tasken\.create_note/);
+    assert.match(guide, /proposals_write/);
     assert.ok(noteTool);
     assert.ok(noteEditTool);
-    assert.match(guide, /Note display type is `note`; Report is `report`/);
+    assert.match(guide, /Note display type is `note`\/`memo`; Report is `report`/);
     assert.match(noteTool.description || "", /Theme is the only association/);
     assert.match(noteTool.inputSchema.properties.body.description || "", /Markdown/);
     assert.match(noteEditTool.inputSchema.properties.body.description || "", /Markdown/);

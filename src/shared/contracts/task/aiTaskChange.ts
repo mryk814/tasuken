@@ -16,8 +16,8 @@ import {
 } from "./model.ts";
 
 /**
- * 変更の根拠。本人の言葉（`said`）か、AIの理由（`why`）。何に本人の言葉が要るかはCoreが決め、
- * 要るのに`why`だけなら保存せずに`ASK_USER`を返す。
+ * 変更の根拠。本人の言葉（`said`）またはAIの理由（`why` / `reason`）。
+ * 直接書き込み＋AI印＋取り消し可能を前提に、`why` / `reason` のみでも実行できる（#882）。
  */
 const basisFields = {
   said: z
@@ -26,14 +26,21 @@ const basisFields = {
     .min(1)
     .max(2_000)
     .optional()
-    .describe("The user's own words that asked for this, quoted as said."),
+    .describe("The user's own words that asked for this, if quoted."),
   why: z
     .string()
     .trim()
     .min(1)
     .max(2_000)
     .optional()
-    .describe("Your reason when the user did not say it; Core may answer ASK_USER."),
+    .describe("Your reason for this change (or pass reason)."),
+  reason: z
+    .string()
+    .trim()
+    .min(1)
+    .max(2_000)
+    .optional()
+    .describe("Alias for why: your reason for this change."),
 };
 
 /** 呼び出しの同一性。`source_session`は会話ごとに一つの値（まとめての変更の歯止めと取り消しの単位）。 */
@@ -140,8 +147,12 @@ export const aiTaskChangeRequestSchema = z
   })
   .strict()
   .superRefine((value, context) => {
-    if (!value.said && !value.why)
-      context.addIssue({ code: "custom", path: ["said"], message: "saidかwhyが必要です。" });
+    if (!value.said && !value.why && !value.reason)
+      context.addIssue({
+        code: "custom",
+        path: ["reason"],
+        message: "reason・why・saidのいずれかが必要です。",
+      });
     if ((value.action === "update") !== (value.changes !== undefined))
       context.addIssue({
         code: "custom",
@@ -153,12 +164,6 @@ export const aiTaskChangeRequestSchema = z
         code: "custom",
         path: ["completion_note"],
         message: "completion_noteはaction=completeにだけ指定できます。",
-      });
-    if (value.confirm_bulk && !value.said)
-      context.addIssue({
-        code: "custom",
-        path: ["confirm_bulk"],
-        message: "confirm_bulkには本人の言葉（said）が必要です。",
       });
   });
 
@@ -195,8 +200,12 @@ export const aiChangeUndoRequestSchema = z
         path: ["change_id"],
         message: "change_idかundo_sessionのどちらか一方を指定してください。",
       });
-    if (!value.said && !value.why)
-      context.addIssue({ code: "custom", path: ["said"], message: "saidかwhyが必要です。" });
+    if (!value.said && !value.why && !value.reason)
+      context.addIssue({
+        code: "custom",
+        path: ["reason"],
+        message: "reason・why・saidのいずれかが必要です。",
+      });
   });
 
 export const aiChangeUndoResponseSchema = z
@@ -206,6 +215,14 @@ export const aiChangeUndoResponseSchema = z
       z.union([
         z
           .object({ change_id: z.string(), undo_change_id: z.string(), task_id: z.string() })
+          .strict(),
+        // Noteの作成・直接編集を取り消した時（#882）。
+        z
+          .object({ change_id: z.string(), undo_change_id: z.string(), note_id: z.string() })
+          .strict(),
+        // Documentの作成を取り消した時（#882）。
+        z
+          .object({ change_id: z.string(), undo_change_id: z.string(), document_id: z.string() })
           .strict(),
         // AIの作業の記録（#751）を、書いたclientが取り消した時。
         z

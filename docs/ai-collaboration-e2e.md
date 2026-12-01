@@ -1,6 +1,6 @@
 # AI collaboration E2E contract
 
-AI が Tasken と往復する道は、読み取り（`get_task_context` など）、本人が許した直接の書き込み（`change_task`・`create_*` など）、AI の作業の記録（`report_work`）、本人が採るまで正式にならない案（`propose_*`）の 4 つ。AI へ委任して開始・報告・受け入れ・差し戻しをする流れ（Issue #364 の Fixed sequence と `tests/ai-collaboration-e2e.test.mjs`）は #755 束10a・10b で外した。前の版で届いて採用待ちのまま残った作業報告の案（`payload_type = task_work`）は、Feed や `decide_proposal` でほかの案と同じく採るか見送るかを決める。採っても見送っても Task・Work Receipt・work_state は変わらない（`ApplyTaskWorkProposal`。試験は `tests/task-work-receipts.test.mjs`・`tests/ai-proposal-decision.test.mjs`）。前の版の Work Receipt は Task の作業履歴として読める。
+AI が Tasken と往復する道は、読み取り（`get_task_context` など）、既定の直接書き込み＋AI印（`create_task`・`create_note`・`create_document`・`change_task`・`edit_note`・`undo_change`、`#882`）、AI の作業の記録（`report_work`）、および opt-in（`proposals_write`）の案（`propose_note` / `propose_note_edit`）と即時表示の Feed 投稿（`propose_feed_post` / `answer_feed_question`）の 4 つ。AI へ委任して開始・報告・受け入れ・差し戻しをする流れ（Issue #364 の Fixed sequence と `tests/ai-collaboration-e2e.test.mjs`）は #755 束10a・10b で外した。前の版で届いて採用待ちのまま残った作業報告の案（`payload_type = task_work`）は、Feed や `decide_proposal` でほかの案と同じく採るか見送るかを決める。採っても見送っても Task・Work Receipt・work_state は変わらない（`ApplyTaskWorkProposal`。試験は `tests/task-work-receipts.test.mjs`・`tests/ai-proposal-decision.test.mjs`）。前の版の Work Receipt は Task の作業履歴として読める。
 
 ## AI の作業（report_work）
 

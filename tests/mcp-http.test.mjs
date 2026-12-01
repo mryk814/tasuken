@@ -156,10 +156,11 @@ test("explicit per-client write opt-in is capped by the Core profile and other c
   const readerTools = (await reader.listTools()).tools;
   assert.ok(readerTools.every(({ annotations }) => annotations.readOnlyHint));
   const names = (await writer.listTools()).tools.map(({ name }) => name);
-  assert.ok(names.includes("tasken.propose_note"));
-  // Note編集案とFeedの返信も、proposals配備では受ける種類になった。
-  assert.ok(names.includes("tasken.propose_note_edit"));
+  // Note提案は既定のallから外しopt-in（proposals_write）にした（#882）。
+  assert.ok(!names.includes("tasken.propose_note"));
+  assert.ok(!names.includes("tasken.propose_note_edit"));
   assert.ok(names.includes("tasken.answer_feed_question"));
+  assert.ok(names.includes("tasken.report_work"));
   assert.ok(!names.includes("tasken.start_task_work"));
   assert.ok(!names.includes("tasken.create_task"));
   assert.equal(
@@ -168,6 +169,18 @@ test("explicit per-client write opt-in is capped by the Core profile and other c
         .writes,
     false,
   );
+  // proposals_writeを明示すればopt-inでNote提案ツールも公開される。
+  const { url: optInUrl } = await fixture(t, {
+    env: { TASKEN_MCP_READ_ONLY: "0" },
+    clients: {
+      grokbot: { token },
+      writer: { token: otherToken, readOnly: false, toolsets: ["all", "proposals_write"] },
+    },
+  });
+  const optInWriter = await connect(t, optInUrl, otherToken);
+  const optInNames = (await optInWriter.listTools()).tools.map(({ name }) => name);
+  assert.ok(optInNames.includes("tasken.propose_note"));
+  assert.ok(optInNames.includes("tasken.propose_note_edit"));
 });
 
 // 開始（start_task_work）は外した（#755 束10a）。前の版のCoreが開始のcapabilityを返しても、
@@ -746,11 +759,24 @@ test("/api/v1 reports an unexpected tool failure as 500, not as a caller error",
 test("HTTP MCP and /api/v1 hide and refuse file_path to prevent server-side LFI (#790)", async (t) => {
   const touched = [];
   const { url } = await fixture(t, {
-    clients: apiClients,
+    clients: {
+      ...apiClients,
+      writer: {
+        ...apiClients.writer,
+        allowTaskChange: true,
+        toolsets: ["all", "proposals_write"],
+      },
+    },
     env: { TASKEN_MCP_READ_ONLY: "0" },
     coreClient: {
       status: async () => ({
-        capabilities: [...proposalCapabilities, "create_ai_item", "create_ai_document"],
+        capabilities: [
+          ...proposalCapabilities,
+          "create_ai_item",
+          "create_ai_document",
+          "task.ai_change",
+          "note.ai_edit",
+        ],
       }),
       createAiItem: async (request) => {
         touched.push(request);

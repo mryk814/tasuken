@@ -1,6 +1,7 @@
 import {
   AiDocumentCreationService,
   AiItemCreationService,
+  AiNoteEditService,
   AiTaskChangeService,
   type AiDocumentCreationPort,
   type AiItemCreationPort,
@@ -578,14 +579,21 @@ export class TaskenCoreRuntime {
     });
   }
 
-  /** Desktop専用。取り消せない直接の書き込み（Noteの編集と、作業報告・Note案の採否。#703）。 */
+  /** 既存Noteの直接編集（#882）。Desktopと明示したNAS replicaが公開する。 */
+  enableAiNoteEdit(service: AiNoteEditService, options: { isEnabled?: () => boolean } = {}) {
+    this.host.enableAiNoteEdit({ execute: (request) => service.edit(request) }, options.isEnabled);
+  }
+
+  /** Desktop専用。取り消せない直接の書き込み（作業報告・Note案の採否。#703）。 */
   enableAiDirectWrite(decisions: {
     decide(request: unknown): AiProposalDecisionResponse;
-    editNote(request: unknown): AiNoteEditResponse;
+    editNote?(request: unknown): AiNoteEditResponse;
   }) {
     this.host.enableAiDirectWrite({
       decideProposal: { execute: (request) => decisions.decide(request) },
-      editNote: { execute: (request) => decisions.editNote(request) },
+      ...(decisions.editNote
+        ? { editNote: { execute: (request) => decisions.editNote!(request) } }
+        : {}),
     });
   }
 
@@ -622,7 +630,7 @@ export class TaskenCoreRuntime {
 }
 export { createAiItemCreationPort } from "./aiItemCreationPort.ts";
 export { createAiDocumentCreationPort } from "./aiDocumentCreationPort.ts";
-export { createAiTaskChangeService } from "./aiTaskChangePort.ts";
+export { createAiTaskChangeService, createAiNoteEditService } from "./aiTaskChangePort.ts";
 export {
   createMobileFeedWriter,
   createMobileRoutineWriter,

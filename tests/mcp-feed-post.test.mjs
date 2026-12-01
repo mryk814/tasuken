@@ -86,6 +86,7 @@ async function withWorkspace(run) {
       TASKEN_DB_PATH: dbPath,
       TASKEN_MCP_INBOX_PATH: path.join(root, "mcp-inbox"),
       TASKEN_USER_DATA_DIR: root,
+      TASKEN_MCP_TOOLSETS: "all,proposals_write",
     },
     stderr: "pipe",
   });
@@ -243,10 +244,10 @@ test("同じidempotency_keyへ違う投稿は送れない", async () => {
 
 test("投稿は「採用が必要なProposal」と混同させず、再送の防ぎ方も正しく案内する", async () => {
   await withWorkspace(async ({ client }) => {
-    // 接続時の説明が、Feedの読み物と採用待ちProposalを分けている。
+    // 接続時の説明が、直接書き込み既定とFeedの即時表示を案内している。
     const instructions = String(client.getInstructions() || "");
     assert.match(instructions, /Feed posts\/replies appear immediately/u);
-    assert.match(instructions, /Proposals stay unofficial until human adoption/u);
+    assert.match(instructions, /Direct writes are the default/u);
     const guide = (await client.readResource({ uri: "tasken://guide/feed_post" })).contents[0].text;
     assert.match(guide, /NOT a pending decision/u);
     assert.match(guide, /does not need to accept it/u);

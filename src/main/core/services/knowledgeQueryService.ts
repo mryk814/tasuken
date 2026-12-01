@@ -54,14 +54,17 @@ const KNOWLEDGE_NEXT_TOOLS = [
     description: "出典Noteの本文をstable IDで再取得する。",
   },
   {
-    tool: "tasken.propose_note",
-    description: "追記が必要なら利用者レビュー用Note案をqueueする。",
+    tool: "tasken.create_note",
+    description: "追記が必要ならAI作成印付きでNoteを直接作成する。",
   },
 ];
 const NOTE_NEXT_TOOLS = [
   { tool: "tasken.get_note", description: "stable Note IDで本文を再取得する。" },
   { tool: "tasken.get_theme_context", description: "関連Themeのbounded contextを読む。" },
-  { tool: "tasken.propose_note", description: "追記が必要なら利用者レビュー用Note案をqueueする。" },
+  {
+    tool: "tasken.create_note",
+    description: "新規記録が必要ならAI作成印付きでNoteを直接作成する。",
+  },
 ];
 const HEALTH_NEXT_TOOLS = [
   { tool: "tasken.list_open_items", description: "公開対象のopen workを確認する。" },

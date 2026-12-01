@@ -1,6 +1,8 @@
 import {
   TASKEN_CORE_AI_DIRECT_WRITE_CAPABILITY,
+  TASKEN_CORE_AI_NOTE_EDIT_CAPABILITY,
   TASKEN_CORE_AI_TASK_CHANGE_CAPABILITY,
+  TASKEN_CORE_CREATE_AI_DOCUMENT_CAPABILITY,
   TASKEN_CORE_CREATE_AI_ITEM_CAPABILITY,
   TASKEN_CORE_PROPOSE_AGENT_SESSION_CAPABILITY,
   TASKEN_CORE_PROPOSE_CONTENT_CAPABILITY,
@@ -34,7 +36,9 @@ export const TASKEN_CORE_WRITE_CAPABILITIES = Object.freeze([
   ...FULL_CAPABILITIES,
   TASKEN_CORE_RECORD_AGENT_WORK_CAPABILITY,
   TASKEN_CORE_CREATE_AI_ITEM_CAPABILITY,
+  TASKEN_CORE_CREATE_AI_DOCUMENT_CAPABILITY,
   TASKEN_CORE_AI_TASK_CHANGE_CAPABILITY,
+  TASKEN_CORE_AI_NOTE_EDIT_CAPABILITY,
   TASKEN_CORE_AI_DIRECT_WRITE_CAPABILITY,
 ]);
 
@@ -61,10 +65,14 @@ export function coreWriteProfile(capabilities) {
   /** @param {CoreWriteProfile} profile */
   const result = (profile) => ({ profile, missingWrites });
   if (missingWrites.length === 0) return result("full");
-  // 取り消せない直接の書き込み（Noteの編集・採否）はDesktop（full）だけが持つ。
+  // 取り消せない直接の書き込み（採否）はDesktop（full）だけが持つ。
   if (has(TASKEN_CORE_AI_DIRECT_WRITE_CAPABILITY)) return result("partial");
-  // 既存Taskの直接変更は、新規作成を許した配備（NASのcreate-only）にだけ足せる。
-  if (has(TASKEN_CORE_AI_TASK_CHANGE_CAPABILITY) && !create) return result("partial");
+  // 既存Taskの直接変更とNoteの直接編集は、新規作成を許した配備（NASのcreate-only）にだけ足せる。
+  if (
+    (has(TASKEN_CORE_AI_TASK_CHANGE_CAPABILITY) || has(TASKEN_CORE_AI_NOTE_EDIT_CAPABILITY)) &&
+    !create
+  )
+    return result("partial");
   if (!anyProposal && !agentSession && !create) return result("read-only");
   // Agent Sessionの提案は`full`だけが公開する。一部だけ揃っていれば更新・設定の食い違い。
   if (!proposals || agentSession) return result("partial");

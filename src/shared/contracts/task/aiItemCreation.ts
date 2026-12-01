@@ -46,7 +46,8 @@ export const aiTaskCreationFields = {
 /** Noteだけが受ける欄。 */
 export const aiNoteCreationFields = {
   ...commonCreationFields,
-  note_type: z.enum(["memo", "report", "prompt"]).optional(),
+  body: z.string().max(200_000).default(""),
+  note_type: z.enum(["memo", "note", "report", "prompt"]).optional(),
   report_date: localDateSchema.optional().describe("For note_type=report only."),
   task_id: entityIdSchema
     .optional()
@@ -103,6 +104,7 @@ export const aiItemCreationResponseSchema = z
   .object({
     schema: z.literal("tasken-ai-item-creation/v1"),
     status: z.enum(["created", "duplicate"]),
+    change_id: z.string(),
     entity: z
       .object({
         type: z.enum(["task", "note"]),

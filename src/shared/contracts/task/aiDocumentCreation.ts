@@ -82,6 +82,7 @@ export const aiDocumentCreationResponseSchema = z
   .object({
     schema: z.literal("tasken-ai-document-creation/v1"),
     status: z.enum(["created", "duplicate"]),
+    change_id: z.string(),
     workspace_id: z.string(),
     canonical_node: z.literal("this_node"),
     entity: z

@@ -9,7 +9,11 @@ import type { CommandReceipt } from "../../shared/applicationCommand.ts";
 import { TaskenCoreRuntime } from "./taskenCoreRuntime.ts";
 import { createAiItemCreationPort } from "./aiItemCreationPort.ts";
 import { createAiDocumentCreationPort } from "./aiDocumentCreationPort.ts";
-import { createAiTaskChangeService } from "./aiTaskChangePort.ts";
+import {
+  createAiNoteEditService,
+  createAiTaskChangeService,
+  type AiWorkspaceWriteAdapter,
+} from "./aiTaskChangePort.ts";
 import { ApplicationCommandService } from "../services/applicationCommandService";
 import { AiProposalDecisionService } from "../services/aiProposalDecisionService";
 import {
@@ -203,8 +207,9 @@ export class TaskenDesktopComposition<
    */
   enableAiWrites(options: {
     workspace: Parameters<typeof createAiItemCreationPort>[1] &
+      AiWorkspaceWriteAdapter &
       ConstructorParameters<typeof AiProposalDecisionService>[0]["artifacts"];
-    /** 新規作成のあとの画面の更新。 */
+    /** 新規作成・直接Note編集のあとの画面の更新。 */
     onCreated?: () => void;
     /** 直接変更・採否のあとの画面の更新。 */
     onCommitted?: (receipt: CommandReceipt) => void;
@@ -224,18 +229,33 @@ export class TaskenDesktopComposition<
       this.applicationCommands,
       isEnabled,
       options.onCommitted,
+      options.workspace,
+      options.onCreated,
     );
     this.coreRuntime.enableAiTaskChange(aiTaskChanges);
-    this.coreRuntime.enableAiDirectWrite(
-      new AiProposalDecisionService({
-        persistence: this.repository,
-        commands: this.applicationCommands,
-        artifacts: options.workspace,
-        proposeContent: (request) => this.coreRuntime.proposeContent(request),
+    // Noteの直接編集（#882）はProposalを通さず直接更新し、undo_changeで戻せるようにする。
+    this.coreRuntime.enableAiNoteEdit(
+      createAiNoteEditService(this.repository, options.workspace, {
         isEnabled,
-        onCommitted: options.onCommitted,
+        noteProposalImagePort: createNoteProposalImagePort(
+          this.userDataPath,
+          createNativeImageDecoder(nativeImage),
+        ),
+        onCommitted: options.onCreated,
       }),
+      { isEnabled },
     );
+    const decisions = new AiProposalDecisionService({
+      persistence: this.repository,
+      commands: this.applicationCommands,
+      artifacts: options.workspace,
+      proposeContent: (request) => this.coreRuntime.proposeContent(request),
+      isEnabled,
+      onCommitted: options.onCommitted,
+    });
+    this.coreRuntime.enableAiDirectWrite({
+      decide: (request) => decisions.decide(request as never),
+    });
     return aiTaskChanges;
   }
 

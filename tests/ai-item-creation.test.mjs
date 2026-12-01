@@ -124,9 +124,11 @@ test("explicit creation-only headless and actual stdio MCP: scope, persistence, 
     const caps = (await client.callTool({ name: "tasken.get_capabilities", arguments: {} }))
       .structuredContent;
     assert.equal(caps.core.write_profile, "create-only");
-    // Note編集は「提案」としてだけ受ける（#701 段階1 の 5）。採用まで正式データは変わらず、
-    // 既存データを直接変える道具が出ないことは上の一覧で確かめている。
-    assert.equal(caps.writes.note_edit, true);
+    // Note提案は既定のwriteから外してopt-in（proposals_write）にした（#882）。
+    // 直接作成（create_task / create_note / create_document）が既定。
+    assert.equal(caps.writes.note_direct_create, true);
+    assert.equal(caps.writes.document_create, true);
+    assert.equal(caps.writes.note_edit, false);
     assert.equal(caps.writes.feed_reply, true);
     const coreClient = new TaskenCoreClient({ userDataPath: dir });
     for (const extra of [

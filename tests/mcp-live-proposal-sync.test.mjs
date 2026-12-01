@@ -37,7 +37,7 @@ async function connectMcp(root) {
   const transport = new StdioClientTransport({
     command: nodeExecPath,
     args: ["scripts/mcp-server.mjs"],
-    env: { ...process.env, TASKEN_USER_DATA_DIR: root },
+    env: { ...process.env, TASKEN_USER_DATA_DIR: root, TASKEN_MCP_TOOLSETS: "all,proposals_write" },
     stderr: "pipe",
   });
   const client = new Client({ name: "tasken-live-sync-test", version: "1.0.0" });

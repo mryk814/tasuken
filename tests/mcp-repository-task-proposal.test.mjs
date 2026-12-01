@@ -257,7 +257,12 @@ test("actual MCP stdio hides removed tools and queues kept proposals without fil
   const transport = new StdioClientTransport({
     command: nodeExecPath,
     args: ["scripts/mcp-server.mjs"],
-    env: { ...process.env, TASKEN_USER_DATA_DIR: userDataPath, TASKEN_MCP_INBOX_PATH: inboxPath },
+    env: {
+      ...process.env,
+      TASKEN_USER_DATA_DIR: userDataPath,
+      TASKEN_MCP_INBOX_PATH: inboxPath,
+      TASKEN_MCP_TOOLSETS: "all,proposals_write",
+    },
     stderr: "pipe",
   });
   const client = new Client({ name: "proposal-wave-b-stdio", version: "1.0.0" });

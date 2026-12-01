@@ -123,6 +123,7 @@ import {
 } from "../../../shared/contracts/task/public.ts";
 import {
   TASKEN_CORE_AI_DIRECT_WRITE_CAPABILITY,
+  TASKEN_CORE_AI_NOTE_EDIT_CAPABILITY,
   TASKEN_CORE_AI_TASK_CHANGE_CAPABILITY,
   TASKEN_CORE_API_VERSION,
   TASKEN_CORE_CREATE_AI_ITEM_CAPABILITY,
@@ -359,7 +360,7 @@ const ROUTES: readonly RouteDefinition[] = [
     path: "/v1/commands/edit-note",
     kind: "command",
     provider: "editNote",
-    capability: TASKEN_CORE_AI_DIRECT_WRITE_CAPABILITY,
+    capability: TASKEN_CORE_AI_NOTE_EDIT_CAPABILITY,
     schema: aiNoteEditRequestSchema,
   },
   {
@@ -928,14 +929,24 @@ export class TaskenCoreHost {
     this.options.undoChange = providers.undoChange;
   }
 
-  /** Desktopだけが、取り消せない直接の書き込み（Noteの編集と採否）を公開する。 */
+  /** 既存Noteの直接編集（#882）。取り消せるのでDesktopと明示したNAS replicaの両方で公開する。 */
+  enableAiNoteEdit(
+    provider: QueryProvider<AiNoteEditRequest, AiNoteEditResponse>,
+    directWriteEnabled?: () => boolean,
+  ) {
+    if (this.server) throw new Error("Core起動後の権限変更はできません。");
+    this.options.editNote = provider;
+    if (directWriteEnabled) this.directWriteEnabled = directWriteEnabled;
+  }
+
+  /** Desktopだけが、取り消せない直接の書き込み（採否）を公開する。 */
   enableAiDirectWrite(providers: {
     decideProposal: QueryProvider<AiProposalDecisionRequest, AiProposalDecisionResponse>;
-    editNote: QueryProvider<AiNoteEditRequest, AiNoteEditResponse>;
+    editNote?: QueryProvider<AiNoteEditRequest, AiNoteEditResponse>;
   }) {
     if (this.server) throw new Error("Core起動後の権限変更はできません。");
     this.options.decideProposal = providers.decideProposal;
-    this.options.editNote = providers.editNote;
+    if (providers.editNote) this.options.editNote = providers.editNote;
   }
 
   /** NAS replicaだけが、同期の状態と鮮度を読み取りに公開する。Core起動前に一度だけ呼ぶ。 */
@@ -1225,11 +1236,18 @@ export class TaskenCoreHost {
         const allowsDocumentAssets =
           url === "/v1/commands/create-ai-document" &&
           request.headers["x-tasken-document-assets"] === "1";
+        // 長文Note（最大20万字）やDocument本文は64KiBを超えるので1MiBまで受ける（#882）。
+        const allowsLargeTextBody =
+          url === "/v1/commands/create-ai-item" ||
+          url === "/v1/commands/edit-note" ||
+          url === "/v1/commands/create-ai-document";
         const rawBody = await requestBody(
           request,
           allowsNoteProposalImages || allowsNoteImages || allowsDocumentAssets
             ? MAX_NOTE_PROPOSAL_WITH_IMAGES_BODY_BYTES
-            : MAX_BODY_BYTES,
+            : allowsLargeTextBody
+              ? 1_048_576
+              : MAX_BODY_BYTES,
         );
         if (url === "/v1/commands/propose-content") {
           const kindMessage = proposeContentKindError(rawBody);

@@ -1059,9 +1059,15 @@ export interface ResearchDeskApi {
   };
   entities: {
     markAiItemSeen(type: "task" | "note" | "document", id: string): Promise<Entity>;
-    /** AIの直接変更を、本人が画面から取り消す（#703）。 */
+    /** AIの直接変更・直接作成を、本人が画面から取り消す（#703・#882）。 */
     undoAiChange(changeId: string): Promise<{
-      undone: Array<{ change_id: string; undo_change_id: string; task_id: string }>;
+      undone: Array<{
+        change_id: string;
+        undo_change_id: string;
+        task_id?: string;
+        note_id?: string;
+        document_id?: string;
+      }>;
       stopped: { change_id: string; code: string; message: string } | null;
     }>;
     list(type: EntityType, includeDeleted?: boolean): Promise<Entity[]>;

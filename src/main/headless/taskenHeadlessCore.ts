@@ -2,6 +2,7 @@ import { WorkspaceService } from "../services/workspaceService.ts";
 import {
   createAiDocumentCreationPort,
   createAiItemCreationPort,
+  createAiNoteEditService,
   createAiTaskChangeService,
   createMobileFeedWriter,
   createMobileRoutineWriter,
@@ -39,9 +40,14 @@ export interface TaskenHeadlessCoreOptions {
   writeMode?: TaskenHeadlessWriteMode;
   /**
    * 既存Taskの直接変更と取り消し（#688）。`create-only`と一緒にだけ使える独立のopt-in。
-   * 私用のWorkspaceのNASで、Museなどが本人の言葉を根拠にTaskを直せるようにする。
+   * 私用のWorkspaceのNASで、MuseなどがTaskを直接直せるようにする。
    */
   allowAiTaskChange?: boolean;
+  /**
+   * 既存Noteの直接編集（#882）。未指定時は`allowAiTaskChange`に従う。
+   * 取り消せる直接編集なので、`create-only`の配備で有効にできる。
+   */
+  allowAiNoteEdit?: boolean;
   /**
    * 端末（Android）のMobile Gatewayを、DesktopのかわりにこのNASで動かす。既定は無効で、write-modeとは独立。
    * 共有フォルダ同期への参加（syncDirectory）が済むまでは待ち受けない。127.0.0.1だけで待ち受ける。
@@ -59,8 +65,12 @@ export interface TaskenHeadlessCoreOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-/** 既存Taskを直接書き換える経路。replicaの取り込みが追いついていないと断る。 */
-const EXISTING_TASK_PATHS = new Set(["/v1/commands/change-task", "/v1/commands/undo-change"]);
+/** 既存Task・Noteを直接書き換える経路。replicaの取り込みが追いついていないと断る。 */
+const EXISTING_TASK_PATHS = new Set([
+  "/v1/commands/change-task",
+  "/v1/commands/edit-note",
+  "/v1/commands/undo-change",
+]);
 
 export type TaskenHeadlessWriteMode = "read-only" | "proposals" | "create-only";
 
@@ -127,11 +137,16 @@ export async function startTaskenHeadlessCore(
   const env = options.env || process.env;
   const writeMode = options.writeMode || resolveTaskenHeadlessWriteMode(env.TASKEN_CORE_WRITE_MODE);
   const allowAiTaskChange = options.allowAiTaskChange ?? env.TASKEN_CORE_AI_TASK_CHANGE === "1";
+  const allowAiNoteEdit =
+    options.allowAiNoteEdit ??
+    (env.TASKEN_CORE_AI_NOTE_EDIT !== undefined
+      ? env.TASKEN_CORE_AI_NOTE_EDIT === "1"
+      : allowAiTaskChange);
   // 直してよいのに作れない配備は作らない（作れないAIが直接変更だけを持つ形を残さない）。
-  if (allowAiTaskChange && writeMode !== "create-only") {
+  if ((allowAiTaskChange || allowAiNoteEdit) && writeMode !== "create-only") {
     throw new TaskenHeadlessCoreError(
       "WRITE_MODE_CONFLICT",
-      "AIの直接のTask変更を許可するにはcreate-onlyを明示してください。",
+      "AIの直接のTask変更・Note編集を許可するにはcreate-onlyを明示してください。",
     );
   }
   const mobileGatewayEnabled = options.mobileGateway ?? env.TASKEN_CORE_MOBILE_GATEWAY === "1";
@@ -247,17 +262,23 @@ export async function startTaskenHeadlessCore(
       workspace.recoverCanonicalMarkdownReceipts();
     }
     if (writeMode === "create-only" && workspace) {
+      const noteImagePort = createNoteProposalImagePort(userDataPath, createImageHeaderDecoder());
       runtime.enableAiItemCreation(createAiItemCreationPort(commands, workspace), {
-        noteProposalImagePort: createNoteProposalImagePort(
-          userDataPath,
-          createImageHeaderDecoder(),
-        ),
+        noteProposalImagePort: noteImagePort,
       });
       // Documentの直接作成（#789）もcreate-onlyの範囲。新規作成と同じく配備で許している。
       runtime.enableAiDocumentCreation(createAiDocumentCreationPort(userDataPath));
       // 配備で明示した時点で許しているので、Desktopのような要求ごとの設定は読まない。
       if (allowAiTaskChange)
-        runtime.enableAiTaskChange(createAiTaskChangeService(repository, commands, () => true));
+        runtime.enableAiTaskChange(
+          createAiTaskChangeService(repository, commands, () => true, undefined, workspace),
+        );
+      if (allowAiNoteEdit)
+        runtime.enableAiNoteEdit(
+          createAiNoteEditService(repository, workspace, {
+            noteProposalImagePort: noteImagePort,
+          }),
+        );
     }
     if (mobileGatewayEnabled && syncService) {
       if (!isJoinedTo(repository, syncDirectory)) {
