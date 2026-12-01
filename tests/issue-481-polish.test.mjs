@@ -109,26 +109,30 @@ test("Focus Session stays named at the top of the Sidebar", () => {
   assert.doesNotMatch(styles, /\.sidebar-focus\s*\{[\s\S]*margin-top:\s*auto/);
 });
 
-test("Timeline restores the stored scroll after preferences load and exposes empty Theme milestone lanes", async () => {
+test("Timeline restores the stored scroll after preferences load and exposes empty Theme rows (#883)", async () => {
   const page = source("src/renderer/src/features/workspace/pages/TimelinePage.tsx");
   assert.match(page, /preferenceLoad\.isReady/);
   assert.match(page, /preferenceLoad\.hasStoredValue/);
-  assert.match(page, /createMilestone\(/);
+  assert.match(page, /handleCreateItem\(/);
   assert.match(page, /マイルストーンを追加/);
-  assert.match(page, /gantt-name-meta/);
 
   const timeline = await importBundled("src/renderer/src/features/workspace/lib/timeline.ts");
-  const rows = timeline.buildTimelineRows({
-    items: [],
+  const rows = timeline.buildWbsTimelineRows({
+    tasks: [],
+    schedules: [],
+    dependencies: [],
     themes: [{ id: "theme-empty", name: "空Theme" }],
+    themeFilter: "all",
+    showCompleted: true,
     collapsedThemes: [],
-    scale: "month",
+    collapsedNodes: [],
   });
   assert.deepEqual(
     rows.map((row) => row.rowType),
-    ["theme", "milestones"],
+    ["theme"],
   );
-  assert.equal(rows[1].milestones.length, 0);
+  assert.equal(rows[0].periodCount, 0);
+  assert.equal(rows[0].milestoneCount, 0);
 });
 
 test("Todo supports an explicit bulk Theme reassignment without hidden rows", () => {

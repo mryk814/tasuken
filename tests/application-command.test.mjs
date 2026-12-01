@@ -2187,7 +2187,7 @@ test("WorkspaceApp maps reachable mixed flows to named commands and preserves ot
   assert.match(scratchpad, /saveEntities\(result\.operations/);
   assert.match(todo, /buildCompleteTaskOperations/);
   assert.match(todo, /duplicateTask/);
-  assert.match(timeline, /timelineAddDependencyOperations/);
+  assert.match(timeline, /saveEntity\("task_dependency"/);
   assert.match(workspaceApp, /executeCommands\(envelopes\)/);
   assert.match(workspaceApp, /planTaskEdit\(/);
   assert.doesNotMatch(workspaceApp, /isCompleting|isReopening/);

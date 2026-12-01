@@ -10,11 +10,11 @@ import {
   IconPlus,
   IconPresentationAnalytics,
   IconRotate2,
-  IconSparkles,
   IconSquareCheck,
   IconTrash,
 } from "@tabler/icons-react";
 
+import { SEMANTIC_ICONS } from "../../../pages/semanticIcons";
 import { workspaceApi } from "../../../services/workspaceApi";
 import { todayIso } from "../../../utils/dataFormat.js";
 import { usePreference } from "../../../utils/usePreference";
@@ -367,9 +367,9 @@ export function TimelinePage({
     const scroller = scrollRef.current;
     if (!scroller || !preferenceLoad.isReady || initialScrollDoneRef.current) return;
     initialScrollDoneRef.current = true;
-    if (scrollLeft > 0) scroller.scrollLeft = scrollLeft;
+    if (preferenceLoad.hasStoredValue) scroller.scrollLeft = scrollLeft;
     else scrollToToday();
-  }, [preferenceLoad.isReady, scrollLeft, scrollToToday]);
+  }, [preferenceLoad.isReady, preferenceLoad.hasStoredValue, scrollLeft, scrollToToday]);
 
   function applyZoomPreset(nextDayWidth: number) {
     updatePrefs({ dayWidth: nextDayWidth });
@@ -736,132 +736,146 @@ export function TimelinePage({
   }
 
   const totalItemRows = rows.filter((entry) => entry.rowType === "item").length;
+  const AiOriginIcon = SEMANTIC_ICONS.aiGenerated;
 
   return (
     <div className="page-shell timeline-wide wbs-timeline-page">
       <PageHeader title="工程表">
-        <div className="timeline-toolbar">
-          <ThemePickerSelect
-            themes={themes}
-            value={themeFilter}
-            onChange={(value) => updatePrefs({ themeFilter: value })}
-            allowAll
-            allowNone
-            allLabel="すべてのテーマ"
-          />
-          <div className="zoom-preset-group" role="group" aria-label="表示スケール">
-            {LONG_RANGE_ZOOM_PRESETS.map((preset) => (
+        <Button variant="secondary" onClick={() => setSlideTimelineOpen(true)}>
+          <IconPresentationAnalytics size={15} />
+          スライド用出力
+        </Button>
+      </PageHeader>
+
+      <section className="timeline-toolbar toolbar-row panel">
+        <ThemePickerSelect
+          themes={themes}
+          value={themeFilter}
+          onChange={(value) => updatePrefs({ themeFilter: value })}
+          allowAll
+          allowNone
+          allLabel="すべてのテーマ"
+        />
+        <div className="segmented" aria-label="表示倍率">
+          {LONG_RANGE_ZOOM_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              className={scale === preset.id ? "is-active" : ""}
+              aria-label={`${preset.label}表示にする`}
+              onClick={() => applyZoomPreset(preset.dayWidth)}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+        <div className="segmented" aria-label="表示範囲">
+          {RANGE_BUFFER_OPTIONS.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              className={rangeBufferMonths === option.value ? "is-active" : ""}
+              onClick={() => updatePrefs({ rangeBufferMonths: option.value })}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+        <Button variant="secondary" onClick={scrollToToday}>
+          今日
+        </Button>
+        <Button
+          variant="secondary"
+          onClick={() => setCollapsedThemes(allThemesCollapsed ? [] : groupKeys)}
+        >
+          {allThemesCollapsed ? "すべて展開" : "すべて折りたたむ"}
+        </Button>
+        <Button
+          variant={connectMode || connecting ? "primary" : "secondary"}
+          onClick={() => {
+            if (connectMode || connecting) {
+              setConnectMode(false);
+              setConnecting(null);
+            } else {
+              setConnectMode(true);
+            }
+          }}
+        >
+          <IconLink size={15} />
+          依存をつなぐ
+        </Button>
+        <ToolbarOverflow label="表示" ariaLabel="タイムラインの表示切替">
+          <div className="toolbar-menu-section">
+            {SHORT_RANGE_ZOOM_PRESETS.map(({ id, label, dayWidth: presetWidth }) => (
               <button
-                key={preset.id}
+                key={id}
                 type="button"
-                className={`zoom-preset-button ${scale === preset.id ? "is-active" : ""}`}
-                aria-label={`${preset.label}表示にする`}
-                onClick={() => applyZoomPreset(preset.dayWidth)}
+                className={`toolbar-menu-item ${scale === id ? "is-active" : ""}`}
+                onClick={() => applyZoomPreset(presetWidth)}
               >
-                {preset.label}
+                {label}表示にする
               </button>
             ))}
-          </div>
-          <Button variant="secondary" onClick={scrollToToday}>
-            今日
-          </Button>
-          <Button
-            variant="secondary"
-            onClick={() => setCollapsedThemes(allThemesCollapsed ? [] : groupKeys)}
-          >
-            {allThemesCollapsed ? "すべて展開" : "すべて折りたたむ"}
-          </Button>
-          <Button
-            variant={connectMode || connecting ? "primary" : "secondary"}
-            onClick={() => {
-              if (connectMode || connecting) {
-                setConnectMode(false);
-                setConnecting(null);
-              } else {
-                setConnectMode(true);
-              }
-            }}
-          >
-            <IconLink size={15} />
-            依存をつなぐ
-          </Button>
-          <Button variant="secondary" onClick={() => setSlideTimelineOpen(true)}>
-            <IconPresentationAnalytics size={15} />
-            スライド用出力
-          </Button>
-          <ToolbarOverflow label="表示設定" ariaLabel="工程表の表示設定">
-            <div className="toolbar-menu-section">
-              {SHORT_RANGE_ZOOM_PRESETS.map(({ id, label, dayWidth: presetWidth }) => (
-                <button
-                  key={id}
-                  type="button"
-                  className={`toolbar-menu-item ${scale === id ? "is-active" : ""}`}
-                  onClick={() => applyZoomPreset(presetWidth)}
-                >
-                  {label}表示にする
-                </button>
-              ))}
-              <label className="toolbar-menu-toggle">
-                <input
-                  type="checkbox"
-                  checked={showCompleted}
-                  onChange={(event) => updatePrefs({ showCompleted: event.target.checked })}
-                />
-                完了・中止も表示
-              </label>
-              <label className="toolbar-menu-toggle">
-                <input
-                  type="checkbox"
-                  checked={showUnscheduledTasks}
-                  onChange={(event) => setShowUnscheduledTasks(event.target.checked)}
-                />
-                日程なしの通常タスクも表示
-              </label>
-              <label className="toolbar-menu-toggle">
-                <input
-                  type="checkbox"
-                  checked={showDependencies}
-                  onChange={(event) => updatePrefs({ showDependencies: event.target.checked })}
-                />
-                依存線を表示
-              </label>
-              <label className="toolbar-menu-toggle">
-                <input
-                  type="checkbox"
-                  checked={showLightning}
-                  onChange={(event) => updatePrefs({ showLightning: event.target.checked })}
-                />
-                イナズマ線を表示
-              </label>
-              <div className="toolbar-menu-range">
-                <span>表示幅</span>
-                <div className="toolbar-menu-pills">
-                  {RANGE_BUFFER_OPTIONS.map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      className={rangeBufferMonths === option.value ? "is-active" : ""}
-                      onClick={() => updatePrefs({ rangeBufferMonths: option.value })}
-                    >
-                      {option.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="toolbar-menu-range">
-                <span>ズーム微調整</span>
-                <input
-                  type="range"
-                  min={MIN_DAY_WIDTH}
-                  max={MAX_DAY_WIDTH}
-                  value={dayWidth}
-                  onChange={(event) => updatePrefs({ dayWidth: Number(event.target.value) })}
-                />
+            <label className="toolbar-menu-toggle">
+              <input
+                type="checkbox"
+                checked={showCompleted}
+                onChange={(event) => updatePrefs({ showCompleted: event.target.checked })}
+              />
+              完了タスクを表示
+            </label>
+            <label className="toolbar-menu-toggle">
+              <input
+                type="checkbox"
+                checked={showUnscheduledTasks}
+                onChange={(event) => setShowUnscheduledTasks(event.target.checked)}
+              />
+              日程なしの通常タスクも表示
+            </label>
+            <label className="toolbar-menu-toggle">
+              <input
+                type="checkbox"
+                checked={showDependencies}
+                onChange={(event) => updatePrefs({ showDependencies: event.target.checked })}
+              />
+              依存線を表示
+            </label>
+            <label className="toolbar-menu-toggle">
+              <input
+                type="checkbox"
+                checked={showLightning}
+                onChange={(event) => updatePrefs({ showLightning: event.target.checked })}
+              />
+              イナズマ線を表示
+            </label>
+            <div className="toolbar-menu-range">
+              <span>表示幅</span>
+              <div className="toolbar-menu-pills">
+                {RANGE_BUFFER_OPTIONS.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    className={rangeBufferMonths === option.value ? "is-active" : ""}
+                    onClick={() => updatePrefs({ rangeBufferMonths: option.value })}
+                  >
+                    {option.label}
+                  </button>
+                ))}
               </div>
             </div>
-          </ToolbarOverflow>
-        </div>
-      </PageHeader>
+            <div className="toolbar-menu-range">
+              <span>ズーム微調整</span>
+              <input
+                type="range"
+                min={MIN_DAY_WIDTH}
+                max={MAX_DAY_WIDTH}
+                value={dayWidth}
+                onChange={(event) => updatePrefs({ dayWidth: Number(event.target.value) })}
+              />
+            </div>
+          </div>
+        </ToolbarOverflow>
+      </section>
 
       {unseenBatches.length > 0 && (
         <div className="roadmap-ai-review-strip" role="region" aria-label="AIが投入した工程案">
@@ -871,7 +885,7 @@ export function TimelinePage({
               <div key={batch.commandId} className="roadmap-ai-batch-card">
                 <div className="roadmap-ai-batch-info">
                   <span className="roadmap-ai-batch-badge">
-                    <IconSparkles size={14} aria-hidden="true" />
+                    <AiOriginIcon size={14} aria-hidden="true" />
                     AI工程案（未確認 {batch.count}件）
                   </span>
                   <span className="roadmap-ai-batch-meta">

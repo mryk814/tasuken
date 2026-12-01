@@ -255,7 +255,7 @@ test("doctor respects core-only and meta-only toolsets without probing hidden to
       args: ["--input-type=module", "-e", code],
     });
     assert.equal(report.status, "ok");
-    assert.equal(report.tool_count, toolsets === "core" ? 6 : 1);
+    assert.equal(report.tool_count, toolsets === "core" ? 7 : 1);
     assert.equal(report.read_checked, toolsets === "core");
   }
 });

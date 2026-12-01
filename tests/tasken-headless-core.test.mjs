@@ -156,8 +156,8 @@ test("Headless Core serves MCP reads without Electron and stops cleanly", async 
     client = await connectMcp(userDataPath, { TASKEN_MCP_TOOLSETS: "all,proposals_write" });
     const listed = await client.listTools();
     // 書き込みを公開しないCoreでは、bridgeがwrite可能でも使えない書き込みtoolを並べない。
-    // 読み取りは16から14（list_agent_ready_tasks・get_task_assignmentを#755 束10aで外した）。
-    assert.equal(listed.tools.length, 14);
+    // 読み取りは14から15（get_roadmap を #883 で追加）。
+    assert.equal(listed.tools.length, 15);
     assert.equal(
       listed.tools.some((tool) => /(propose|report|append|start|answer)_/u.test(tool.name)),
       false,
@@ -760,6 +760,12 @@ test("proposalsモードのHeadless Coreは許可した種類だけを受け付�
       {
         name: "tasken.create_document",
         reason: "missing_capability:create_ai_document",
+        listed: false,
+      },
+      // 工程表の一括投入（#883）も create-only / Desktop の配備だけ。案の配備には出さない。
+      {
+        name: "tasken.apply_roadmap_bundle",
+        reason: "missing_capability:apply_roadmap_bundle",
         listed: false,
       },
       // 既存Taskの直接変更はDesktopだけ。NASには出さない（#703）。
