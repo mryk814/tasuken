@@ -9,6 +9,8 @@ import {
 } from "../../kernel/public.ts";
 
 export const taskIdSchema = entityIdSchema.brand<"TaskId">();
+/** Taskの種別（#883）。未設定は既定の"task"として扱う。 */
+export const taskKindSchema = z.enum(["task", "period", "milestone"]);
 export const taskStateSchema = z.enum(["todo", "doing", "waiting", "review", "done", "cancelled"]);
 export const taskPrioritySchema = z.enum(["normal", "high"]);
 export const taskRequesterSchema = z.enum(["self", "human", "ai_agent", "external", "unknown"]);
@@ -299,6 +301,10 @@ const taskFields = {
   plan_node_id: optionalEntityId,
   parent_task_id: optionalTaskId,
   section_id: optionalEntityId,
+  /** 工程表のフェーズ/期間("period")・マイルストーン("milestone")と通常タスク("task")の区別（#883）。 */
+  task_kind: taskKindSchema.optional(),
+  /** 工程表・WBSツリー内の並び順（#883）。未設定は末尾。 */
+  sort_order: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   title: z.string().trim().min(1).max(500),
   description: optionalText(50000),
   state: taskStateSchema,
@@ -399,6 +405,7 @@ export const taskPatchSchema = taskDraftSchema
   });
 
 export type TaskId = z.output<typeof taskIdSchema>;
+export type TaskKind = z.output<typeof taskKindSchema>;
 export type TaskState = z.output<typeof taskStateSchema>;
 export type TaskPriority = z.output<typeof taskPrioritySchema>;
 export type TaskRequester = z.output<typeof taskRequesterSchema>;

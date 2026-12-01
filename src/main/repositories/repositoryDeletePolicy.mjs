@@ -76,6 +76,19 @@ export function applyRepositoryDeletePolicy(repository, type, id) {
   if (type === "link")
     repository.nullifyReferences(type, [["knowledge_node", "source_link_id"]], id);
   if (type === "task") {
+    repository.nullifyReferences(type, [["task", "parent_task_id"]], id);
+    repository.cascadeWhere(
+      "task_dependency",
+      (entry) => entry.task_id === id || entry.depends_on_task_id === id,
+      type,
+      id,
+    );
+    repository.cascadeWhere(
+      "schedule",
+      (entry) => entry.owner_type === "task" && entry.owner_id === id,
+      type,
+      id,
+    );
     repository.cascadeWhere(
       "artifact",
       (entry) => entry.source_type === "task" && entry.source_id === id,

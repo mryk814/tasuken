@@ -61,6 +61,7 @@ import {
 import { DocumentFileStore } from "./services/documentFileStore";
 import { runRetiredExportsOnce } from "./services/retiredExports";
 import { runWaitingConversionOnce, unconvertedWaitingsFrom } from "./services/waitingRetirement";
+import { runPlanNodeConversionOnce } from "./services/planNodeRetirement";
 import {
   runPathRelativizationOnce,
   type PathRelativizationRepository,
@@ -2325,6 +2326,13 @@ async function startDesktopApp(): Promise<void> {
         });
         // 写していない待ちが残る時は、設定の同期の欄に数と理由を出す（黙って画面から消さない）。
         exportSync?.reportUnconvertedWaitings(unconvertedWaitingsFrom(result));
+        // 工程表の plan_node / plan_dependency を Task (task_kind: period | milestone) へ写す（#883）。
+        const planNodeResult = await runPlanNodeConversionOnce({
+          repository: exportRepository,
+          backup: async () => (exportBackup ? exportBackup.createRetirementCopy() : null),
+          isCaughtUp: async () => (exportSync ? exportSync.caughtUpForDerivedWrites() : true),
+          log: (level, message) => logMain(level, "retired-plan-node", message),
+        });
         runRetiredExportsOnce({
           repository: exportRepository,
           userDataDirectory: app.getPath("userData"),
@@ -2349,6 +2357,7 @@ async function startDesktopApp(): Promise<void> {
         });
         if (
           (result.state === "not_caught_up" ||
+            planNodeResult.state === "not_caught_up" ||
             relativization.state === "not_caught_up" ||
             fold.state === "not_caught_up") &&
           attempt < WAITING_CONVERSION_RETRIES

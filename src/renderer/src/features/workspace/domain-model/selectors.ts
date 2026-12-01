@@ -103,10 +103,16 @@ export function compareCapturesNewestFirst(
   return captureSortKey(b).localeCompare(captureSortKey(a)) || b.id.localeCompare(a.id);
 }
 
+/** 工程表の期間（period）・マイルストーン（milestone）を除いた通常タスクか（#883）。 */
+export function isRegularTask(task: { task_kind?: string | null }): boolean {
+  return !task.task_kind || task.task_kind === "task";
+}
+
 export function buildTodoView(domain: WorkspaceDomain): TodoView {
   const schedules = schedulesByOwner(domain);
   return {
     tasks: domain.tasks
+      .filter(isRegularTask)
       .map((task) => ({ task, schedule: schedules.get(scheduleKey("task", task.id)) }))
       .sort(compareScheduledRows),
   };
@@ -147,6 +153,7 @@ export function buildTodayTaskShortlist(domain: WorkspaceDomain, date = todayStr
   const schedules = schedulesByOwner(domain);
   return domain.tasks.filter(
     (task) =>
+      isRegularTask(task) &&
       task.state !== "cancelled" &&
       (task.today_date === date ||
         scheduleHasExplicitDate(schedules.get(scheduleKey("task", task.id)), date)),
@@ -182,14 +189,31 @@ export function buildTodayView(domain: WorkspaceDomain, date = todayString()): T
     entries.push({ type: "task", task: row.task, schedule: row.schedule });
   }
 
-  for (const planNode of domain.plan_nodes) {
-    const schedule = schedules.get(scheduleKey("plan_node", planNode.id));
+  let hasMilestoneTask = false;
+  for (const task of domain.tasks) {
+    if (task.task_kind !== "milestone") continue;
+    hasMilestoneTask = true;
+    const schedule = schedules.get(scheduleKey("task", task.id));
     if (
-      planNode.type === "milestone" &&
-      planNode.state !== "done" &&
+      task.state !== "done" &&
+      task.state !== "cancelled" &&
       scheduleHasExplicitDate(schedule, date)
     ) {
-      entries.push({ type: "milestone", planNode, schedule });
+      entries.push({ type: "task", task, schedule });
+    }
+  }
+
+  // 移行前の旧 plan_node がある間だけフォールバックする（移行後は task_kind="milestone" を正本にする）。
+  if (!hasMilestoneTask) {
+    for (const planNode of domain.plan_nodes) {
+      const schedule = schedules.get(scheduleKey("plan_node", planNode.id));
+      if (
+        planNode.type === "milestone" &&
+        planNode.state !== "done" &&
+        scheduleHasExplicitDate(schedule, date)
+      ) {
+        entries.push({ type: "milestone", planNode, schedule });
+      }
     }
   }
 
@@ -206,6 +230,7 @@ export function buildOngoingPeriodTaskView(
 ): OngoingPeriodTaskRow[] {
   const schedules = schedulesByOwner(domain);
   return domain.tasks
+    .filter(isRegularTask)
     .map((task) => ({ task, schedule: schedules.get(scheduleKey("task", task.id)) }))
     .filter(
       (
@@ -245,6 +270,7 @@ export function buildExecutionWindowTaskView(
 ): ExecutionWindowTaskRow[] {
   const schedules = schedulesByOwner(domain);
   return domain.tasks
+    .filter(isRegularTask)
     .map((task) => ({ task, schedule: schedules.get(scheduleKey("task", task.id)) }))
     .filter(
       (

@@ -9,6 +9,7 @@ import {
 import { aiTaskScheduleInputSchema } from "./aiSchedule.ts";
 import {
   taskIdSchema,
+  taskKindSchema,
   taskPlaceReminderSchema,
   taskPrioritySchema,
   taskReadModelSchema,
@@ -77,6 +78,9 @@ export const aiTaskEditSchema = z
     title: z.string().trim().min(1).max(500).optional(),
     description: z.string().max(50_000).optional(),
     theme_id: entityIdSchema.optional(),
+    task_kind: taskKindSchema.optional(),
+    parent_task_id: entityIdSchema.nullable().optional(),
+    sort_order: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
     priority: taskPrioritySchema.optional(),
     today_date: localDateSchema.nullable().optional(),
     planning_shelf: taskShelfSchema.nullable().optional(),

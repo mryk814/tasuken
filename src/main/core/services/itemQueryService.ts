@@ -9,6 +9,7 @@ import {
   type SearchItemsResponse,
 } from "../../../shared/contracts/task/public.ts";
 import { scheduleEnd } from "../../../shared/scheduleSemantics.mjs";
+import { planNodeTaskId } from "../../../shared/planNodeMigration.mjs";
 import type {
   ItemQueryReadPort,
   ItemQueryRecord,
@@ -73,6 +74,7 @@ function projectItems(snapshot: ItemQuerySnapshot): ItemQueryRecord[] {
   );
   const migratedLegacyIds = new Set<string>();
   const projected: ItemQueryRecord[] = [];
+  const taskIdSet = new Set(snapshot.tasks.map((task) => String(task.id)));
 
   for (const task of snapshot.tasks) {
     if (task.legacy_item_id) migratedLegacyIds.add(String(task.legacy_item_id));
@@ -80,7 +82,7 @@ function projectItems(snapshot: ItemQuerySnapshot): ItemQueryRecord[] {
     projected.push({
       ...migratedIdentity(task),
       title: task.title,
-      kind: "task",
+      kind: task.task_kind === "milestone" || task.task_kind === "period" ? task.task_kind : "task",
       status: task.state || "todo",
       priority: task.priority || "normal",
       theme_id: task.project_id || null,
@@ -102,7 +104,9 @@ function projectItems(snapshot: ItemQuerySnapshot): ItemQueryRecord[] {
   }
   // 待ち（waiting）は出さない（#755 束7）。待ちは Task に写してあり、写した Task が出る。元の待ちは
   // 読むだけで残り、状態が変わらないので、出すといつまでも開いた物として Task と二重に見える。
+  // 工程表の plan_node も、Task へ移行済み（#883）のものは二重に出さない。
   for (const node of snapshot.planNodes) {
+    if (taskIdSet.has(planNodeTaskId(String(node.id)))) continue;
     if (node.legacy_item_id) migratedLegacyIds.add(String(node.legacy_item_id));
     const schedule = scheduleMap.get(`plan_node:${node.id}`);
     projected.push({
