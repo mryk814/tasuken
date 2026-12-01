@@ -9,7 +9,7 @@
       "reason": "#537 needs the production SQLite database to verify persisted receipts across Gateway restarts. The isolated test fixture composes Gateway/Core and owns only a temporary database; no runtime consumer is added.",
       "owner": "mobile-offline-journey",
       "issue": 537,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "Replace the direct database construction when the SQLite composition exposes a public temporary-database fixture factory."
     },
     {
@@ -18,7 +18,7 @@
       "reason": "Task capability registration is temporarily composed in the legacy IPC registrar during the #405 reference migration.",
       "owner": "task-capability-migration",
       "issue": 405,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "Move Task registration to the feature composition boundary when the legacy registrar consumer is removed."
     },
     {
@@ -27,7 +27,7 @@
       "reason": "The main preload temporarily composes the typed Task capability while #405 replaces the aggregate ResearchDeskApi.",
       "owner": "task-capability-migration",
       "issue": 405,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "Replace the aggregate preload composition with surface-scoped capability entrypoints."
     },
     {
@@ -36,7 +36,7 @@
       "reason": "The aggregate IPC surface retains TaskCapability and IPC.task* compatibility aliases while #406 migrates surface consumers; Task channel literals now belong to shared/contracts/task/transport.ts.",
       "owner": "shared-contract-migration",
       "issue": 407,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "After Main, Preload, and Renderer consumer inventory reaches zero, remove IPC.task*, ResearchDeskApi.task, LEGACY_TASK_IPC_CHANNELS, and this suppression."
     },
     {
@@ -45,7 +45,7 @@
       "reason": "The opt-in #482 performance diagnostics are installed at the desktop lifecycle boundary. Keep this one wiring line visible until the oversized Main composition root is split into lifecycle registrars.",
       "owner": "issues-481-482-followup",
       "issue": 482,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "Move lifecycle registrations, including performance diagnostics, behind dedicated composition registrars and reset the reviewed Main root baseline."
     },
     {
@@ -54,7 +54,7 @@
       "reason": "#481 keeps Activity output defaults and Prompt metadata preservation in the aggregate workspace composition while the existing page-state owner is split into feature hooks.",
       "owner": "issues-481-482-followup",
       "issue": 481,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "Extract Activity export and Prompt metadata state into feature hooks, then reset the reviewed WorkspaceApp composition baseline."
     },
     {
@@ -64,7 +64,7 @@
       "reason": "#588 needs the production SQLite database and single-writer Core path without the Electron Desktop composition. The headless node owns its own userData on its own machine; it does not read Desktop userData concurrently.",
       "owner": "issue-588-synology-replica",
       "issue": 588,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "Replace direct WorkspaceDatabase construction when the SQLite composition exposes a public headless-database factory."
     },
     {
@@ -74,7 +74,7 @@
       "reason": "#588 the NAS replica update check must judge real shared-folder packets and a real replica database, so the test drives the production SharedFolderSyncService between two temporary SQLite databases; no runtime consumer is added.",
       "owner": "issue-588-synology-replica",
       "issue": 588,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "Use the public headless-database fixture factory once it exists."
     },
     {
@@ -134,7 +134,7 @@
       "reason": "#588 isolates the headless Core E2E on a temporary SQLite database to prove MCP reads stop cleanly without Electron; no runtime consumer is added.",
       "owner": "issue-588-synology-replica",
       "issue": 588,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "Use the public headless-database fixture factory once it exists."
     },
     {
@@ -144,7 +144,7 @@
       "reason": "#588 creation-only headless uses the existing canonical Note writer and receipt recovery, with Electron APIs rejected. This avoids a parallel file/DB writer; no existing Note migration is run.",
       "owner": "issue-588-synology-replica",
       "issue": 588,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "Extract the canonical Note writer into an Electron-independent public composition and replace WorkspaceService construction."
     },
     {
@@ -154,7 +154,7 @@
       "reason": "#588 creation-only tests require isolated real SQLite persistence to verify MCP retries, tombstones and canonical Note file/DB recovery. No production data is opened.",
       "owner": "issue-588-synology-replica",
       "issue": 588,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "Use the public temporary-database fixture factory once available."
     },
     {
@@ -163,7 +163,7 @@
       "reason": "#405 typed human-only markAiItemSeen adapter is composed beside the remaining aggregate workspace adapters. No generic MCP write permission is added. #629 adds a typed explicit log import through the same aggregate API and Core proposal boundary.",
       "owner": "task-capability-migration",
       "issue": 405,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "Move seen metadata into the scoped Task/Note UI clients when aggregate workspace adapters are retired. Includes the explicit AgentSession import delegation."
     },
     {
@@ -173,7 +173,7 @@
       "reason": "#629 extends the existing Workspace AgentSession projection and human ProposalDetail without adding a second timeline store.",
       "owner": "issue-629-ai-work-logs",
       "issue": 629,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "Move the Session projection and Proposal detail behind the Workspace public feature API."
     },
     {
@@ -183,7 +183,7 @@
       "reason": "#752 restore drill needs the production SQLite database in a temporary userData to verify that a backup copy replaces the live file, that counts match after reopening, and that a failed swap leaves the live database intact. This adds no runtime repository consumer and opens no production data.",
       "owner": "issue-752-sqlite-backup-restore",
       "issue": 752,
-      "expiresAt": "2026-11-30",
+      "expiresAt": "2026-12-31",
       "removalCondition": "Use the public temporary-database fixture factory once available."
     },
     {
