@@ -27,6 +27,9 @@ const REVERTIBLE_TASK_FIELDS = [
   "title",
   "description",
   "project_id",
+  "task_kind",
+  "parent_task_id",
+  "sort_order",
   "priority",
   "today_date",
   "planning_shelf",
@@ -41,6 +44,7 @@ const REVERTIBLE_TASK_FIELDS = [
 const EMPTY_TASK_FIELD: Record<string, unknown> = {
   checklist_items: [],
   priority: "normal",
+  task_kind: "task",
 };
 
 interface Persistence {
@@ -450,6 +454,9 @@ export class AiTaskChangeService {
     for (const key of [
       "title",
       "description",
+      "task_kind",
+      "parent_task_id",
+      "sort_order",
       "priority",
       "today_date",
       "planning_shelf",
@@ -459,6 +466,19 @@ export class AiTaskChangeService {
       "place_reminder",
     ] as const) {
       if (edit[key] !== undefined) changes[key] = edit[key];
+    }
+    if (edit.parent_task_id) {
+      if (edit.parent_task_id === request.task_id) {
+        throw new CorePublicError("VALIDATION_FAILED", "Task自身を親Taskにはできません。", 400, {
+          field: "parent_task_id",
+        });
+      }
+      const parentTask = this.persistence.get("task", edit.parent_task_id);
+      if (!parentTask) {
+        throw new CorePublicError("INVALID_REFERENCE", "指定した親Taskがありません。", 400, {
+          field: "parent_task_id",
+        });
+      }
     }
     if (edit.theme_id !== undefined) {
       const theme = this.persistence.get("theme", edit.theme_id);

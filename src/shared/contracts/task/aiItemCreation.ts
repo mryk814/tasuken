@@ -4,7 +4,7 @@ import { entityIdSchema, isoTimestampSchema, localDateSchema } from "../../kerne
 import { aiCreationOriginSchema } from "./aiCreationOrigin.ts";
 import { aiTaskScheduleInputSchema } from "./aiSchedule.ts";
 import { noteProposalImageSchema } from "./contentProposal.ts";
-import { taskPlaceReminderSchema, taskPrioritySchema } from "./model.ts";
+import { taskKindSchema, taskPlaceReminderSchema, taskPrioritySchema } from "./model.ts";
 
 export { aiCreationOriginSchema };
 
@@ -25,6 +25,13 @@ const commonCreationFields = {
 /** Taskだけが受ける欄。完了・委任・繰り返し・AIの出所は作成時に決めさせない。 */
 export const aiTaskCreationFields = {
   ...commonCreationFields,
+  task_kind: taskKindSchema
+    .optional()
+    .describe("task (default), period (roadmap phase/range), or milestone."),
+  parent_task_id: entityIdSchema
+    .optional()
+    .describe("Parent Task/Period ID in the WBS/roadmap tree."),
+  sort_order: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   priority: taskPrioritySchema.optional(),
   schedule: aiTaskScheduleInputSchema
     .optional()
@@ -65,6 +72,9 @@ export const aiNoteCreationFields = {
 };
 
 const TASK_ONLY_FIELDS = [
+  "task_kind",
+  "parent_task_id",
+  "sort_order",
   "priority",
   "schedule",
   "today_date",

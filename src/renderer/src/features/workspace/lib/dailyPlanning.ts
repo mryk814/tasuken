@@ -10,6 +10,7 @@ import {
   buildExecutionWindowTaskView,
   buildOngoingPeriodTaskView,
   buildTodayView,
+  isRegularTask,
   todayTaskProgress,
 } from "../domain-model/selectors";
 import type {
@@ -148,7 +149,12 @@ function taskToRow(task: Task, schedule: Schedule | undefined): TodayRow {
     title: task.title,
     projectId: task.project_id,
     date: scheduleDate(schedule),
-    kindLabel: "タスク",
+    kindLabel:
+      task.task_kind === "milestone"
+        ? "マイルストーン"
+        : task.task_kind === "period"
+          ? "期間"
+          : "タスク",
     status: task.state,
     statusLabel: TASK_STATE_LABELS[task.state],
     priority: task.priority,
@@ -218,14 +224,20 @@ export function buildTodayPageProjection(
       const task = row.v2.task;
       return !(task.intended_executor === "ai_agent" && task.work_state === "in_progress");
     });
-  const dailyTaskRows: DailyPlanningRow[] = domain.tasks.map((task) => ({
+  const regularTasks = domain.tasks.filter(isRegularTask);
+  const dailyTaskRows: DailyPlanningRow[] = regularTasks.map((task) => ({
     task,
     schedule: schedules.get(`task:${task.id}`),
   }));
-  const taskRows = domain.tasks.map((task) => taskToRow(task, schedules.get(`task:${task.id}`)));
-  const planNodeRows = domain.plan_nodes.map((planNode) =>
-    planNodeToRow(planNode, schedules.get(`plan_node:${planNode.id}`)),
+  const taskRows = regularTasks.map((task) => taskToRow(task, schedules.get(`task:${task.id}`)));
+  const hasMigratedRoadmapTasks = domain.tasks.some(
+    (task) => task.task_kind === "period" || task.task_kind === "milestone",
   );
+  const planNodeRows = hasMigratedRoadmapTasks
+    ? []
+    : domain.plan_nodes.map((planNode) =>
+        planNodeToRow(planNode, schedules.get(`plan_node:${planNode.id}`)),
+      );
   const overdue = [
     ...taskRows.filter(
       (row) => row.status !== "done" && row.status !== "cancelled" && row.date && row.date < today,
@@ -234,15 +246,26 @@ export function buildTodayPageProjection(
       (row) => row.status !== "done" && row.status !== "cancelled" && row.date && row.date < today,
     ),
   ].sort(compareRows);
-  const milestones = domain.plan_nodes
+  const milestoneTasks = domain.tasks
     .filter(
-      (planNode) =>
-        planNode.type === "milestone" &&
-        isActivePlanNode(planNode) &&
-        scheduleTouchesRange(schedules.get(`plan_node:${planNode.id}`), today, soon),
+      (task) =>
+        task.task_kind === "milestone" &&
+        task.state !== "done" &&
+        task.state !== "cancelled" &&
+        scheduleTouchesRange(schedules.get(`task:${task.id}`), today, soon),
     )
-    .map((planNode) => planNodeToRow(planNode, schedules.get(`plan_node:${planNode.id}`)))
-    .sort(compareRows);
+    .map((task) => taskToRow(task, schedules.get(`task:${task.id}`)));
+  const legacyMilestones = hasMigratedRoadmapTasks
+    ? []
+    : domain.plan_nodes
+        .filter(
+          (planNode) =>
+            planNode.type === "milestone" &&
+            isActivePlanNode(planNode) &&
+            scheduleTouchesRange(schedules.get(`plan_node:${planNode.id}`), today, soon),
+        )
+        .map((planNode) => planNodeToRow(planNode, schedules.get(`plan_node:${planNode.id}`)));
+  const milestones = [...milestoneTasks, ...legacyMilestones].sort(compareRows);
 
   return {
     todayRows,

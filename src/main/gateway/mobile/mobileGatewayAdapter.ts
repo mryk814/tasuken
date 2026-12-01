@@ -1543,8 +1543,11 @@ export class MobileGatewayAdapter {
           if (result.value.name !== "ListTaskChanges")
             throw new Error("Unexpected Task bootstrap outcome");
           for (const task of result.value.items) {
-            if (task.deleted_at) active.delete(task.id);
-            else active.set(task.id, task);
+            if (task.deleted_at || (task.task_kind && task.task_kind !== "task")) {
+              active.delete(task.id);
+            } else {
+              active.set(task.id, task);
+            }
           }
           cursor = result.value.next_cursor;
           if (!result.value.has_more) break;
@@ -1587,20 +1590,22 @@ export class MobileGatewayAdapter {
             ok: true,
             meta,
             data: {
-              changes: result.value.items.map((task) =>
-                task.deleted_at
-                  ? {
-                      kind: "tombstone",
-                      entityType: "task",
-                      id: task.id,
-                      version: task.version,
-                      updatedAt: task.updated_at,
-                    }
-                  : {
-                      kind: "upsert",
-                      task: projectTask(task, true, receipts, taskProjection(request)),
-                    },
-              ),
+              changes: result.value.items
+                .filter((task) => !task.task_kind || task.task_kind === "task" || task.deleted_at)
+                .map((task) =>
+                  task.deleted_at
+                    ? {
+                        kind: "tombstone",
+                        entityType: "task",
+                        id: task.id,
+                        version: task.version,
+                        updatedAt: task.updated_at,
+                      }
+                    : {
+                        kind: "upsert",
+                        task: projectTask(task, true, receipts, taskProjection(request)),
+                      },
+                ),
               nextCursor: result.value.next_cursor || sync!.cursor,
               hasMore: result.value.has_more,
             },

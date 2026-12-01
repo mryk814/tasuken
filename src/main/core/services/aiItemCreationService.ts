@@ -103,13 +103,26 @@ export class AiItemCreationService {
       throw new CorePublicError("INVALID_REFERENCE", "指定したTaskがありません。", 400, {
         field: "task_id",
       });
+    const targetParentTask =
+      request.kind === "task" && request.parent_task_id
+        ? this.persistence.get("task", request.parent_task_id, true)
+        : null;
+    if (
+      request.kind === "task" &&
+      request.parent_task_id &&
+      (!targetParentTask || targetParentTask.deleted_at)
+    ) {
+      throw new CorePublicError("INVALID_REFERENCE", "指定した親Taskがありません。", 400, {
+        field: "parent_task_id",
+      });
+    }
     // 紐づけ先Taskがあるとき、Themeの指定が無ければTaskのThemeを引き継ぐ
     // （Focus SessionのNoteと同じ置き方）。明示されたThemeは従来どおり優先する。
-    const themeId =
-      request.theme_id ||
-      (typeof targetTask?.project_id === "string" && targetTask.project_id
-        ? targetTask.project_id
-        : PERSONAL_DEFAULT_THEME_ID);
+    const inheritedThemeId =
+      (typeof targetTask?.project_id === "string" && targetTask.project_id) ||
+      (typeof targetParentTask?.project_id === "string" && targetParentTask.project_id) ||
+      PERSONAL_DEFAULT_THEME_ID;
+    const themeId = request.theme_id || inheritedThemeId;
     if (!this.persistence.get("theme", themeId))
       throw new CorePublicError("INVALID_REFERENCE", "指定したThemeがありません。", 400, {
         field: "theme_id",
@@ -143,6 +156,9 @@ export class AiItemCreationService {
             state: "todo",
             priority: request.priority || "normal",
             requester: "self",
+            ...(request.task_kind ? { task_kind: request.task_kind } : {}),
+            ...(request.parent_task_id ? { parent_task_id: request.parent_task_id } : {}),
+            ...(request.sort_order !== undefined ? { sort_order: request.sort_order } : {}),
             ...(request.today_date ? { today_date: request.today_date } : {}),
             ...(request.reminder_at ? { reminder_at: request.reminder_at } : {}),
             ...(request.place_reminder ? { place_reminder: request.place_reminder } : {}),

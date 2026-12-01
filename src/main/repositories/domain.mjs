@@ -98,6 +98,7 @@ const proposalStatuses = new Set([
 const projectStates = new Set(["idea", "active", "paused", "closed"]);
 const captureEntryStates = new Set(["untriaged", "triaged", "archived"]);
 const taskStates = new Set(["todo", "doing", "waiting", "review", "done", "cancelled"]);
+const taskKinds = new Set(["task", "period", "milestone"]);
 const taskRequesters = new Set(["self", "human", "ai_agent", "external", "unknown"]);
 const taskIntendedExecutors = new Set(["self", "human", "ai_agent", "unassigned"]);
 const taskExecutorKinds = new Set(["self", "human", "ai_agent", "external", "unknown"]);
@@ -518,6 +519,16 @@ export function validateEntity(type, input) {
   }
   if (type === "task") {
     if (!taskStates.has(input.state)) throw new Error("task.stateが不正です。");
+    if (input.task_kind != null && input.task_kind !== "" && !taskKinds.has(input.task_kind)) {
+      throw new Error("task.task_kindが不正です。");
+    }
+    if (
+      input.sort_order !== undefined &&
+      input.sort_order !== null &&
+      (!Number.isSafeInteger(input.sort_order) || input.sort_order < 0)
+    ) {
+      throw new Error("task.sort_orderは0以上の安全な整数で指定してください。");
+    }
     if (
       input.board_order !== undefined &&
       (!Number.isSafeInteger(input.board_order) || input.board_order < 0)

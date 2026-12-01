@@ -32,6 +32,8 @@ export function selectTodayTasks(tasks, schedules, date, options = TODAY_TASK_PO
   );
   const rows = [];
   for (const task of tasks) {
+    // 工程表の期間（period）とマイルストーン（milestone）は日々の「今日やること」へ混ぜない（#883）。
+    if (task.task_kind && task.task_kind !== "task") continue;
     if (["cancelled"].includes(String(task.state))) continue;
     if (!includeCompleted && String(task.state) === "done") continue;
     const schedule = byOwner.get(String(task.id));

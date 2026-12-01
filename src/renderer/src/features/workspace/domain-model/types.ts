@@ -126,6 +126,8 @@ export interface CaptureEntry extends AiMetadata {
   legacy_item_id?: string | null;
 }
 
+export type TaskKind = "task" | "period" | "milestone";
+
 export type TaskState = "todo" | "doing" | "waiting" | "review" | "done" | "cancelled";
 
 export type TaskRepeatFrequency = "daily" | "weekly" | "monthly";
@@ -202,6 +204,10 @@ export interface Task extends AiMetadata {
   plan_node_id?: string | null;
   parent_task_id?: string | null;
   section_id?: string | null;
+  /** 工程表の期間("period")・マイルストーン("milestone")と通常タスク("task")の区別（#883）。 */
+  task_kind?: TaskKind;
+  /** 工程表・WBSツリー内の並び順（#883）。 */
+  sort_order?: number;
   title: string;
   description?: string | null;
   state: TaskState;
