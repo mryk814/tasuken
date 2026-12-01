@@ -329,6 +329,24 @@ test("書いた AI は Co-Authored-By の trailer から読む（人の共著者
     ),
     ["OpenCode"],
   );
+  assert.deepEqual(
+    commitAgents(
+      commit({
+        body: [
+          "Co-Authored-By: Antigravity Gemini <noreply@google.com>",
+          "Co-Authored-By: Antigravity Claude <noreply@google.com>",
+        ].join("\n"),
+      }),
+    ).map((agent) => [agent.family, agent.label, agent.key, agent.colorIndex]),
+    [
+      ["antigravity", "Antigravity Gemini", "antigravity:antigravity gemini", 1],
+      ["antigravity", "Antigravity Claude", "antigravity:antigravity claude", 1],
+    ],
+  );
+  assert.equal(
+    displayBody("本文\n\nCo-Authored-By: Antigravity Gemini <noreply@google.com>"),
+    "本文",
+  );
   assert.deepEqual(commitAgents(commit({ body: "trailer なし" })), []);
   // 会社のドメインのメールだけでは AI にしない（その会社の人の共著者）。
   assert.deepEqual(
@@ -361,11 +379,11 @@ test("本文の表示から AI の trailer だけを外す（人の共著者と�
 });
 
 test("コピーする書き方の見本は、この画面が読める形になっている", () => {
-  // trailer の見本（3 つの道具と、例の 1 行）は、どれも書いた AI として読める。
+  // trailer の見本（4 つの道具と、例の 1 行）は、どれも書いた AI として読める。
   const lines = COMMIT_MESSAGE_RULE.split("\n").filter((line) =>
     /co-authored-by:/i.test(line.trim()),
   );
-  assert.equal(lines.length, 4);
+  assert.equal(lines.length, 5);
   for (const line of lines) {
     const filled = line.trim().replace("<モデル名>", "Model 1");
     assert.equal(commitAgents(commit({ body: filled })).length, 1, filled);

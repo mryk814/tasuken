@@ -21,7 +21,7 @@ import type {
 export interface WorklogAgent {
   /** 絞り込みと色の鍵。家族とモデルの小文字（例 `claude:opus 5.5`）。 */
   key: string;
-  family: "claude" | "codex" | "opencode" | "cursor" | "gemini" | "copilot";
+  family: "claude" | "codex" | "opencode" | "cursor" | "gemini" | "antigravity" | "copilot";
   /** 画面に出す短い名前（例 `Opus 5.5`・`Codex`）。 */
   label: string;
   /** trailer に書かれた名前のまま（例 `Claude Opus 5.5`）。 */
@@ -62,6 +62,12 @@ const AGENT_FAMILIES: Array<{
     fallback: "Cursor",
   },
   { family: "gemini", prefix: /^gemini\b\s*/i, email: null, fallback: "Gemini" },
+  {
+    family: "antigravity",
+    prefix: /^antigravity\b\s*/i,
+    email: null,
+    fallback: "Antigravity",
+  },
   { family: "copilot", prefix: /^copilot\b\s*/i, email: null, fallback: "Copilot" },
 ];
 
@@ -79,6 +85,7 @@ function agentColorIndex(family: WorklogAgent["family"], label: string): number 
   }
   if (family === "codex") return 2;
   if (family === "opencode") return 0;
+  if (family === "antigravity") return 1;
   if (family === "cursor" || family === "copilot") return 5;
   let hash = 0;
   for (const char of lower) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;

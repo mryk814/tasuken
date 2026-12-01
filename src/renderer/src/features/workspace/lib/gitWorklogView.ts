@@ -135,6 +135,7 @@ ${COMMIT_SECTIONS.map((section) => `  - ${section.label}：${section.hint}`).joi
   Co-Authored-By: Claude <モデル名> <noreply@anthropic.com>
   Co-Authored-By: Codex <モデル名> <noreply@openai.com>
   Co-Authored-By: OpenCode <モデル名> <noreply@opencode.ai>
+  Co-Authored-By: Antigravity <モデル名> <noreply@google.com>
 
 ## 例
 ${COMMIT_MESSAGE_EXAMPLE}
