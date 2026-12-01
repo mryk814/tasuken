@@ -557,7 +557,7 @@ export function registerIpc(
   ipcMain.handle(IPC.aiDirectUndo, (_event, changeId) => {
     if (!aiTaskChanges) throw new Error("この画面からは取り消せません。");
     const result = aiTaskChanges.undoByUser(requireId(changeId));
-    notifyEntitiesChanged(["task", "schedule", "change_event"]);
+    notifyEntitiesChanged(["task", "schedule", "task_dependency", "change_event"]);
     return result;
   });
   ipcMain.handle(IPC.aiItemSeen, (_event, type, id) => {
@@ -566,6 +566,11 @@ export function registerIpc(
     const saved = service.markAiItemSeen(type, requireId(id));
     notifyEntitiesChanged([type], { entities: [{ type, entity: saved as Entity }] });
     return saved;
+  });
+  ipcMain.handle(IPC.aiBatchSeen, (_event, commandId) => {
+    const result = service.markAiBatchSeen(requireId(commandId));
+    if (result.updatedCount > 0) notifyEntitiesChanged(["task"]);
+    return result;
   });
   ipcMain.handle(IPC.documentSave, (_event, request) => {
     const saved = service.saveCanonicalNote(request);

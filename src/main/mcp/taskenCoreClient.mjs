@@ -4,6 +4,8 @@ import {
   aiChangeUndoResponseSchema,
   aiItemCreationResponseSchema,
   aiDocumentCreationResponseSchema,
+  applyRoadmapBundleResponseSchema,
+  getRoadmapResponseSchema,
   aiTaskChangeResponseSchema,
   recordAgentWorkResponseSchema,
 } from "../../shared/contracts/task/public.ts";
@@ -47,6 +49,7 @@ import {
   TASKEN_CORE_API_VERSION,
   TASKEN_CORE_CREATE_AI_ITEM_CAPABILITY,
   TASKEN_CORE_CREATE_AI_DOCUMENT_CAPABILITY,
+  TASKEN_CORE_APPLY_ROADMAP_BUNDLE_CAPABILITY,
   TASKEN_CORE_FIND_TASKS_FOR_REPOSITORY_CAPABILITY,
   TASKEN_CORE_FIND_THEMES_FOR_REPOSITORY_CAPABILITY,
   TASKEN_CORE_GET_REPOSITORY_CONTEXT_CAPABILITY,
@@ -54,6 +57,7 @@ import {
   TASKEN_CORE_GET_TASK_CONTEXT_CAPABILITY,
   TASKEN_CORE_GET_ACTIVITY_ENTRIES_CAPABILITY,
   TASKEN_CORE_GET_THEME_CONTEXT_CAPABILITY,
+  TASKEN_CORE_GET_ROADMAP_CAPABILITY,
   TASKEN_CORE_GET_ARTIFACT_METADATA_CAPABILITY,
   TASKEN_CORE_GET_CAPTURE_IMAGE_CAPABILITY,
   TASKEN_CORE_GET_TASK_IMAGE_CAPABILITY,
@@ -102,6 +106,7 @@ export const TASKEN_MCP_REQUIRED_CORE_CAPABILITIES = Object.freeze([
   TASKEN_CORE_GET_REPOSITORY_CONTEXT_CAPABILITY,
   TASKEN_CORE_GET_AGENT_SESSION_CONTEXT_CAPABILITY,
   TASKEN_CORE_GET_THEME_CONTEXT_CAPABILITY,
+  TASKEN_CORE_GET_ROADMAP_CAPABILITY,
   TASKEN_CORE_GET_RECENT_NOTES_CAPABILITY,
   TASKEN_CORE_SEARCH_KNOWLEDGE_CAPABILITY,
   TASKEN_CORE_GET_KNOWLEDGE_CONTEXT_CAPABILITY,
@@ -597,6 +602,25 @@ export class TaskenCoreClient {
       "create-ai-document",
       extraHeaders,
       hasAssets ? Math.max(this.timeoutMs, TASKEN_CORE_IMAGE_PROPOSAL_TIMEOUT_MS) : this.timeoutMs,
+    );
+  }
+
+  async getRoadmap(request = {}) {
+    return this.query(
+      "get-roadmap",
+      TASKEN_CORE_GET_ROADMAP_CAPABILITY,
+      request,
+      getRoadmapResponseSchema,
+    );
+  }
+
+  async applyRoadmapBundle(request = {}) {
+    return this.request(
+      "/v1/commands/apply-roadmap-bundle",
+      TASKEN_CORE_APPLY_ROADMAP_BUNDLE_CAPABILITY,
+      request,
+      applyRoadmapBundleResponseSchema,
+      "apply-roadmap-bundle",
     );
   }
 

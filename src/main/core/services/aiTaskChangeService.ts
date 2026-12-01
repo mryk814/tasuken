@@ -17,6 +17,10 @@ import {
 } from "../../../shared/contracts/task/public.ts";
 import type { CanonicalNoteEditCompanion, Entity } from "../../../shared/types/workspace.ts";
 import { scheduleEnd } from "../../../shared/scheduleSemantics.mjs";
+import {
+  roadmapBundleScheduleContentHash,
+  roadmapBundleTaskContentHash,
+} from "./aiRoadmapBundleService.ts";
 import { CorePublicError, directWriteDisabled } from "./corePublicError.ts";
 
 /** 一つの会話（source_session）が、本人に確かめずに変えてよいTaskの数（本人の判断、2026-11-08）。 */
@@ -87,6 +91,12 @@ export interface AiTaskChangePort {
   removeNote?(noteId: string): Record<string, unknown> | null;
   /** AIが直接作成したDocumentを取り消す（soft delete。#882）。 */
   removeDocument?(documentId: string): Record<string, unknown> | null;
+  /** AIが一括投入した工程表バッチを取り消す（1トランザクションでsoft delete。#883）。 */
+  removeRoadmapBundle?(input: {
+    taskIds: string[];
+    scheduleIds: string[];
+    dependencyIds: string[];
+  }): void;
 }
 
 export interface AiTaskChangeOptions {
@@ -588,7 +598,10 @@ export class AiTaskChangeService {
       });
     const marker = aiDirect(events.find((event) => aiDirect(event)) || primaryEvent);
     const isAiCreation = events.some(
-      (event) => event.command_name === "CreateAiItem" || event.command_name === "CreateAiDocument",
+      (event) =>
+        event.command_name === "CreateAiItem" ||
+        event.command_name === "CreateAiDocument" ||
+        event.command_name === "ApplyRoadmapBundle",
     );
     if (!marker && !isAiCreation)
       return plan({
@@ -610,6 +623,16 @@ export class AiTaskChangeService {
         current_task: null,
       });
     const commandName = String(primaryEvent.command_name || "");
+    if (commandName === "ApplyRoadmapBundle") {
+      return {
+        commandId,
+        recordType: "task",
+        entityId,
+        commandName,
+        events,
+        failure: null,
+      };
+    }
     if (recordType === "note" || recordType === "document") {
       const after = parseJson(primaryEvent.after_json);
       const afterVersion =
@@ -658,6 +681,8 @@ export class AiTaskChangeService {
   ): UndoPlan["failure"] {
     if (plan.recordType === "note") return this.applyNoteUndo(plan, undoChangeId, who, equivalent);
     if (plan.recordType === "document") return this.applyDocumentUndo(plan, undoChangeId, who);
+    if (plan.commandName === "ApplyRoadmapBundle")
+      return this.applyRoadmapBundleUndo(plan, undoChangeId, who);
 
     const current = this.persistence.get("task", plan.entityId, true);
     const same = equivalent.get(`task:${plan.entityId}`);
@@ -983,6 +1008,137 @@ export class AiTaskChangeService {
       command_name: "UndoAiDocumentCreation",
       command_fingerprint: sha256(undoChangeId),
       before_json: JSON.stringify(current),
+      after_json: "null",
+      metadata: { include_in_activity: true, ai_direct: annotation },
+    });
+    this.markUndone(plan, undoChangeId);
+    return null;
+  }
+
+  private applyRoadmapBundleUndo(
+    plan: UndoPlan,
+    undoChangeId: string,
+    who: UndoActor,
+  ): UndoPlan["failure"] {
+    if (!this.port.removeRoadmapBundle) {
+      return {
+        code: "NOT_AI_CHANGE",
+        message: "この環境では工程表バッチの取り消しを利用できません。",
+        current_task: null,
+      };
+    }
+    const primaryEvent = plan.events?.[0];
+    const metadata =
+      primaryEvent?.metadata && typeof primaryEvent.metadata === "object"
+        ? (primaryEvent.metadata as Record<string, unknown>)
+        : {};
+    const bundle =
+      metadata.roadmap_bundle && typeof metadata.roadmap_bundle === "object"
+        ? (metadata.roadmap_bundle as Record<string, unknown>)
+        : null;
+    if (!bundle) {
+      return {
+        code: "NOT_FOUND",
+        message: "取り消す工程表バッチの記録が見つかりません。",
+        current_task: null,
+      };
+    }
+    const taskIds = Array.isArray(bundle.task_ids) ? bundle.task_ids.map(String) : [];
+    const scheduleIds = Array.isArray(bundle.schedule_ids) ? bundle.schedule_ids.map(String) : [];
+    const dependencyIds = Array.isArray(bundle.dependency_ids)
+      ? bundle.dependency_ids.map(String)
+      : [];
+    const taskHashes =
+      bundle.task_hashes && typeof bundle.task_hashes === "object"
+        ? (bundle.task_hashes as Record<string, string>)
+        : {};
+    const scheduleHashes =
+      bundle.schedule_hashes && typeof bundle.schedule_hashes === "object"
+        ? (bundle.schedule_hashes as Record<string, string>)
+        : {};
+
+    const liveTaskIds: string[] = [];
+    for (const taskId of taskIds) {
+      const current = this.persistence.get("task", taskId, true);
+      if (!current || current.deleted_at) continue;
+      if (this.persistence.hasSyncConflict("task", taskId)) {
+        return {
+          code: "SYNC_CONFLICT",
+          message: "同期の競合を本人が選ぶ前なので戻せません。",
+          current_task: this.port.readTask(taskId),
+        };
+      }
+      const expectedHash = taskHashes[taskId];
+      if (expectedHash && roadmapBundleTaskContentHash(current) !== expectedHash) {
+        return {
+          code: "CONFLICT",
+          message: "バッチ内の項目に後から変更が入っているため、まとめて取り消せません。",
+          current_task: this.port.readTask(taskId),
+        };
+      }
+      liveTaskIds.push(taskId);
+    }
+
+    const liveScheduleIds: string[] = [];
+    for (const scheduleId of scheduleIds) {
+      const current = this.persistence.get("schedule", scheduleId, true);
+      if (!current || current.deleted_at) continue;
+      const expectedHash = scheduleHashes[scheduleId];
+      if (expectedHash && roadmapBundleScheduleContentHash(current) !== expectedHash) {
+        return {
+          code: "CONFLICT",
+          message: "バッチ内の日程に後から変更が入っているため、まとめて取り消せません。",
+          current_task:
+            typeof current.owner_id === "string" ? this.port.readTask(current.owner_id) : null,
+        };
+      }
+      liveScheduleIds.push(scheduleId);
+    }
+
+    const liveDependencyIds = dependencyIds.filter((depId) => {
+      const current = this.persistence.get("task_dependency", depId, true);
+      return Boolean(current && !current.deleted_at);
+    });
+
+    try {
+      // 子→親の順に削除するため taskIds は逆順で渡す。
+      this.port.removeRoadmapBundle({
+        taskIds: [...liveTaskIds].reverse(),
+        scheduleIds: liveScheduleIds,
+        dependencyIds: liveDependencyIds,
+      });
+    } catch (error) {
+      return {
+        code: "SAVE_FAILED",
+        message: error instanceof Error ? error.message : "工程表バッチを取り消せませんでした。",
+        current_task: null,
+      };
+    }
+
+    const annotation = { ...who.annotation, undo_of: plan.commandId };
+    const issuedAt = this.now();
+    this.persistence.save("change_event", {
+      id: `ai-undo-roadmap-${sha256(undoChangeId).slice(0, 32)}`,
+      entity_type: "task",
+      record_type: "task",
+      entity_id: plan.entityId,
+      change_type: "deleted",
+      changed_at: issuedAt,
+      event_kind: "entity_deleted",
+      occurred_at: issuedAt,
+      entity_ref: { type: "task", id: plan.entityId },
+      actor_kind: who.actor.kind,
+      ...(who.actor.id ? { actor_id: who.actor.id } : {}),
+      source: who.source === "mcp" ? "ai" : "manual",
+      command_source: who.source === "mcp" ? "mcp" : "main_ui",
+      command_id: undoChangeId,
+      command_name: "UndoRoadmapBundle",
+      command_fingerprint: sha256(undoChangeId),
+      before_json: JSON.stringify({
+        task_ids: liveTaskIds,
+        schedule_ids: liveScheduleIds,
+        dependency_ids: liveDependencyIds,
+      }),
       after_json: "null",
       metadata: { include_in_activity: true, ai_direct: annotation },
     });

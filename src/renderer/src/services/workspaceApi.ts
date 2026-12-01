@@ -47,6 +47,9 @@ export const workspaceApi = {
   markAiItemSeen(type: "task" | "note" | "document", id: string) {
     return desktopApi().entities.markAiItemSeen(type, id);
   },
+  markAiBatchSeen(commandId: string) {
+    return desktopApi().entities.markAiBatchSeen(commandId);
+  },
   openTaskCapture() {
     return desktopApi().openTaskCapture();
   },

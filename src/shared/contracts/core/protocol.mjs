@@ -18,6 +18,7 @@ export const TASKEN_CORE_GET_CAPTURE_IMAGE_CAPABILITY = "get_capture_image";
 export const TASKEN_CORE_GET_TASK_IMAGE_CAPABILITY = "get_task_image";
 export const TASKEN_CORE_GET_ACTIVITY_ENTRIES_CAPABILITY = "get_activity_entries";
 export const TASKEN_CORE_GET_THEME_CONTEXT_CAPABILITY = "get_theme_context";
+export const TASKEN_CORE_GET_ROADMAP_CAPABILITY = "get_roadmap";
 export const TASKEN_CORE_GET_RECENT_NOTES_CAPABILITY = "get_recent_notes";
 export const TASKEN_CORE_SEARCH_KNOWLEDGE_CAPABILITY = "search_knowledge";
 export const TASKEN_CORE_GET_KNOWLEDGE_CONTEXT_CAPABILITY = "get_knowledge_context";
@@ -46,6 +47,9 @@ export const TASKEN_CORE_CREATE_AI_ITEM_CAPABILITY = "create_ai_item";
 // create-only の直接書き込みで、使えるかは create_ai_item と同じ条件（Desktopは本人の
 // 設定、NAS replicaは配備の書き込み範囲）で決まる。
 export const TASKEN_CORE_CREATE_AI_DOCUMENT_CAPABILITY = "create_ai_document";
+// AIが工程表の束（period / milestone / task + schedule + dependency）を1トランザクションで直接投入する（#883）。
+// 新規作成と同じくDesktopは本人の設定、NAS replicaはcreate-only配備で公開する。
+export const TASKEN_CORE_APPLY_ROADMAP_BUNDLE_CAPABILITY = "apply_roadmap_bundle";
 // 既存Taskの直接変更と、直接書き込み全般の取り消し（#703・#882）。
 // Desktopに加えて、私用のWorkspaceのNAS replicaも明示したときだけ公開する（#688）。
 // Desktopでは本人の設定（aiDirectWriteEnabled）を要求のたびに読む。

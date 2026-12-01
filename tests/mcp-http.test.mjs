@@ -85,8 +85,8 @@ test("HTTP clients have independent toolsets, with environment fallback and a re
   });
   const reader = await connect(t, url);
   const writer = await connect(t, url, otherToken);
-  assert.equal((await reader.listTools()).tools.length, 6);
-  assert.equal((await writer.listTools()).tools.length, 7);
+  assert.equal((await reader.listTools()).tools.length, 7);
+  assert.equal((await writer.listTools()).tools.length, 8);
   const result = await writer.callTool({ name: "tasken.get_capabilities", arguments: {} });
   assert.equal(result.structuredContent.writes.agent_work_record, false);
   assert.deepEqual(result.structuredContent.bridge.toolsets, ["core", "meta"]);
@@ -99,7 +99,7 @@ test("HTTP clients have independent toolsets, with environment fallback and a re
     (await reader.callTool({ name: "tasken.get_capabilities", arguments: {} })).isError,
     true,
   );
-  assert.equal((await reader.listTools()).tools.length, 6);
+  assert.equal((await reader.listTools()).tools.length, 7);
 });
 
 test("HTTP authenticates every MCP method before contacting Core; health is minimal", async (t) => {

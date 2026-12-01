@@ -7,6 +7,8 @@ import {
   aiDocumentCreationFields,
   aiTaskChangeRequestSchema,
   aiTaskCreationFields,
+  applyRoadmapBundleFields,
+  getRoadmapRequestSchema,
 } from "../../shared/contracts/task/public.ts";
 import { randomUUID } from "node:crypto";
 
@@ -424,6 +426,17 @@ export function createTaskenMcpServer(options = {}) {
       annotations: READ_ONLY_ANNOTATIONS,
     },
     withCoreClient(async (args) => withTaskLocators(await coreClient.listOpenItems(args))),
+  );
+
+  server.registerTool(
+    "tasken.get_roadmap",
+    {
+      description:
+        "Read the roadmap (periods, milestones, scheduled/tree tasks, schedules, dependencies, and WBS hierarchy with summary spans) for a Theme or all active Themes.",
+      inputSchema: getRoadmapRequestSchema.shape,
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    withCoreClient((args) => coreClient.getRoadmap(args)),
   );
 
   const boundedTextLength = z.number().int().positive().max(100000).optional();
@@ -1032,6 +1045,17 @@ export function createTaskenMcpServer(options = {}) {
         ...(assets ? { assets } : {}),
       });
     }),
+  );
+
+  server.registerTool(
+    "tasken.apply_roadmap_bundle",
+    {
+      description:
+        "Save a roadmap draft bundle (periods, milestones, tasks, schedules, dependencies) in one transaction with temp_id resolution, AI-unseen marks, and batch undo.",
+      inputSchema: applyRoadmapBundleFields,
+      annotations: DIRECT_WRITE_ANNOTATIONS,
+    },
+    withCoreClient((args) => coreClient.applyRoadmapBundle(args)),
   );
 
   server.registerTool(

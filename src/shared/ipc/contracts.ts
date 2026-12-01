@@ -156,6 +156,7 @@ export const IPC = {
   entitySave: "entity:save",
   entitySaveMany: "entity:save-many",
   aiItemSeen: "ai-item:seen",
+  aiBatchSeen: "ai-batch:seen",
   aiDirectUndo: "ai-direct:undo",
   documentSave: "document:save",
   workLogRecord: "work-log:record",
@@ -1059,6 +1060,9 @@ export interface ResearchDeskApi {
   };
   entities: {
     markAiItemSeen(type: "task" | "note" | "document", id: string): Promise<Entity>;
+    markAiBatchSeen(
+      commandId: string,
+    ): Promise<{ updatedCount: number; seenAt: string; updatedIds: string[] }>;
     /** AIの直接変更・直接作成を、本人が画面から取り消す（#703・#882）。 */
     undoAiChange(changeId: string): Promise<{
       undone: Array<{

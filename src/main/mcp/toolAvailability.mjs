@@ -4,6 +4,7 @@ import {
   TASKEN_CORE_AI_TASK_CHANGE_CAPABILITY,
   TASKEN_CORE_CREATE_AI_ITEM_CAPABILITY,
   TASKEN_CORE_CREATE_AI_DOCUMENT_CAPABILITY,
+  TASKEN_CORE_APPLY_ROADMAP_BUNDLE_CAPABILITY,
   TASKEN_CORE_GET_ACTIVITY_CAPABILITY,
   TASKEN_CORE_GET_AGENT_SESSION_CONTEXT_CAPABILITY,
   TASKEN_CORE_GET_FEED_CONTEXT_CAPABILITY,
@@ -12,6 +13,7 @@ import {
   TASKEN_CORE_GET_REPOSITORY_CONTEXT_CAPABILITY,
   TASKEN_CORE_GET_TASK_CONTEXT_CAPABILITY,
   TASKEN_CORE_GET_THEME_CONTEXT_CAPABILITY,
+  TASKEN_CORE_GET_ROADMAP_CAPABILITY,
   TASKEN_CORE_LIST_OPEN_ITEMS_CAPABILITY,
   TASKEN_CORE_LIST_PROPOSALS_CAPABILITY,
   TASKEN_CORE_PROPOSAL_STATUS_CAPABILITY,
@@ -48,6 +50,12 @@ export const MCP_TOOL_REQUIREMENTS = Object.freeze({
     toolset: "write",
     access: "direct_write",
     capability: TASKEN_CORE_CREATE_AI_DOCUMENT_CAPABILITY,
+    setting: "direct_write",
+  },
+  "tasken.apply_roadmap_bundle": {
+    toolset: "write",
+    access: "direct_write",
+    capability: TASKEN_CORE_APPLY_ROADMAP_BUNDLE_CAPABILITY,
     setting: "direct_write",
   },
   "tasken.change_task": {
@@ -118,6 +126,11 @@ export const MCP_TOOL_REQUIREMENTS = Object.freeze({
     toolset: "context",
     access: "read",
     capability: TASKEN_CORE_GET_THEME_CONTEXT_CAPABILITY,
+  },
+  "tasken.get_roadmap": {
+    toolset: "core",
+    access: "read",
+    capability: TASKEN_CORE_GET_ROADMAP_CAPABILITY,
   },
   "tasken.get_activity": {
     toolset: "core",

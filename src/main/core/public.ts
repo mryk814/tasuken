@@ -118,6 +118,15 @@ export {
   AiDocumentCreationError,
   type AiDocumentCreationOptions,
 } from "./services/aiDocumentCreationService.ts";
+export {
+  AiRoadmapBundleService,
+  roadmapBundleScheduleContentHash,
+  roadmapBundleTaskContentHash,
+  type AiRoadmapBundleOptions,
+  type RoadmapBundlePersistence,
+} from "./services/aiRoadmapBundleService.ts";
+export { RoadmapQueryService } from "./services/roadmapQueryService.ts";
+export type { RoadmapReadPort, RoadmapRecord, RoadmapSnapshot } from "./ports/roadmapReadPort.ts";
 export type {
   DocumentAssetManifestEntry,
   DocumentAssetPort,

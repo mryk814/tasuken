@@ -223,6 +223,7 @@ const api: ResearchDeskApi = {
   },
   entities: {
     markAiItemSeen: (type, id) => ipcRenderer.invoke(IPC.aiItemSeen, type, id),
+    markAiBatchSeen: (commandId) => ipcRenderer.invoke(IPC.aiBatchSeen, commandId),
     undoAiChange: (changeId) => ipcRenderer.invoke(IPC.aiDirectUndo, changeId),
     list: (type, includeDeleted = false) =>
       ipcRenderer.invoke(IPC.entityList, type, includeDeleted),

@@ -224,6 +224,8 @@ export class TaskenDesktopComposition<
       createAiDocumentCreationPort(this.userDataPath, options.onCreated),
       { isEnabled },
     );
+    // 工程表の一括投入（#883）も、新規作成と同じ設定で開く。
+    this.coreRuntime.enableAiRoadmapBundle({ isEnabled, onCommitted: options.onCreated });
     const aiTaskChanges = createAiTaskChangeService(
       this.repository,
       this.applicationCommands,

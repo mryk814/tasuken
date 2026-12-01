@@ -405,6 +405,26 @@ export {
   type AiItemCreationResponse,
 } from "./aiItemCreation.ts";
 export {
+  applyRoadmapBundleFields,
+  applyRoadmapBundleRequestSchema,
+  applyRoadmapBundleResponseSchema,
+  getRoadmapRequestSchema,
+  getRoadmapResponseSchema,
+  roadmapBundleDependencyInputSchema,
+  roadmapBundleItemInputSchema,
+  roadmapDependencySchema,
+  roadmapItemSchema,
+  roadmapScheduleSchema,
+  roadmapTreeNodeSchema,
+  type ApplyRoadmapBundleRequest,
+  type ApplyRoadmapBundleResponse,
+  type GetRoadmapRequest,
+  type GetRoadmapResponse,
+  type RoadmapDependency,
+  type RoadmapItem,
+  type RoadmapTreeNode,
+} from "./roadmap.ts";
+export {
   aiDocumentCreationFields,
   aiDocumentCreationRequestSchema,
   aiDocumentCreationResponseSchema,
