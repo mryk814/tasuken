@@ -47,7 +47,6 @@
         "src/renderer/src/features/workspace/components/drawerPickers.tsx",
         "src/renderer/src/features/workspace/components/repositoryContextFields.tsx",
         "src/renderer/src/features/workspace/domain-model/compat/legacyAdapter.ts",
-        "src/renderer/src/features/workspace/domain-model/compat/timelineProjection.ts",
         "src/renderer/src/features/workspace/lib/artifactEntities.ts",
         "src/renderer/src/features/workspace/lib/domain.ts",
         "src/renderer/src/features/workspace/lib/drawerFormPlans.ts",

@@ -1,14 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 
-import type { BaseRecord, Item } from "../types";
-
-type Dependency = BaseRecord;
-import { DAY, hasPlannedSchedule, itemLevel, statusProgress } from "../lib/domain";
-import { addDays, daysBetween, localDateIso, str } from "../lib/format";
+import type { TaskDependency } from "../domain-model/types";
+import { DAY, statusProgress } from "../lib/domain";
+import { addDays, daysBetween, localDateIso } from "../lib/format";
 import {
+  roadmapRowStateInput,
   timelineItemScheduleKind,
   timelineItemState,
   type GanttRange,
+  type RoadmapTaskRowData,
   type TimelineRow,
 } from "../lib/timeline";
 import {
@@ -17,94 +17,60 @@ import {
   TIMELINE_ITEM_STATE_MARKS,
 } from "../domain-model/labels";
 
+export const WBS_THEME_ROW_HEIGHT = 44;
+export const WBS_ITEM_ROW_HEIGHT = 40;
+
+export type DragMode = "move" | "start" | "end";
+
 export interface SelectedDependency {
-  dependency: Dependency;
+  dependency: TaskDependency;
   sourceTitle: string;
   targetTitle: string;
 }
-
-function isInProgressStatus(status?: string): boolean {
-  return status === "doing" || status === "進行中";
-}
-
-type DragMode = "move" | "start" | "end";
-const BASE_ROW_HEIGHT = 48;
-const LANE_STEP = 30;
-const LANE_TOP = 12;
-const LANE_BAR_HEIGHT = 24;
 
 export interface ConnectingState {
   sourceId: string;
   sourceTitle: string;
 }
 
-function barRange(item: Item): { start: string; end: string } | null {
-  const start = item.planned_start || item.planned_end;
-  const end = item.planned_end || start;
-  if (!start || !end || !hasPlannedSchedule(item)) return null;
-  return { start, end };
+function isInProgressStatus(status?: string): boolean {
+  return status === "doing" || status === "進行中";
 }
 
-function clippedBarRange(item: Item, range: GanttRange): { start: string; end: string } | null {
-  const base = barRange(item);
-  if (!base) return null;
-  if (base.end < range.start || base.start > range.end) return null;
+function clippedRange(
+  start: string | null,
+  end: string | null,
+  range: GanttRange,
+): { start: string; end: string } | null {
+  const s = start || end;
+  const e = end || start;
+  if (!s || !e) return null;
+  if (e < range.start || s > range.end) return null;
   return {
-    start: base.start < range.start ? range.start : base.start,
-    end: base.end > range.end ? range.end : base.end,
+    start: s < range.start ? range.start : s,
+    end: e > range.end ? range.end : e,
   };
 }
 
-export function assignGanttSubLanes(items: Item[]): Map<string, number> {
-  const lanes: string[] = [];
-  const result = new Map<string, number>();
-  const scheduled = items
-    .map((item, index) => ({ item, index, range: barRange(item) }))
-    .filter(
-      (entry): entry is { item: Item; index: number; range: { start: string; end: string } } =>
-        Boolean(entry.range),
-    )
-    .sort(
-      (a, b) =>
-        a.range.start.localeCompare(b.range.start) ||
-        a.range.end.localeCompare(b.range.end) ||
-        a.index - b.index,
-    );
-  for (const entry of scheduled) {
-    let lane = lanes.findIndex((lastEnd) => entry.range.start > lastEnd);
-    if (lane < 0) {
-      lane = lanes.length;
-      lanes.push(entry.range.end);
-    } else {
-      lanes[lane] = entry.range.end;
-    }
-    result.set(entry.item.id, lane);
+export function wbsRowHeight(row: TimelineRow): number {
+  return row.rowType === "theme" ? WBS_THEME_ROW_HEIGHT : WBS_ITEM_ROW_HEIGHT;
+}
+
+function rowTopOffsets(rows: TimelineRow[]): number[] {
+  const offsets: number[] = [];
+  let top = 0;
+  for (const row of rows) {
+    offsets.push(top);
+    top += wbsRowHeight(row);
   }
-  return result;
+  return offsets;
 }
 
-export function ganttSubLaneCount(items: Item[]): number {
-  const lanes = assignGanttSubLanes(items);
-  return Math.max(1, ...[...lanes.values()].map((lane) => lane + 1));
-}
-
-export function ganttRowHeight(items: Item[]): number {
-  return BASE_ROW_HEIGHT + Math.max(0, ganttSubLaneCount(items) - 1) * LANE_STEP;
-}
-
-function ganttBarCenterY(rowItems: Item[], itemId: string): number {
-  const lanes = assignGanttSubLanes(rowItems);
-  const lane = lanes.get(itemId) || 0;
-  if (rowItems.length <= 1) return BASE_ROW_HEIGHT / 2;
-  return LANE_TOP + lane * LANE_STEP + LANE_BAR_HEIGHT / 2;
-}
-
-export function GanttItemRow({
-  item,
-  laneItems,
+export function WbsGanttRow({
+  row,
   range,
   hint,
-  selectedItemId,
+  selectedTaskId,
   onOpen,
   onSelect,
   onMove,
@@ -112,54 +78,46 @@ export function GanttItemRow({
   onConnect,
   onCreateRange,
   themeColorKey,
-  resolveDropTarget,
   onCtrlClick,
 }: {
-  item: Item;
-  laneItems?: Item[];
+  row: RoadmapTaskRowData;
   range: GanttRange;
-  hint: (item: Item) => string;
-  selectedItemId?: string | null;
-  onOpen: (item: Item) => void;
-  onSelect?: (item: Item) => void;
-  onMove: (item: Item, delta: number, mode: DragMode, targetParent?: Item | null) => void;
+  hint: (row: RoadmapTaskRowData) => string;
+  selectedTaskId?: string | null;
+  onOpen: (row: RoadmapTaskRowData) => void;
+  onSelect?: (row: RoadmapTaskRowData) => void;
+  onMove: (row: RoadmapTaskRowData, delta: number, mode: DragMode) => void;
   connecting?: ConnectingState | null;
-  onConnect?: (item: Item) => void;
-  onCreateRange?: (parent: Item, startDate: string, endDate: string) => void;
+  onConnect?: (row: RoadmapTaskRowData) => void;
+  onCreateRange?: (row: RoadmapTaskRowData, startDate: string, endDate: string) => void;
   themeColorKey?: string;
-  resolveDropTarget?: (clientY: number) => Item | null | undefined;
-  onCtrlClick?: (item: Item) => void;
+  onCtrlClick?: (row: RoadmapTaskRowData) => void;
 }) {
   const rowRef = useRef<HTMLDivElement>(null);
-  // 状態判定の基準日（#318）。表示のたびにローカル日付で取る。
   const today = localDateIso(new Date());
-  const [drag, setDrag] = useState<{ itemId: string; mode: DragMode; dxPercent: number } | null>(
-    null,
-  );
+  const [drag, setDrag] = useState<{ mode: DragMode; dxPercent: number } | null>(null);
   const [rangeDraft, setRangeDraft] = useState<{
     startPercent: number;
     widthPercent: number;
   } | null>(null);
   const movedRef = useRef(false);
   const total = Math.max(1, daysBetween(range.start, range.end));
-  const bars = laneItems?.length ? laneItems : [item];
-  const lanes = assignGanttSubLanes(bars);
-  const laneCount = Math.max(1, ...[...lanes.values()].map((lane) => lane + 1));
-  const rowHeight = BASE_ROW_HEIGHT + Math.max(0, laneCount - 1) * LANE_STEP;
+  const isConnecting = Boolean(connecting);
+  const isMilestone = row.taskKind === "milestone";
+  const canDragBar = !isConnecting && (!row.isSummaryBar || Boolean(row.ownStart || row.ownEnd));
 
-  function beginDrag(event: React.PointerEvent, target: Item, mode: DragMode) {
+  function beginDrag(event: React.PointerEvent, mode: DragMode) {
+    if (!canDragBar) return;
     event.preventDefault();
     event.stopPropagation();
     const initialX = event.clientX;
-    const initialY = event.clientY;
     const trackWidth = rowRef.current?.clientWidth || 1;
     movedRef.current = false;
-    onSelect?.(target);
+    onSelect?.(row);
     const onPointerMove = (moveEvent: PointerEvent) => {
       const dxPercent = ((moveEvent.clientX - initialX) / trackWidth) * 100;
-      if (Math.abs(dxPercent) > 0.5 || Math.abs(moveEvent.clientY - initialY) > 6)
-        movedRef.current = true;
-      setDrag({ itemId: target.id, mode, dxPercent });
+      if (Math.abs(dxPercent) > 0.35) movedRef.current = true;
+      setDrag({ mode, dxPercent });
     };
     const cleanup = () => {
       removeEventListener("pointermove", onPointerMove);
@@ -171,11 +129,9 @@ export function GanttItemRow({
       cleanup();
       const delta = Math.round(((upEvent.clientX - initialX) / trackWidth) * total);
       if (!movedRef.current && !delta) return;
-      const targetParent = resolveDropTarget?.(upEvent.clientY);
-      if (delta || targetParent !== undefined) onMove(target, delta, mode, targetParent);
+      if (delta) onMove(row, delta, mode);
     };
     const onPointerCancel = () => {
-      // キャンセル時は確定せず、プレビューだけ戻す（既存データを壊さない）。
       cleanup();
       movedRef.current = false;
     };
@@ -186,16 +142,12 @@ export function GanttItemRow({
 
   function beginRangeCreate(event: React.PointerEvent<HTMLDivElement>) {
     if (!onCreateRange || isConnecting || event.target !== event.currentTarget) return;
+    if (row.displayStart || row.displayEnd) return;
     event.preventDefault();
     const initialX = event.clientX;
-    const trackWidth = rowRef.current?.clientWidth || 1;
-    const startPercent = Math.max(
-      0,
-      Math.min(
-        100,
-        ((initialX - event.currentTarget.getBoundingClientRect().left) / trackWidth) * 100,
-      ),
-    );
+    const rect = event.currentTarget.getBoundingClientRect();
+    const trackWidth = rect.width || 1;
+    const startPercent = Math.max(0, Math.min(100, ((initialX - rect.left) / trackWidth) * 100));
     setRangeDraft({ startPercent, widthPercent: Math.max(0.6, 100 / total) });
     const onPointerMove = (moveEvent: PointerEvent) => {
       const dxPercent = ((moveEvent.clientX - initialX) / trackWidth) * 100;
@@ -219,11 +171,9 @@ export function GanttItemRow({
         (Math.min(startPercent, startPercent + dxPercent) / 100) * total,
       );
       const endDays = Math.round((Math.max(startPercent, startPercent + dxPercent) / 100) * total);
-      onCreateRange(
-        item,
-        addDays(range.start, startDays),
-        addDays(range.start, Math.max(startDays, endDays)),
-      );
+      const startDate = addDays(range.start, startDays);
+      const endDate = isMilestone ? startDate : addDays(range.start, Math.max(startDays, endDays));
+      onCreateRange(row, startDate, endDate);
     };
     const onPointerCancel = () => cleanup();
     addEventListener("pointermove", onPointerMove);
@@ -231,32 +181,91 @@ export function GanttItemRow({
     addEventListener("pointercancel", onPointerCancel);
   }
 
-  const isConnecting = !!connecting;
-
-  function handleClick(target: Item, event?: React.MouseEvent) {
+  function handleClick(event?: React.MouseEvent) {
     if (movedRef.current) {
       movedRef.current = false;
       return;
     }
     if ((event?.ctrlKey || event?.metaKey) && onCtrlClick) {
-      onCtrlClick(target);
+      onCtrlClick(row);
       return;
     }
     if (isConnecting && onConnect) {
-      onSelect?.(target);
-      onConnect(target);
+      onSelect?.(row);
+      onConnect(row);
       return;
     }
-    onSelect?.(target);
-    onOpen(target);
+    onSelect?.(row);
+    onOpen(row);
   }
+
+  const clipped = clippedRange(row.displayStart, row.displayEnd, range);
+  const stateInput = roadmapRowStateInput(row);
+  const state = timelineItemState(stateInput, today);
+  const stateLabel = TIMELINE_ITEM_STATE_LABELS[state];
+  const scheduleKind = timelineItemScheduleKind(stateInput);
+  const scheduleLabel =
+    scheduleKind === "execution_window" ||
+    scheduleKind === "ongoing_period" ||
+    scheduleKind === "unspecified_range"
+      ? SCHEDULE_KIND_LABELS[scheduleKind]
+      : "";
+  const stateMark =
+    scheduleKind === "execution_window"
+      ? "◇"
+      : scheduleKind === "ongoing_period"
+        ? "→"
+        : TIMELINE_ITEM_STATE_MARKS[state];
+
+  const isSource = Boolean(connecting?.sourceId && connecting.sourceId === row.task.id);
+  const isSelected = selectedTaskId === row.task.id;
+
+  let displayLeft = 0;
+  let displayWidth = 0;
+  if (clipped) {
+    displayLeft = Math.max(
+      0,
+      Math.min(100, (daysBetween(range.start, clipped.start) / total) * 100),
+    );
+    displayWidth = Math.max(
+      isMilestone ? 0.6 : 1.2,
+      Math.min(100 - displayLeft, ((daysBetween(clipped.start, clipped.end) + 1) / total) * 100),
+    );
+    if (drag) {
+      if (drag.mode === "move") {
+        displayLeft = displayLeft + drag.dxPercent;
+      } else if (drag.mode === "start") {
+        displayLeft = displayLeft + drag.dxPercent;
+        displayWidth = Math.max(0.6, displayWidth - drag.dxPercent);
+      } else {
+        displayWidth = Math.max(0.6, displayWidth + drag.dxPercent);
+      }
+    }
+  }
+
+  const barClass = [
+    "gantt-item-bar",
+    `kind-${row.taskKind}`,
+    row.isSummaryBar ? "is-summary-bar" : "",
+    isMilestone ? "milestone" : "",
+    `is-state-${state}`,
+    scheduleLabel ? `is-range-${scheduleKind}` : "",
+    row.aiUnseen ? "is-ai-unseen" : "",
+    drag ? "is-dragging" : "",
+    isSelected ? "is-selected" : "",
+    isSource ? "is-connect-source" : "",
+    isConnecting && !isSource ? "is-connect-target" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return (
     <div
-      className={`gantt-item-row level-${itemLevel(item)}`}
+      className={`gantt-item-row wbs-gantt-row kind-${row.taskKind} ${isSelected ? "is-selected" : ""} ${row.aiUnseen ? "is-ai-unseen" : ""}`}
       ref={rowRef}
       onPointerDown={beginRangeCreate}
-      style={{ height: rowHeight }}
+      style={{ height: WBS_ITEM_ROW_HEIGHT }}
+      title={!clipped ? "ドラッグして日程を設定" : undefined}
     >
       {rangeDraft && (
         <span
@@ -264,114 +273,71 @@ export function GanttItemRow({
           style={{ left: `${rangeDraft.startPercent}%`, width: `${rangeDraft.widthPercent}%` }}
         />
       )}
-      {bars.map((barItem) => {
-        const level = itemLevel(barItem);
-        const clipped = clippedBarRange(barItem, range);
-        const start = clipped?.start || "";
-        const end = clipped?.end || start;
-        const left = start
-          ? Math.max(0, Math.min(100, (daysBetween(range.start, start) / total) * 100))
-          : 0;
-        const width = start
-          ? Math.max(
-              barItem.kind === "milestone" ? 0.8 : 1.4,
-              Math.min(100 - left, ((daysBetween(start, end || start) + 1) / total) * 100),
-            )
-          : 0;
-        let displayLeft = left;
-        let displayWidth = width;
-        if (drag?.itemId === barItem.id) {
-          if (drag.mode === "move") displayLeft = left + drag.dxPercent;
-          else if (drag.mode === "start") {
-            displayLeft = left + drag.dxPercent;
-            displayWidth = width - drag.dxPercent;
-          } else displayWidth = width + drag.dxPercent;
-          displayWidth = Math.max(0.6, displayWidth);
-        }
-        const isSource = !!connecting?.sourceId && connecting.sourceId === barItem.id;
-        const laneIndex = lanes.get(barItem.id) || 0;
-        // 状態はTheme色と別の体系（#318）。classと記号とtooltipへ同じ値を配る。
-        const state = timelineItemState(barItem, today);
-        const stateLabel = TIMELINE_ITEM_STATE_LABELS[state];
-        const scheduleKind = timelineItemScheduleKind(barItem);
-        const scheduleLabel =
-          scheduleKind === "execution_window" ||
-          scheduleKind === "ongoing_period" ||
-          scheduleKind === "unspecified_range"
-            ? SCHEDULE_KIND_LABELS[scheduleKind]
-            : "";
-        const stateMark =
-          scheduleKind === "execution_window"
-            ? "◇"
-            : scheduleKind === "ongoing_period"
-              ? "→"
-              : TIMELINE_ITEM_STATE_MARKS[state];
-        const barClass = [
-          `gantt-item-bar level-${level}`,
-          `is-state-${state}`,
-          scheduleLabel ? `is-range-${scheduleKind}` : "",
-          bars.length > 1 ? "in-lane" : "",
-          barItem.kind === "milestone" ? "milestone" : "",
-          drag?.itemId === barItem.id ? "is-dragging" : "",
-          selectedItemId === barItem.id ? "is-selected" : "",
-          isSource ? "is-connect-source" : "",
-          isConnecting && !isSource ? "is-connect-target" : "",
-        ]
-          .filter(Boolean)
-          .join(" ");
-        return hasPlannedSchedule(barItem) && start ? (
-          <button
-            className={barClass}
-            key={barItem.id}
-            data-state={state}
-            aria-label={`${barItem.title}（${stateLabel}）`}
-            style={
-              {
-                left: `${displayLeft}%`,
-                width: `${displayWidth}%`,
-                "--lane-index": laneIndex,
-                "--bar-color": themeColorKey ? `var(--color-${themeColorKey})` : undefined,
-              } as React.CSSProperties
-            }
-            onClick={(e) => handleClick(barItem, e)}
-            onPointerDown={isConnecting ? undefined : (event) => beginDrag(event, barItem, "move")}
-            title={
-              isConnecting
-                ? isSource
-                  ? `${barItem.title}（選択中）`
-                  : `${barItem.title} を後続にする`
-                : `${barItem.title}\n状態: ${stateLabel}${scheduleLabel ? `\n範囲: ${scheduleLabel}` : ""}\n${hint(barItem)}\nCtrl+クリックで依存を接続`
-            }
-          >
-            {barItem.kind !== "milestone" && !isConnecting && (
-              <span
-                className="resize-handle start"
-                onPointerDown={(event) => beginDrag(event, barItem, "start")}
-              />
-            )}
-            <span>
-              {barItem.kind === "milestone" ? (
-                "◆"
-              ) : (
-                <>
-                  {stateMark && (
-                    <span className="gantt-bar-state-mark" aria-hidden="true">
-                      {stateMark}
-                    </span>
-                  )}
-                  {barItem.title}
-                </>
-              )}
+      {clipped && (
+        <button
+          type="button"
+          className={barClass}
+          data-state={state}
+          data-task-kind={row.taskKind}
+          aria-label={`${row.task.title}（${stateLabel}）`}
+          style={
+            {
+              left: `${displayLeft}%`,
+              width: isMilestone ? undefined : `${displayWidth}%`,
+              "--bar-color": themeColorKey ? `var(--color-${themeColorKey})` : undefined,
+            } as React.CSSProperties
+          }
+          onClick={handleClick}
+          onPointerDown={canDragBar ? (event) => beginDrag(event, "move") : undefined}
+          title={
+            isConnecting
+              ? isSource
+                ? `${row.task.title}（接続元）`
+                : `${row.task.title} を後続にする`
+              : `${row.task.title}\n状態: ${stateLabel}${scheduleLabel ? `\n範囲: ${scheduleLabel}` : ""}\n${hint(row)}\nCtrl+クリックで依存を接続`
+          }
+        >
+          {!isMilestone && !row.isSummaryBar && canDragBar && (
+            <span
+              className="resize-handle start"
+              onPointerDown={(event) => beginDrag(event, "start")}
+            />
+          )}
+          {isMilestone ? (
+            <span className="gantt-milestone-pin">
+              <span className="gantt-milestone-diamond" aria-hidden="true">
+                ◆
+              </span>
+              <span className="gantt-bar-state-mark" aria-hidden="true">
+                {stateMark}
+              </span>
+              <span className="gantt-milestone-label">{row.task.title}</span>
             </span>
-            {barItem.kind !== "milestone" && !isConnecting && (
-              <span
-                className="resize-handle end"
-                onPointerDown={(event) => beginDrag(event, barItem, "end")}
-              />
-            )}
-          </button>
-        ) : null;
-      })}
+          ) : row.isSummaryBar ? (
+            <span className="gantt-summary-inner">
+              <span className="gantt-summary-bracket start" aria-hidden="true" />
+              <span className="gantt-bar-state-mark" aria-hidden="true">
+                {stateMark}
+              </span>
+              <span className="gantt-summary-title">{row.task.title}</span>
+              <span className="gantt-summary-bracket end" aria-hidden="true" />
+            </span>
+          ) : (
+            <span className="gantt-bar-label">
+              <span className="gantt-bar-state-mark" aria-hidden="true">
+                {stateMark}
+              </span>
+              {row.task.title}
+            </span>
+          )}
+          {!isMilestone && !row.isSummaryBar && canDragBar && (
+            <span
+              className="resize-handle end"
+              onPointerDown={(event) => beginDrag(event, "end")}
+            />
+          )}
+        </button>
+      )}
     </div>
   );
 }
@@ -401,51 +367,39 @@ export function TimeAxis({
   );
 }
 
-type GanttTimeMark = {
+interface TimeMark {
   date: string;
-  label: string;
   left: number;
-  kind: "day" | "week" | "month" | "quarter";
-};
-
-function markLeft(start: string, end: string, date: string): number {
-  const total = Math.max(1, daysBetween(start, end));
-  return Math.max(0, Math.min(100, (daysBetween(start, date) / total) * 100));
+  kind: "day" | "month" | "quarter";
+  label: string;
 }
 
 function pushMark(
-  marks: GanttTimeMark[],
+  marks: TimeMark[],
   start: string,
   end: string,
   date: string,
-  kind: GanttTimeMark["kind"],
+  kind: TimeMark["kind"],
   label: string,
 ) {
+  const total = Math.max(1, daysBetween(start, end));
   if (date < start || date > end) return;
-  marks.push({ date, kind, label, left: markLeft(start, end, date) });
+  marks.push({ date, left: (daysBetween(start, date) / total) * 100, kind, label });
 }
 
-function ganttTimeMarks(start: string, end: string, dayWidth: number): GanttTimeMark[] {
-  const marks: GanttTimeMark[] = [];
+export function ganttTimeMarks(start: string, end: string, dayWidth: number): TimeMark[] {
+  const marks: TimeMark[] = [];
   const endDate = new Date(`${end}T00:00:00`);
-  if (dayWidth >= 16) {
-    const step = dayWidth >= 56 ? 1 : dayWidth >= 36 ? 7 : 14;
+  if (dayWidth >= 14) {
+    const step = dayWidth >= 32 ? 1 : dayWidth >= 20 ? 2 : 7;
     const cursor = new Date(`${start}T00:00:00`);
-    if (step > 1) {
-      const dow = cursor.getDay();
-      cursor.setTime(cursor.getTime() + ((dow === 0 ? 1 : 8 - dow) % 7) * DAY);
-    }
-    while (cursor <= endDate && marks.length < 500) {
+    while (cursor <= endDate && marks.length < 400) {
       const date = localDateIso(cursor);
-      const isMonth = cursor.getDate() === 1;
-      const kind = isMonth
-        ? cursor.getMonth() % 3 === 0
-          ? "quarter"
-          : "month"
-        : step === 1
-          ? "day"
-          : "week";
-      const label = isMonth ? date.slice(0, 7) : date.slice(5);
+      const kind = cursor.getDate() === 1 ? "month" : "day";
+      const label =
+        cursor.getDate() === 1
+          ? `${cursor.getFullYear()}/${cursor.getMonth() + 1}`
+          : `${cursor.getMonth() + 1}/${cursor.getDate()}`;
       pushMark(marks, start, end, date, kind, label);
       cursor.setTime(cursor.getTime() + step * DAY);
     }
@@ -479,169 +433,6 @@ export function ganttGridBackground(start: string, end: string, dayWidth: number
     .join(", ");
 }
 
-function milestoneDate(item: Item): string {
-  return String(item.planned_end || item.due_date || item.planned_start || "");
-}
-
-function milestoneLabel(item: Item, dayWidth: number): string {
-  if (dayWidth < 6) return item.title.length > 10 ? `${item.title.slice(0, 10)}...` : item.title;
-  return item.title;
-}
-
-export function MilestoneLane({
-  milestones,
-  range,
-  dayWidth,
-  hint,
-  onOpen,
-  onMove,
-  onCreateMilestone,
-  themeColorKey,
-}: {
-  milestones: Item[];
-  range: GanttRange;
-  dayWidth: number;
-  hint: (item: Item) => string;
-  onOpen: (item: Item) => void;
-  onMove?: (item: Item, delta: number) => void;
-  onCreateMilestone?: (date: string) => void;
-  themeColorKey?: string;
-}) {
-  const laneRef = useRef<HTMLDivElement>(null);
-  const [drag, setDrag] = useState<{ itemId: string; dxPercent: number } | null>(null);
-  const movedRef = useRef(false);
-  const total = Math.max(1, daysBetween(range.start, range.end));
-
-  function dateFromClientX(clientX: number): string | null {
-    const rect = laneRef.current?.getBoundingClientRect();
-    if (!rect) return null;
-    const offset = Math.max(
-      0,
-      Math.min(total, Math.round(((clientX - rect.left) / Math.max(1, rect.width)) * total)),
-    );
-    return addDays(range.start, offset);
-  }
-
-  function createMilestoneAt(event: React.PointerEvent<HTMLDivElement>) {
-    if (!onCreateMilestone || event.target !== event.currentTarget) return;
-    const date = dateFromClientX(event.clientX);
-    if (date && date >= range.start && date <= range.end) onCreateMilestone(date);
-  }
-
-  function beginDrag(event: React.PointerEvent, target: Item) {
-    if (!onMove) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const initialX = event.clientX;
-    const trackWidth = laneRef.current?.clientWidth || 1;
-    movedRef.current = false;
-    const onPointerMove = (moveEvent: PointerEvent) => {
-      const dxPercent = ((moveEvent.clientX - initialX) / trackWidth) * 100;
-      if (Math.abs(dxPercent) > 0.5) movedRef.current = true;
-      setDrag({ itemId: target.id, dxPercent });
-    };
-    const cleanup = () => {
-      removeEventListener("pointermove", onPointerMove);
-      removeEventListener("pointerup", onPointerUp);
-      removeEventListener("pointercancel", onPointerCancel);
-      setDrag(null);
-    };
-    const onPointerUp = (upEvent: PointerEvent) => {
-      cleanup();
-      const delta = Math.round(((upEvent.clientX - initialX) / trackWidth) * total);
-      if (delta) onMove(target, delta);
-    };
-    const onPointerCancel = () => {
-      cleanup();
-      movedRef.current = false;
-    };
-    addEventListener("pointermove", onPointerMove);
-    addEventListener("pointerup", onPointerUp);
-    addEventListener("pointercancel", onPointerCancel);
-  }
-
-  const byMonth = new Map<string, Item[]>();
-  for (const milestone of milestones) {
-    const date = milestoneDate(milestone);
-    if (!date) continue;
-    const key = date.slice(0, 7);
-    byMonth.set(key, [...(byMonth.get(key) || []), milestone]);
-  }
-  const marks = [...byMonth.entries()].flatMap(([month, entries]) => {
-    if (entries.length >= 3) return [{ id: month, items: entries, date: `${month}-15` }];
-    return entries.map((item) => ({ id: item.id, items: [item], date: milestoneDate(item) }));
-  });
-
-  return (
-    <div
-      className="gantt-milestone-lane"
-      ref={laneRef}
-      onPointerUp={createMilestoneAt}
-      title="空白をクリックしてマイルストーンを追加"
-    >
-      {marks.map((mark) => {
-        if (mark.date < range.start || mark.date > range.end) return null;
-        const baseLeft = Math.max(
-          0,
-          Math.min(100, (daysBetween(range.start, mark.date) / total) * 100),
-        );
-        const first = mark.items[0];
-        const clustered = mark.items.length > 1;
-        const isDragging = !clustered && drag?.itemId === first.id;
-        const displayLeft = isDragging ? baseLeft + drag!.dxPercent : baseLeft;
-        const title = clustered
-          ? mark.items.map((item) => `${milestoneDate(item)} ${item.title}`).join("\n")
-          : hint(first);
-        return (
-          <button
-            className={`milestone-lane-mark ${clustered ? "is-cluster" : ""} ${isDragging ? "is-dragging" : ""}`}
-            key={mark.id}
-            style={
-              {
-                left: `${displayLeft}%`,
-                "--bar-color": themeColorKey ? `var(--color-${themeColorKey})` : undefined,
-              } as React.CSSProperties
-            }
-            onClick={() => {
-              if (!movedRef.current) onOpen(first);
-              movedRef.current = false;
-            }}
-            onPointerDown={
-              clustered ? (event) => event.stopPropagation() : (event) => beginDrag(event, first)
-            }
-            title={title}
-          >
-            <span>{clustered ? `◆${mark.items.length}` : "◆"}</span>
-            <small>{clustered ? mark.id : milestoneLabel(first, dayWidth)}</small>
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
-type ItemRow = Extract<TimelineRow, { rowType: "item" }>;
-
-function rowItems(row: TimelineRow): Item[] {
-  if (row.rowType !== "item") return [];
-  return row.laneItems.length ? row.laneItems : [row.item];
-}
-
-function timelineRowHeight(row: TimelineRow): number {
-  if (row.rowType === "item") return ganttRowHeight(rowItems(row));
-  return BASE_ROW_HEIGHT;
-}
-
-function rowTopOffsets(rows: TimelineRow[]): number[] {
-  const offsets: number[] = [];
-  let top = 0;
-  for (const row of rows) {
-    offsets.push(top);
-    top += timelineRowHeight(row);
-  }
-  return offsets;
-}
-
 export function DependencyOverlay({
   dependencies,
   rows,
@@ -649,7 +440,7 @@ export function DependencyOverlay({
   selected,
   onSelect,
 }: {
-  dependencies: Dependency[];
+  dependencies: TaskDependency[];
   rows: TimelineRow[];
   range: GanttRange;
   selected?: SelectedDependency | null;
@@ -657,38 +448,33 @@ export function DependencyOverlay({
 }) {
   const total = Math.max(1, daysBetween(range.start, range.end));
   const rowTops = rowTopOffsets(rows);
-  const rowIndexOf = (id?: string) =>
-    rows.findIndex(
-      (row) =>
-        row.rowType === "item" &&
-        (row.item.id === id || row.laneItems.some((item) => item.id === id)),
-    );
+  const indexByTaskId = new Map<string, number>();
+  rows.forEach((entry, index) => {
+    if (entry.rowType === "item") indexByTaskId.set(entry.row.task.id, index);
+  });
+
   const lines = dependencies.flatMap((dependency) => {
-    const sourceItemId = str(dependency.source_item_id);
-    const targetItemId = str(dependency.target_item_id);
-    const sourceIndex = rowIndexOf(sourceItemId);
-    const targetIndex = rowIndexOf(targetItemId);
-    if (sourceIndex < 0 || targetIndex < 0) return [];
-    const sourceRow = rows[sourceIndex] as ItemRow;
-    const targetRow = rows[targetIndex] as ItemRow;
-    const source =
-      sourceRow.item.id === sourceItemId
-        ? sourceRow.item
-        : sourceRow.laneItems.find((item) => item.id === sourceItemId) || sourceRow.item;
-    const target =
-      targetRow.item.id === targetItemId
-        ? targetRow.item
-        : targetRow.laneItems.find((item) => item.id === targetItemId) || targetRow.item;
-    const sourceDate = source.planned_end;
-    const targetDate = target.planned_start || target.planned_end;
+    // Finish-to-Start: depends_on_task_id（先行）の終了 → task_id（後続）の開始
+    const sourceIndex = indexByTaskId.get(dependency.depends_on_task_id);
+    const targetIndex = indexByTaskId.get(dependency.task_id);
+    if (sourceIndex === undefined || targetIndex === undefined) return [];
+    const sourceEntry = rows[sourceIndex];
+    const targetEntry = rows[targetIndex];
+    if (sourceEntry.rowType !== "item" || targetEntry.rowType !== "item") return [];
+
+    const source = sourceEntry.row;
+    const target = targetEntry.row;
+    const sourceDate = source.displayEnd || source.displayStart;
+    const targetDate = target.displayStart || target.displayEnd;
     if (!sourceDate || !targetDate) return [];
     if (
       sourceDate < range.start ||
       sourceDate > range.end ||
       targetDate < range.start ||
       targetDate > range.end
-    )
+    ) {
       return [];
+    }
     const sourceX = Math.max(
       0,
       Math.min(100, ((daysBetween(range.start, sourceDate) + 1) / total) * 100),
@@ -697,16 +483,15 @@ export function DependencyOverlay({
       0,
       Math.min(100, (daysBetween(range.start, targetDate) / total) * 100),
     );
-    const sourceY = rowTops[sourceIndex] + ganttBarCenterY(rowItems(sourceRow), source.id);
-    const targetY = rowTops[targetIndex] + ganttBarCenterY(rowItems(targetRow), target.id);
+    const sourceY = rowTops[sourceIndex] + WBS_ITEM_ROW_HEIGHT / 2;
+    const targetY = rowTops[targetIndex] + WBS_ITEM_ROW_HEIGHT / 2;
     const dayPercent = 100 / total;
-    const laneClearance = Math.min(4, Math.max(dayPercent * 2, 0.9));
+    const laneClearance = Math.min(3.5, Math.max(dayPercent * 1.5, 0.7));
     const hasForwardSpace = targetX - sourceX >= laneClearance * 2;
-    // 依存線は「出発点の右 → 専用の縦レーン → 到着点」の直交経路に統一する。
-    // 逆向き・重なりは右側の空きレーンを通すため、バーを斜めに横切らない。
     const bendX = hasForwardSpace
       ? sourceX + (targetX - sourceX) / 2
       : Math.min(99.4, Math.max(sourceX, targetX) + laneClearance);
+
     return [
       {
         id: dependency.id,
@@ -715,14 +500,16 @@ export function DependencyOverlay({
         targetX,
         targetY,
         bendX,
-        sourceTitle: source.title,
-        targetTitle: target.title,
+        sourceTitle: source.task.title,
+        targetTitle: target.task.title,
         dependency,
       },
     ];
   });
+
   if (!lines.length) return null;
-  const height = rows.reduce((sum, row) => sum + timelineRowHeight(row), 0);
+  const height = rows.reduce((sum, row) => sum + wbsRowHeight(row), 0);
+
   return (
     <svg
       className="dependency-overlay"
@@ -798,34 +585,30 @@ export function LightningOverlay({
 }) {
   const totalDays = Math.max(1, daysBetween(range.start, range.end));
   const todayX = (daysBetween(range.start, today) / totalDays) * 100;
-  const points = rows.flatMap((row, index) => {
-    if (row.rowType !== "item") return [];
-    const item = row.laneItems[0] || row.item;
-    const start = item.planned_start || item.planned_end;
-    const end = item.planned_end || start;
-    if (!start || !end || !hasPlannedSchedule(item)) return [];
+  const rowTops = rowTopOffsets(rows);
+  const points = rows.flatMap((entry, index) => {
+    if (entry.rowType !== "item") return [];
+    const row = entry.row;
+    const start = row.displayStart;
+    const end = row.displayEnd;
+    if (!start || !end) return [];
     if (end < range.start || start > range.end) return [];
     const duration = Math.max(1, daysBetween(start, end) + 1);
     const elapsed = Math.max(0, Math.min(duration, daysBetween(start, today) + 1));
     const plannedProgress = elapsed / duration;
-    // 実績が未入力の進行中計画は、今日時点では予定どおりとして描く。
-    // 終了予定を越えた未完了項目だけは status 由来の遅れを明示する。
-    const isOnSchedule = timelineItemState(item, today) === "ongoing";
+    const isOnSchedule = timelineItemState(roadmapRowStateInput(row), today) === "ongoing";
     const actualProgress =
-      isInProgressStatus(item.status) || isOnSchedule
+      isInProgressStatus(row.task.state) || isOnSchedule
         ? plannedProgress
-        : statusProgress(item.status);
+        : statusProgress(row.task.state);
     const varianceDays = (actualProgress - plannedProgress) * duration;
     const x = Math.max(0, Math.min(100, todayX + (varianceDays / totalDays) * 100));
-    const top = rows.slice(0, index).reduce((sum, entry) => sum + timelineRowHeight(entry), 0);
-    return [
-      { x, y: BASE_ROW_HEIGHT + top + ganttBarCenterY(rowItems(row), item.id), varianceDays },
-    ];
+    return [{ x, y: WBS_THEME_ROW_HEIGHT + rowTops[index] + WBS_ITEM_ROW_HEIGHT / 2 }];
   });
   if (!points.length) return null;
   const height = Math.max(
     88,
-    rows.reduce((sum, row) => sum + timelineRowHeight(row), BASE_ROW_HEIGHT),
+    rows.reduce((sum, row) => sum + wbsRowHeight(row), WBS_THEME_ROW_HEIGHT),
   );
   const path = points.map((point, index) => `${index ? "L" : "M"} ${point.x} ${point.y}`).join(" ");
   return (

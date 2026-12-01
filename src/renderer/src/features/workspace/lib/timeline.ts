@@ -1,19 +1,66 @@
-import type { Item, Theme } from "../types";
+import type { Theme } from "../types";
 import { getScheduleKind, type ScheduleKind } from "../domain-model/scheduleSemantics";
-import type { Schedule, ScheduleRangeSemantics } from "../domain-model/types";
-import { itemLevel } from "./domain";
+import type {
+  Schedule,
+  ScheduleRangeSemantics,
+  Task,
+  TaskDependency,
+  TaskKind,
+} from "../domain-model/types";
 import { addDays, daysBetween, localDateIso } from "./format";
+
+export interface RoadmapTaskRowData {
+  task: Task;
+  schedule: Schedule | null;
+  taskKind: TaskKind;
+  depth: number;
+  hasChildren: boolean;
+  childCount: number;
+  isExpanded: boolean;
+  /** 自身に設定された日程 */
+  ownStart: string | null;
+  ownEnd: string | null;
+  /** 子孫を含む包絡日程（親フェーズのサマリーバー用） */
+  summaryStart: string | null;
+  summaryEnd: string | null;
+  /** ガント上で実際に描画する範囲（子孫あり period は包絡範囲、それ以外は自身の日程） */
+  displayStart: string | null;
+  displayEnd: string | null;
+  /** 子孫由来のサマリーバーとして描くか */
+  isSummaryBar: boolean;
+  /** 所属テーマID */
+  themeId: string | null;
+  /** AIバッチID・未確認状態 */
+  aiBatchId: string | null;
+  aiUnseen: boolean;
+}
 
 export type TimelineRow =
   | {
       rowType: "theme";
       groupKey: string;
       theme: Theme | null;
-      initiativeCount: number;
-      planCount: number;
+      periodCount: number;
+      milestoneCount: number;
+      taskCount: number;
+      unseenAiCount: number;
+      summaryStart: string | null;
+      summaryEnd: string | null;
     }
-  | { rowType: "milestones"; groupKey: string; theme: Theme | null; milestones: Item[] }
-  | { rowType: "item"; item: Item; depth: number; laneItems: Item[] };
+  | {
+      rowType: "item";
+      row: RoadmapTaskRowData;
+    };
+
+export interface UnseenAiRoadmapBatch {
+  commandId: string;
+  caller: string;
+  receivedAt: string;
+  reason: string;
+  count: number;
+  themeIds: string[];
+  taskIds: string[];
+}
 
 export interface GanttRange {
   start: string;
@@ -54,27 +101,6 @@ export function ganttRange(scale: string, today: string): GanttRange {
   };
 }
 
-interface BuildRowsArgs {
-  items: Item[];
-  themes: Theme[];
-  collapsedThemes: string[];
-  scale?: string;
-}
-
-export function dataRange(items: Item[], today: string, paddingDays = 90): GanttRange {
-  let min = today;
-  let max = today;
-  for (const item of items) {
-    for (const d of [item.planned_start, item.planned_end, item.due_date]) {
-      if (d && d < min) min = d;
-      if (d && d > max) max = d;
-    }
-  }
-  const span = daysBetween(min, max);
-  const extra = Math.max(paddingDays, Math.floor((180 - span) / 2));
-  return { start: addDays(min, -extra), end: addDays(max, extra) };
-}
-
 export function scaleFromDayWidth(dayWidth: number): string {
   if (dayWidth >= 36) return "week";
   if (dayWidth >= 16) return "month";
@@ -107,7 +133,7 @@ export function timelineItemScheduleKind(item: TimelineStateInput): ScheduleKind
   const end = item.planned_end || null;
   const schedule: Schedule = {
     id: `timeline-schedule:${item.planned_start || "none"}:${item.planned_end || "none"}`,
-    owner_type: "plan_node",
+    owner_type: "task",
     owner_id: "timeline-item",
     start_date: start,
     end_date: end,
@@ -142,6 +168,15 @@ export function timelineItemState(item: TimelineStateInput, today: string): Time
   return "planned";
 }
 
+export function roadmapRowStateInput(row: RoadmapTaskRowData): TimelineStateInput {
+  return {
+    status: row.task.state,
+    planned_start: row.displayStart,
+    planned_end: row.displayEnd,
+    range_semantics: row.schedule?.range_semantics ?? null,
+  };
+}
+
 export const ZOOM_PRESETS = [
   { id: "year", label: "年間", dayWidth: 2 },
   { id: "half", label: "半年", dayWidth: 4 },
@@ -153,100 +188,338 @@ export const ZOOM_PRESETS = [
 export const MIN_DAY_WIDTH = 1;
 export const MAX_DAY_WIDTH = 80;
 
-const SCALE_ORDER = ["year", "half", "quarter", "month", "week"];
-
-function dateOf(item: Item): string {
-  return String(item.planned_end || item.due_date || item.planned_start || "");
+export function normalizeTaskKind(value: unknown): TaskKind {
+  return value === "period" || value === "milestone" ? value : "task";
 }
 
-function visibilityRank(value?: unknown): number {
-  const index = SCALE_ORDER.indexOf(String(value || "year"));
-  return index >= 0 ? index : 0;
+function aiCreationInfo(task: Task): {
+  commandId: string;
+  caller: string;
+  receivedAt: string;
+  reason: string;
+} | null {
+  const origin =
+    task.ai_creation && typeof task.ai_creation === "object"
+      ? (task.ai_creation as Record<string, unknown>)
+      : null;
+  if (origin?.schema !== "tasken-ai-creation/v1") return null;
+  const commandId = typeof origin.command_id === "string" ? origin.command_id.trim() : "";
+  if (!commandId) return null;
+  return {
+    commandId,
+    caller: typeof origin.caller === "string" ? origin.caller : "AI",
+    receivedAt: typeof origin.received_at === "string" ? origin.received_at : "",
+    reason: typeof origin.reason === "string" ? origin.reason : "",
+  };
 }
 
-function scaleRank(scale?: string): number {
-  const index = SCALE_ORDER.indexOf(String(scale || "quarter"));
-  return index >= 0 ? index : 2;
-}
-
-function isVisibleAtScale(item: Item, scale?: string): boolean {
-  const level = String(item.visibility_level || "");
-  if (level) return visibilityRank(level) <= scaleRank(scale);
-  const importance = String(item.importance || "");
-  if (scale === "year") return importance ? importance === "major" : true;
-  if (scale === "half" || scale === "quarter") return importance !== "minor";
-  return true;
-}
-
-// テーマ別レーンで行を組み立てる。親を持たない計画Itemは左表の「実施事項」、
-// その子Itemは同じタイムライン行に並ぶ「計画」として扱う。
-export function buildTimelineRows({
-  items,
-  themes,
-  collapsedThemes,
-  scale,
-}: BuildRowsArgs): TimelineRow[] {
-  const themeIds = new Set(themes.map((theme) => theme.id));
-  const byTheme = new Map<string | null, Item[]>();
-  for (const item of items) {
-    const key = item.theme_id && themeIds.has(item.theme_id) ? item.theme_id : null;
-    byTheme.set(key, [...(byTheme.get(key) || []), item]);
+function minDate(values: Array<string | null | undefined>): string | null {
+  let result: string | null = null;
+  for (const value of values) {
+    if (!value) continue;
+    if (!result || value < result) result = value;
   }
+  return result;
+}
+
+function maxDate(values: Array<string | null | undefined>): string | null {
+  let result: string | null = null;
+  for (const value of values) {
+    if (!value) continue;
+    if (!result || value > result) result = value;
+  }
+  return result;
+}
+
+function compareTasks(left: Task, right: Task, scheduleMap: Map<string, Schedule>): number {
+  const leftOrder = typeof left.sort_order === "number" ? left.sort_order : Number.MAX_SAFE_INTEGER;
+  const rightOrder =
+    typeof right.sort_order === "number" ? right.sort_order : Number.MAX_SAFE_INTEGER;
+  if (leftOrder !== rightOrder) return leftOrder - rightOrder;
+  const leftSchedule = scheduleMap.get(left.id);
+  const rightSchedule = scheduleMap.get(right.id);
+  const leftDate = leftSchedule?.start_date || leftSchedule?.end_date || "9999-12-31";
+  const rightDate = rightSchedule?.start_date || rightSchedule?.end_date || "9999-12-31";
+  if (leftDate !== rightDate) return leftDate.localeCompare(rightDate);
+  return (
+    (left.title || "").localeCompare(right.title || "", "ja") || left.id.localeCompare(right.id)
+  );
+}
+
+export interface BuildWbsRowsArgs {
+  tasks: Task[];
+  schedules: Schedule[];
+  dependencies: TaskDependency[];
+  themes: Theme[];
+  themeFilter?: string;
+  showCompleted: boolean;
+  showUnscheduledTasks?: boolean;
+  collapsedThemes: string[];
+  collapsedNodes: string[];
+}
+
+export function buildTaskScheduleMap(schedules: Schedule[]): Map<string, Schedule> {
+  const map = new Map<string, Schedule>();
+  for (const schedule of schedules) {
+    if (schedule.owner_type !== "task") continue;
+    if (!map.has(schedule.owner_id)) map.set(schedule.owner_id, schedule);
+  }
+  return map;
+}
+
+/**
+ * 1行＝1項目の WBS ツリー×ガント行を組み立てる（#883）。
+ * テーマ ＞ フェーズ（period）＞ 子フェーズ / タスク（task）/ マイルストーン（milestone）
+ * の階層を保ち、親フェーズには子孫日程を包むサマリー期間を自動計算する。
+ */
+export function buildWbsTimelineRows({
+  tasks,
+  schedules,
+  dependencies,
+  themes,
+  themeFilter = "all",
+  showCompleted,
+  showUnscheduledTasks = false,
+  collapsedThemes,
+  collapsedNodes,
+}: BuildWbsRowsArgs): TimelineRow[] {
+  const scheduleMap = buildTaskScheduleMap(schedules);
+  const taskById = new Map<string, Task>();
+  for (const task of tasks) taskById.set(task.id, task);
+
+  const depParticipants = new Set<string>();
+  for (const dep of dependencies) {
+    if (dep.task_id) depParticipants.add(dep.task_id);
+    if (dep.depends_on_task_id) depParticipants.add(dep.depends_on_task_id);
+  }
+
+  const belongsToRoadmapTree = (taskId: string): boolean => {
+    const visited = new Set<string>();
+    let current: string | null = taskId;
+    while (current && !visited.has(current)) {
+      visited.add(current);
+      const task = taskById.get(current);
+      if (!task) return false;
+      const kind = normalizeTaskKind(task.task_kind);
+      if (kind === "period" || kind === "milestone") return true;
+      current = task.parent_task_id || null;
+    }
+    return false;
+  };
+
+  // 表示対象の Task を抽出
+  const eligibleTasks = tasks.filter((task) => {
+    if (!showCompleted && (task.state === "done" || task.state === "cancelled")) return false;
+    if (themeFilter && themeFilter !== "all") {
+      if ((task.project_id || "__none") !== themeFilter) return false;
+    }
+    const kind = normalizeTaskKind(task.task_kind);
+    if (kind === "period" || kind === "milestone") return true;
+    const schedule = scheduleMap.get(task.id);
+    const hasSchedule = Boolean(schedule && (schedule.start_date || schedule.end_date));
+    return (
+      showUnscheduledTasks ||
+      hasSchedule ||
+      depParticipants.has(task.id) ||
+      belongsToRoadmapTree(task.id)
+    );
+  });
+
+  const activeThemes = themes.filter((theme) =>
+    themeFilter && themeFilter !== "all" ? theme.id === themeFilter : true,
+  );
+  const themeIds = new Set(activeThemes.map((theme) => theme.id));
+  const byTheme = new Map<string | null, Task[]>();
+  for (const task of eligibleTasks) {
+    const key = task.project_id && themeIds.has(task.project_id) ? task.project_id : null;
+    const bucket = byTheme.get(key);
+    if (bucket) bucket.push(task);
+    else byTheme.set(key, [task]);
+  }
+
+  const collapsedThemeSet = new Set(collapsedThemes);
+  const collapsedNodeSet = new Set(collapsedNodes);
   const rows: TimelineRow[] = [];
-  const order: (string | null)[] = [...themes.map((theme) => theme.id), null];
-  for (const themeId of order) {
+  const themeOrder: Array<string | null> = [...activeThemes.map((theme) => theme.id), null];
+
+  for (const themeId of themeOrder) {
     const pool = byTheme.get(themeId) || [];
     if (!pool.length && themeId === null) continue;
+    if (themeFilter !== "all" && themeId === null && themeFilter !== "__none") continue;
+
     const groupKey = themeId || "__none";
-    const milestones = pool
-      .filter(
-        (item) =>
-          item.kind === "milestone" &&
-          String(item.display_lane || "theme_lane") !== "item_endpoint" &&
-          isVisibleAtScale(item, scale),
-      )
-      .sort(
-        (a, b) => dateOf(a).localeCompare(dateOf(b)) || (a.sort_order || 0) - (b.sort_order || 0),
-      );
-    const allPlans = pool
-      .filter((item) => item.kind !== "milestone" && itemLevel(item) === "plan")
-      .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
-    const planIds = new Set(allPlans.map((item) => item.id));
-    const initiatives = allPlans.filter(
-      (item) => !item.parent_item_id || !planIds.has(item.parent_item_id),
-    );
-    const planCount = allPlans.length - initiatives.length;
+    const poolIds = new Set(pool.map((task) => task.id));
+    const childrenByParent = new Map<string | null, Task[]>();
+    for (const task of pool) {
+      const parentKey =
+        task.parent_task_id && task.parent_task_id !== task.id && poolIds.has(task.parent_task_id)
+          ? task.parent_task_id
+          : null;
+      const list = childrenByParent.get(parentKey);
+      if (list) list.push(task);
+      else childrenByParent.set(parentKey, [task]);
+    }
+    for (const list of childrenByParent.values()) {
+      list.sort((a, b) => compareTasks(a, b, scheduleMap));
+    }
+
+    // テーマ内の全ノードについて子孫を含む包絡期間を事前計算
+    const subtreeSpans = new Map<
+      string,
+      { start: string | null; end: string | null; descendantCount: number }
+    >();
+    const visiting = new Set<string>();
+    const computeSubtree = (
+      task: Task,
+    ): { start: string | null; end: string | null; descendantCount: number } => {
+      const cached = subtreeSpans.get(task.id);
+      if (cached) return cached;
+      if (visiting.has(task.id)) return { start: null, end: null, descendantCount: 0 };
+      visiting.add(task.id);
+      const schedule = scheduleMap.get(task.id) || null;
+      const ownStart = schedule?.start_date || schedule?.end_date || null;
+      const ownEnd = schedule?.end_date || schedule?.start_date || null;
+      const children = childrenByParent.get(task.id) || [];
+      const childSpans = children.map(computeSubtree);
+      const result = {
+        start: minDate([ownStart, ...childSpans.map((span) => span.start)]),
+        end: maxDate([ownEnd, ...childSpans.map((span) => span.end)]),
+        descendantCount:
+          children.length + childSpans.reduce((sum, s) => sum + s.descendantCount, 0),
+      };
+      visiting.delete(task.id);
+      subtreeSpans.set(task.id, result);
+      return result;
+    };
+
+    const roots = childrenByParent.get(null) || [];
+    for (const root of roots) computeSubtree(root);
+
+    let periodCount = 0;
+    let milestoneCount = 0;
+    let taskCount = 0;
+    let unseenAiCount = 0;
+    for (const task of pool) {
+      const kind = normalizeTaskKind(task.task_kind);
+      if (kind === "period") periodCount += 1;
+      else if (kind === "milestone") milestoneCount += 1;
+      else taskCount += 1;
+      const ai = aiCreationInfo(task);
+      if (ai && !task.ai_seen_at) unseenAiCount += 1;
+    }
+
+    const themeSummaryStart = minDate(roots.map((root) => subtreeSpans.get(root.id)?.start));
+    const themeSummaryEnd = maxDate(roots.map((root) => subtreeSpans.get(root.id)?.end));
+
     rows.push({
       rowType: "theme",
       groupKey,
-      theme: themes.find((theme) => theme.id === themeId) || null,
-      initiativeCount: initiatives.length,
-      planCount,
+      theme: activeThemes.find((theme) => theme.id === themeId) || null,
+      periodCount,
+      milestoneCount,
+      taskCount,
+      unseenAiCount,
+      summaryStart: themeSummaryStart,
+      summaryEnd: themeSummaryEnd,
     });
-    if (collapsedThemes.includes(groupKey)) continue;
-    rows.push({
-      rowType: "milestones",
-      groupKey,
-      theme: themes.find((theme) => theme.id === themeId) || null,
-      milestones,
-    });
-    const childPlans = allPlans
-      .filter((item) => item.parent_item_id && planIds.has(item.parent_item_id))
-      .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
-    const children = new Map<string, Item[]>();
-    for (const item of childPlans) {
-      const parent = String(item.parent_item_id);
-      children.set(parent, [...(children.get(parent) || []), item]);
-    }
-    for (const plan of initiatives) {
-      const laneItems = children.get(plan.id) || [];
+
+    if (collapsedThemeSet.has(groupKey)) continue;
+
+    const emitted = new Set<string>();
+    const emitSubtree = (task: Task, depth: number) => {
+      if (emitted.has(task.id)) return;
+      emitted.add(task.id);
+      const schedule = scheduleMap.get(task.id) || null;
+      const taskKind = normalizeTaskKind(task.task_kind);
+      const children = childrenByParent.get(task.id) || [];
+      const hasChildren = children.length > 0;
+      const isExpanded = !collapsedNodeSet.has(task.id);
+      const ownStart = schedule?.start_date || schedule?.end_date || null;
+      const ownEnd = schedule?.end_date || schedule?.start_date || null;
+      const span = subtreeSpans.get(task.id) || {
+        start: ownStart,
+        end: ownEnd,
+        descendantCount: 0,
+      };
+      const isSummaryBar = taskKind === "period" && hasChildren;
+      const displayStart = isSummaryBar ? span.start : ownStart;
+      const displayEnd = isSummaryBar ? span.end : ownEnd;
+      const ai = aiCreationInfo(task);
+
       rows.push({
         rowType: "item",
-        item: plan,
-        depth: 0,
-        laneItems: laneItems.length > 0 ? laneItems : [plan],
+        row: {
+          task,
+          schedule,
+          taskKind,
+          depth,
+          hasChildren,
+          childCount: span.descendantCount,
+          isExpanded,
+          ownStart,
+          ownEnd,
+          summaryStart: span.start,
+          summaryEnd: span.end,
+          displayStart,
+          displayEnd,
+          isSummaryBar,
+          themeId,
+          aiBatchId: ai?.commandId ?? null,
+          aiUnseen: Boolean(ai && !task.ai_seen_at),
+        },
+      });
+
+      if (hasChildren && isExpanded) {
+        for (const child of children) emitSubtree(child, depth + 1);
+      }
+    };
+
+    for (const root of roots) emitSubtree(root, 0);
+  }
+
+  return rows;
+}
+
+export function collectUnseenAiBatches(tasks: Task[], themeFilter = "all"): UnseenAiRoadmapBatch[] {
+  const byCommand = new Map<string, UnseenAiRoadmapBatch>();
+  for (const task of tasks) {
+    if (themeFilter && themeFilter !== "all" && (task.project_id || "__none") !== themeFilter) {
+      continue;
+    }
+    const ai = aiCreationInfo(task);
+    if (!ai || task.ai_seen_at) continue;
+    const existing = byCommand.get(ai.commandId);
+    if (existing) {
+      existing.count += 1;
+      existing.taskIds.push(task.id);
+      if (task.project_id && !existing.themeIds.includes(task.project_id)) {
+        existing.themeIds.push(task.project_id);
+      }
+    } else {
+      byCommand.set(ai.commandId, {
+        commandId: ai.commandId,
+        caller: ai.caller,
+        receivedAt: ai.receivedAt,
+        reason: ai.reason,
+        count: 1,
+        themeIds: task.project_id ? [task.project_id] : [],
+        taskIds: [task.id],
       });
     }
   }
-  return rows;
+  return [...byCommand.values()].sort((a, b) => b.receivedAt.localeCompare(a.receivedAt));
+}
+
+export function roadmapDataRange(rows: TimelineRow[], today: string, paddingDays = 60): GanttRange {
+  let min = today;
+  let max = today;
+  for (const entry of rows) {
+    const start = entry.rowType === "theme" ? entry.summaryStart : entry.row.displayStart;
+    const end = entry.rowType === "theme" ? entry.summaryEnd : entry.row.displayEnd;
+    if (start && start < min) min = start;
+    if (end && end > max) max = end;
+  }
+  const span = daysBetween(min, max);
+  const extra = Math.max(paddingDays, Math.floor((180 - span) / 2));
+  return { start: addDays(min, -extra), end: addDays(max, extra) };
 }

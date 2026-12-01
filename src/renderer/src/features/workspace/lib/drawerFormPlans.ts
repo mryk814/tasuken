@@ -214,11 +214,22 @@ export function buildDomainDrawerFormPlan(context: DrawerFormPlanContext): Drawe
       ? placeReminderFromForm(values)
       : { ok: true as const, value: (base.place_reminder as Task["place_reminder"]) ?? null };
     if (!place.ok) return { kind: "invalid", field: place.field, message: place.message };
+    const rawTaskKind = hasField("task_kind")
+      ? formText(values, "task_kind")
+      : String(base.task_kind || "");
+    const taskKind: Task["task_kind"] =
+      rawTaskKind === "period" || rawTaskKind === "milestone" ? rawTaskKind : "task";
+    const parentTaskId = hasField("parent_task_id")
+      ? formText(values, "parent_task_id") || null
+      : ((base.parent_task_id as string | null) ?? null);
     const task: Task = {
       id: taskId,
       title,
       project_id: projectId,
       section_id: normalizeTaskSectionId(formText(values, "section_id"), taskSections, projectId),
+      task_kind: taskKind,
+      parent_task_id: parentTaskId === taskId ? null : parentTaskId,
+      ...(typeof base.sort_order === "number" ? { sort_order: base.sort_order } : {}),
       state: (formText(values, "state") || "todo") as Task["state"],
       requester: (formText(values, "requester") ||
         String(base.requester || "self")) as Task["requester"],
