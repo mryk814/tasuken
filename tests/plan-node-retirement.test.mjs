@@ -5,12 +5,12 @@ import path from "node:path";
 import test from "node:test";
 
 import { WorkspaceDatabase } from "../src/main/repositories/workspaceRepository.mjs";
-import { runPlanNodeConversionOnce } from "../src/main/services/planNodeRetirement.ts";
 import {
   planDependencyTaskDependencyId,
   planNodeScheduleId,
   planNodeTaskId,
-} from "../src/shared/planNodeMigration.mjs";
+  runPlanNodeConversionOnce,
+} from "../src/main/services/planNodeRetirement.ts";
 import { selectTodayTasks } from "../src/shared/todayTasks.mjs";
 
 test("#883: 工程表の plan_node・日程・依存・紐づく Task を、控えを取って一度だけ Task へ移行する", async () => {

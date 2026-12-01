@@ -268,6 +268,8 @@ export async function startTaskenHeadlessCore(
       });
       // Documentの直接作成（#789）もcreate-onlyの範囲。新規作成と同じく配備で許している。
       runtime.enableAiDocumentCreation(createAiDocumentCreationPort(userDataPath));
+      // 工程表の一括投入（#883）もcreate-onlyの範囲。新規作成と同じく配備で許している。
+      runtime.enableAiRoadmapBundle();
       // 配備で明示した時点で許しているので、Desktopのような要求ごとの設定は読まない。
       if (allowAiTaskChange)
         runtime.enableAiTaskChange(

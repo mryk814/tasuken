@@ -14,6 +14,7 @@ const capabilities = [
 const coreNames = [
   "search_items",
   "list_open_items",
+  "get_roadmap",
   "get_task_context",
   "get_note",
   "search_notes",
@@ -44,13 +45,14 @@ async function connect(t, options = {}) {
 // 期限の時刻と知らせ（#785）の 2 欄が create_task・change_task の日程に載り、型だけで約 500 字増えた
 // （説明は最短に詰めた後）。その分だけ all を 36000→36500 にした。
 // Note提案（propose_note・propose_note_edit）はopt-inのproposals_writeへ移した（#882）。all 26→24。
-test("discovery budgets: default read=14, write=24, core=6; proposals_write opts in to 26; legacy adds nothing", async (t) => {
+// 工程表の読み取り（get_roadmap）と一括投入（apply_roadmap_bundle）を足した（#883）。core 6→7、read 14→15、all 24→26。
+test("discovery budgets: default read=15, write=26, core=7; proposals_write opts in to 28; legacy adds nothing", async (t) => {
   for (const [label, options, count, budget] of [
-    ["read-only", { readOnly: true }, 14, 11000],
-    ["all", { readOnly: false }, 24, 36500],
-    ["proposals_write", { readOnly: false, toolsets: ["all", "proposals_write"] }, 26, 38000],
-    ["core", { readOnly: true, env: { TASKEN_MCP_TOOLSETS: "core" } }, 6, 6000],
-    ["legacy", { readOnly: false, toolsets: ["all", "legacy"] }, 24, 36500],
+    ["read-only", { readOnly: true }, 15, 12000],
+    ["all", { readOnly: false }, 26, 40500],
+    ["proposals_write", { readOnly: false, toolsets: ["all", "proposals_write"] }, 28, 42000],
+    ["core", { readOnly: true, env: { TASKEN_MCP_TOOLSETS: "core" } }, 7, 7000],
+    ["legacy", { readOnly: false, toolsets: ["all", "legacy"] }, 26, 40500],
   ]) {
     const client = await connect(t, options);
     const { tools } = await client.listTools();
@@ -73,7 +75,7 @@ test("toolsets filter without capabilities, report reasons and never override re
     readOnly: true,
     toolsets: ["core", "meta", "write", "legacy"],
   });
-  assert.equal((await client.listTools()).tools.length, 7);
+  assert.equal((await client.listTools()).tools.length, 8);
   const result = await client.callTool({ name: "tasken.get_capabilities", arguments: {} });
   const excluded = result.structuredContent.tools.find(
     ({ name }) => name === "tasken.get_repository_context",
@@ -88,9 +90,9 @@ test("toolsets filter without capabilities, report reasons and never override re
     true,
   );
   const core = await connect(t, { readOnly: false, toolsets: "core" });
-  assert.equal((await core.listTools()).tools.length, 6);
+  assert.equal((await core.listTools()).tools.length, 7);
   const capped = await connect(t, { capabilities: [], readOnly: false, toolsets: "all" });
-  assert.equal((await capped.listTools()).tools.length, 14);
+  assert.equal((await capped.listTools()).tools.length, 15);
   const meta = await connect(t, { readOnly: false, toolsets: "core,meta" });
   assert.equal(
     (await meta.callTool({ name: "tasken.get_capabilities", arguments: {} })).structuredContent

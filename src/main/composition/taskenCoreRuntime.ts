@@ -2,9 +2,12 @@ import {
   AiDocumentCreationService,
   AiItemCreationService,
   AiNoteEditService,
+  AiRoadmapBundleService,
   AiTaskChangeService,
   type AiDocumentCreationPort,
   type AiItemCreationPort,
+  type AiRoadmapBundleOptions,
+  type RoadmapBundlePersistence,
 } from "../core/public.ts";
 import {
   TaskenCoreHost,
@@ -38,6 +41,7 @@ import {
   type ContentDetailWorkspacePersistence,
   type ActivityEntriesWorkspacePersistence,
   type ThemeContextWorkspacePersistence,
+  type RoadmapWorkspacePersistence,
   type KnowledgeWorkspacePersistence,
   type AgentContextWorkspacePersistence,
   type ProposalStatusWorkspacePersistence,
@@ -82,6 +86,8 @@ type CorePersistence = AgentReadyTaskWorkspacePersistence &
   ContentDetailWorkspacePersistence &
   ActivityEntriesWorkspacePersistence &
   ThemeContextWorkspacePersistence &
+  RoadmapWorkspacePersistence &
+  RoadmapBundlePersistence &
   KnowledgeWorkspacePersistence &
   AgentContextWorkspacePersistence &
   WorkspaceTaskPersistence &
@@ -253,6 +259,7 @@ export class TaskenCoreRuntime {
       getTaskImage: core.getTaskImage,
       getActivityEntries: core.getActivityEntries,
       getThemeContext: core.getThemeContext,
+      getRoadmap: core.getRoadmap,
       getRecentNotes: core.getRecentNotes,
       searchKnowledge: core.searchKnowledge,
       getKnowledgeContext: core.getKnowledgeContext,
@@ -553,6 +560,17 @@ export class TaskenCoreRuntime {
       new AiDocumentCreationService(this.persistence, port, {
         isEnabled: options.isEnabled,
       }),
+      options.isEnabled,
+    );
+  }
+
+  /**
+   * 工程表の一括投入（#883）を公開する。新規作成と同じくDesktopは本人の設定、
+   * NAS replicaはcreate-only配備で公開する。
+   */
+  enableAiRoadmapBundle(options: AiRoadmapBundleOptions = {}) {
+    this.host.enableAiRoadmapBundle(
+      new AiRoadmapBundleService(this.persistence, options),
       options.isEnabled,
     );
   }

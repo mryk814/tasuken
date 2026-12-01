@@ -17,6 +17,12 @@ import {
   aiDocumentCreationRequestSchema,
   type AiDocumentCreationRequest,
   type AiDocumentCreationResponse,
+  applyRoadmapBundleRequestSchema,
+  type ApplyRoadmapBundleRequest,
+  type ApplyRoadmapBundleResponse,
+  getRoadmapRequestSchema,
+  type GetRoadmapRequest,
+  type GetRoadmapResponse,
   getSourceStatusRequestSchema,
   type GetSourceStatusRequest,
   type GetSourceStatusResponse,
@@ -128,6 +134,7 @@ import {
   TASKEN_CORE_API_VERSION,
   TASKEN_CORE_CREATE_AI_ITEM_CAPABILITY,
   TASKEN_CORE_CREATE_AI_DOCUMENT_CAPABILITY,
+  TASKEN_CORE_APPLY_ROADMAP_BUNDLE_CAPABILITY,
   TASKEN_CORE_FIND_TASKS_FOR_REPOSITORY_CAPABILITY,
   TASKEN_CORE_FIND_THEMES_FOR_REPOSITORY_CAPABILITY,
   TASKEN_CORE_GET_REPOSITORY_CONTEXT_CAPABILITY,
@@ -135,6 +142,7 @@ import {
   TASKEN_CORE_GET_TASK_CONTEXT_CAPABILITY,
   TASKEN_CORE_GET_ACTIVITY_ENTRIES_CAPABILITY,
   TASKEN_CORE_GET_THEME_CONTEXT_CAPABILITY,
+  TASKEN_CORE_GET_ROADMAP_CAPABILITY,
   TASKEN_CORE_GET_ARTIFACT_METADATA_CAPABILITY,
   TASKEN_CORE_GET_CAPTURE_IMAGE_CAPABILITY,
   TASKEN_CORE_GET_TASK_IMAGE_CAPABILITY,
@@ -193,6 +201,7 @@ export interface TaskenCoreHostOptions {
   userDataPath: string;
   createAiItem?: QueryProvider<AiItemCreationRequest, AiItemCreationResponse>;
   createAiDocument?: QueryProvider<AiDocumentCreationRequest, AiDocumentCreationResponse>;
+  applyRoadmapBundle?: QueryProvider<ApplyRoadmapBundleRequest, ApplyRoadmapBundleResponse>;
   changeTask?: QueryProvider<AiTaskChangeRequest, AiTaskChangeResponse>;
   undoChange?: QueryProvider<AiChangeUndoRequest, AiChangeUndoResponse>;
   decideProposal?: QueryProvider<AiProposalDecisionRequest, AiProposalDecisionResponse>;
@@ -220,6 +229,7 @@ export interface TaskenCoreHostOptions {
   getTaskImage?: QueryProvider<GetTaskImageRequest, GetTaskImageResponse>;
   getActivityEntries?: QueryProvider<GetActivityEntriesRequest, GetActivityEntriesResponse>;
   getThemeContext?: QueryProvider<GetThemeContextRequest, GetThemeContextResponse>;
+  getRoadmap?: QueryProvider<GetRoadmapRequest, GetRoadmapResponse>;
   getRecentNotes?: QueryProvider<GetRecentNotesRequest, GetRecentNotesResponse>;
   searchKnowledge?: QueryProvider<SearchKnowledgeRequest, SearchKnowledgeResponse>;
   getKnowledgeContext?: QueryProvider<GetKnowledgeContextRequest, GetKnowledgeContextResponse>;
@@ -341,6 +351,20 @@ const ROUTES: readonly RouteDefinition[] = [
     provider: "createAiDocument",
     capability: TASKEN_CORE_CREATE_AI_DOCUMENT_CAPABILITY,
     schema: aiDocumentCreationRequestSchema,
+  },
+  {
+    path: "/v1/commands/apply-roadmap-bundle",
+    kind: "command",
+    provider: "applyRoadmapBundle",
+    capability: TASKEN_CORE_APPLY_ROADMAP_BUNDLE_CAPABILITY,
+    schema: applyRoadmapBundleRequestSchema,
+  },
+  {
+    path: "/v1/queries/get-roadmap",
+    kind: "query",
+    provider: "getRoadmap",
+    capability: TASKEN_CORE_GET_ROADMAP_CAPABILITY,
+    schema: getRoadmapRequestSchema,
   },
   {
     path: "/v1/commands/change-task",
@@ -916,6 +940,16 @@ export class TaskenCoreHost {
     this.directWriteEnabled = directWriteEnabled || null;
   }
 
+  /** 工程表の一括投入（#883）。公開の条件はcreate-ai-itemと同じ。 */
+  enableAiRoadmapBundle(
+    provider: QueryProvider<ApplyRoadmapBundleRequest, ApplyRoadmapBundleResponse>,
+    directWriteEnabled?: () => boolean,
+  ) {
+    if (this.server) throw new Error("Core起動後の権限変更はできません。");
+    this.options.applyRoadmapBundle = provider;
+    if (directWriteEnabled) this.directWriteEnabled = directWriteEnabled;
+  }
+
   /**
    * 既存Taskの直接変更と取り消し。Desktopと、明示したNAS replicaが公開する。
    * 使えるかの判定（Desktopは本人の設定）はproviderが持つ。
@@ -1240,7 +1274,8 @@ export class TaskenCoreHost {
         const allowsLargeTextBody =
           url === "/v1/commands/create-ai-item" ||
           url === "/v1/commands/edit-note" ||
-          url === "/v1/commands/create-ai-document";
+          url === "/v1/commands/create-ai-document" ||
+          url === "/v1/commands/apply-roadmap-bundle";
         const rawBody = await requestBody(
           request,
           allowsNoteProposalImages || allowsNoteImages || allowsDocumentAssets

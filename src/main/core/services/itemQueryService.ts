@@ -8,8 +8,17 @@ import {
   type SearchItemsRequest,
   type SearchItemsResponse,
 } from "../../../shared/contracts/task/public.ts";
+import { createHash } from "node:crypto";
 import { scheduleEnd } from "../../../shared/scheduleSemantics.mjs";
-import { planNodeTaskId } from "../../../shared/planNodeMigration.mjs";
+
+/** planNodeRetirement.ts と同じ規則で plan_node から移行した Task ID を求める（層を跨がないためここに閉じる）。 */
+function planNodeTaskId(planNodeId: string): string {
+  const hash = createHash("sha256")
+    .update(["tasken-retired-plan-node-task", planNodeId].join("\0"))
+    .digest("hex");
+  const value = `${hash.slice(0, 12)}5${hash.slice(13, 16)}8${hash.slice(17, 32)}`;
+  return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20, 32)}`;
+}
 import type {
   ItemQueryReadPort,
   ItemQueryRecord,

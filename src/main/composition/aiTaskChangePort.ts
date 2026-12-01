@@ -17,6 +17,7 @@ type Persistence = WorkspaceTaskPersistence & {
   changeEventCommandIdsWithPrefix(prefix: string): Set<string>;
   listChangeEventsForEntity(recordType: string, entityId: string): Entity[];
   hasSyncConflict(entityType: string, entityId: string): boolean;
+  runTransaction?<T>(callback: (tx: { remove(type: string, id: string): Entity | null }) => T): T;
 };
 
 export interface AiWorkspaceWriteAdapter {
@@ -137,6 +138,18 @@ export function createAiTaskChangeService(
               const removed = workspace.removeEntity("document", documentId);
               onWorkspaceChanged?.();
               return removed;
+            },
+          }
+        : {}),
+      ...(persistence.runTransaction
+        ? {
+            removeRoadmapBundle: ({ taskIds, scheduleIds, dependencyIds }) => {
+              persistence.runTransaction!((tx) => {
+                for (const depId of dependencyIds) tx.remove("task_dependency", depId);
+                for (const scheduleId of scheduleIds) tx.remove("schedule", scheduleId);
+                for (const taskId of taskIds) tx.remove("task", taskId);
+              });
+              onWorkspaceChanged?.();
             },
           }
         : {}),

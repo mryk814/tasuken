@@ -12,6 +12,7 @@ import {
   ProposeRepositoryTaskService,
   ProposeContentService,
   ProposalStatusQueryService,
+  RoadmapQueryService,
   TaskContextQueryService,
   ThemeContextQueryService,
   type NoteProposalImagePort,
@@ -63,6 +64,10 @@ import {
   WorkspaceFeedContextReadAdapter,
   type FeedContextWorkspacePersistence,
 } from "./workspaceFeedContextReadAdapter.ts";
+import {
+  WorkspaceRoadmapReadAdapter,
+  type RoadmapWorkspacePersistence,
+} from "./workspaceRoadmapReadAdapter.ts";
 
 export { type AgentReadyTaskWorkspacePersistence };
 export { WorkspaceAgentWorkspaceReadAdapter, type AgentWorkspacePersistence };
@@ -74,6 +79,7 @@ export { WorkspaceThemeContextReadAdapter, type ThemeContextWorkspacePersistence
 export { WorkspaceKnowledgeReadAdapter, type KnowledgeWorkspacePersistence };
 export { WorkspaceAgentContextReadAdapter, type AgentContextWorkspacePersistence };
 export { WorkspaceFeedContextReadAdapter, type FeedContextWorkspacePersistence };
+export { WorkspaceRoadmapReadAdapter, type RoadmapWorkspacePersistence };
 export { WorkspaceAiProposalWriteAdapter };
 export { WorkspaceAgentWorkRecordAdapter, type AgentWorkRecordWorkspacePersistence };
 export { WorkspaceProposalStatusReadAdapter, type ProposalStatusWorkspacePersistence };
@@ -101,6 +107,7 @@ export type TaskenCorePersistence = AgentReadyTaskWorkspacePersistence &
   KnowledgeWorkspacePersistence &
   AgentContextWorkspacePersistence &
   FeedContextWorkspacePersistence &
+  RoadmapWorkspacePersistence &
   AiProposalPersistence &
   ProposalStatusWorkspacePersistence &
   AgentWorkRecordWorkspacePersistence;
@@ -171,6 +178,7 @@ export function createTaskenCore(
     getThemeContext: new ThemeContextQueryService(
       new WorkspaceThemeContextReadAdapter(persistence),
     ),
+    getRoadmap: new RoadmapQueryService(new WorkspaceRoadmapReadAdapter(persistence)),
     getRecentNotes: { execute: knowledge.getRecentNotes.bind(knowledge) },
     searchKnowledge: { execute: knowledge.searchKnowledge.bind(knowledge) },
     getKnowledgeContext: { execute: knowledge.getKnowledgeContext.bind(knowledge) },

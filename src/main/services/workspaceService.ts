@@ -1139,6 +1139,35 @@ export class WorkspaceService {
     return this.repository.save(type, entity, { source: String(current.source || "ai") });
   }
 
+  /** 同じバッチ（ai_creation.command_id）で作られた未確認Taskを一括で確認済み（ai_seen_at）にする（#883）。 */
+  markAiBatchSeen(commandId: string): {
+    updatedCount: number;
+    seenAt: string;
+    updatedIds: string[];
+  } {
+    const targetId = String(commandId || "").trim();
+    if (!targetId) throw new Error("確認するバッチIDを指定してください。");
+    const seenAt = this.now();
+    const targets = this.repository.list("task", false).filter((task) => {
+      const origin = objectValue(task.ai_creation);
+      return (
+        origin.schema === "tasken-ai-creation/v1" &&
+        String(origin.command_id || "") === targetId &&
+        !task.ai_seen_at
+      );
+    });
+    const updatedIds: string[] = [];
+    if (targets.length > 0) {
+      this.repository.runTransaction((tx) => {
+        for (const task of targets) {
+          tx.save("task", { ...task, ai_seen_at: seenAt }, { source: String(task.source || "ai") });
+          updatedIds.push(String(task.id));
+        }
+      });
+    }
+    return { updatedCount: updatedIds.length, seenAt, updatedIds };
+  }
+
   restoreEntity(
     type: string,
     id: string,
