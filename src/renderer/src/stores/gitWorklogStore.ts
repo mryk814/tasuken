@@ -1,9 +1,13 @@
 import { create } from "zustand";
 
 import type {
+  GitWorklogCheckoutRequest,
+  GitWorklogCheckoutResult,
   GitWorklogConfig,
   GitWorklogConfigState,
+  GitWorklogFetchResult,
   GitWorklogProjection,
+  GitWorklogRepoBranches,
   GitWorklogStatus,
 } from "../../../shared/ipc/contracts";
 import { EMPTY_WORKLOG_FILTER, type WorklogFilter } from "../features/workspace/lib/gitWorklogView";
@@ -17,6 +21,8 @@ interface GitWorklogState {
   configState: GitWorklogConfigState | null;
   loadState: LoadState;
   loadError: string;
+  /** リモート取得（git fetch）が進行中か（#885）。 */
+  fetching: boolean;
   /** 絞り込みは画面を離れても保つ（別の画面から戻ったときに続きから読める）。 */
   filter: WorklogFilter;
   setFilter(patch: Partial<WorklogFilter>): void;
@@ -31,6 +37,12 @@ interface GitWorklogState {
   connect(): () => void;
   /** 更新を頼む。force は全部の作り直し。 */
   update(options?: { force?: boolean }): Promise<void>;
+  /** リモートを fetch してから射影を読み直す（#885）。repoPath を省くと対象リポすべて。 */
+  fetchAndUpdate(repoPath?: string): Promise<GitWorklogFetchResult>;
+  /** リポ 1 件のブランチ一覧と作業ツリー安全状態を読む（#885）。 */
+  listBranches(repoPath: string): Promise<GitWorklogRepoBranches>;
+  /** ブランチを切り替えて射影を読み直す（#885）。 */
+  checkoutBranch(request: GitWorklogCheckoutRequest): Promise<GitWorklogCheckoutResult>;
   /** 対象リポの設定を書く（本体が裏で更新を始める）。失敗は投げる（入力は呼び出し側が保つ）。 */
   writeConfig(config: GitWorklogConfig): Promise<void>;
 }
@@ -72,6 +84,7 @@ export const useGitWorklogStore = create<GitWorklogState>((set, get) => {
     configState: null,
     loadState: "idle",
     loadError: "",
+    fetching: false,
     filter: EMPTY_WORKLOG_FILTER,
     setFilter: (patch) => set((state) => ({ filter: { ...state.filter, ...patch } })),
     resetFilter: () => set({ filter: EMPTY_WORKLOG_FILTER }),
@@ -104,6 +117,28 @@ export const useGitWorklogStore = create<GitWorklogState>((set, get) => {
           loadError: errorText(error),
         }));
       }
+    },
+    async fetchAndUpdate(repoPath) {
+      set({ fetching: true });
+      try {
+        const result = await gitWorklogApi.fetch(repoPath ? { repoPath } : undefined);
+        set({ status: result.status });
+        await readProjection();
+        return result;
+      } finally {
+        set({ fetching: false });
+      }
+    },
+    listBranches(repoPath) {
+      return gitWorklogApi.listBranches(repoPath);
+    },
+    async checkoutBranch(request) {
+      const result = await gitWorklogApi.checkout(request);
+      if (result.ok) {
+        if (result.status) set({ status: result.status });
+        await readProjection();
+      }
+      return result;
     },
     async writeConfig(config) {
       const configState = await gitWorklogApi.writeConfig(config);
