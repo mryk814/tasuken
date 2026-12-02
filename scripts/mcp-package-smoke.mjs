@@ -117,7 +117,9 @@ async function launchVerification(proposalId, verifyOnly = false) {
  * read/proposalの内訳は `tests/tasken-core-phase0-characterization.test.mjs` が固定する。
  */
 function registeredToolNames(capabilities) {
-  const { tools } = mcpToolAvailability(capabilities, { toolsets: "all" });
+  const { tools } = mcpToolAvailability(capabilities, {
+    toolsets: environment.TASKEN_MCP_TOOLSETS,
+  });
   return Object.entries(tools)
     .filter(([, tool]) => tool.access === "read" || tool.available)
     .map(([name]) => name);
