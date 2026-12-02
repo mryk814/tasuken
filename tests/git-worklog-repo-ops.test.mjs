@@ -37,20 +37,24 @@ after(() => {
   }
 });
 
+function gitEnv() {
+  return {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Test User",
+    GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "Test User",
+    GIT_COMMITTER_EMAIL: "test@example.com",
+    GIT_TERMINAL_PROMPT: "0",
+    LC_ALL: "C",
+  };
+}
+
 function git(cwd, args) {
   const result = spawnSync("git", args, {
     cwd,
     encoding: "utf8",
     windowsHide: true,
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: "Test User",
-      GIT_AUTHOR_EMAIL: "test@example.com",
-      GIT_COMMITTER_NAME: "Test User",
-      GIT_COMMITTER_EMAIL: "test@example.com",
-      GIT_TERMINAL_PROMPT: "0",
-      LC_ALL: "C",
-    },
+    env: gitEnv(),
   });
   if (result.status !== 0) {
     throw new Error(`git ${args.join(" ")} failed: ${result.stderr || result.stdout}`);
@@ -278,8 +282,18 @@ test("未コミット変更・merge 中・rebase 中・未追跡ファイル衝�
   fs.writeFileSync(path.join(localDir, "README.md"), "main conflicting edit\n", "utf8");
   git(localDir, ["add", "README.md"]);
   git(localDir, ["commit", "-m", "main conflict commit"]);
-  const mergeAttempt = spawnSync("git", ["merge", "other"], { cwd: localDir, windowsHide: true });
+  // グローバルの user.name / user.email が無い CI 環境でも競合で止まり MERGE_HEAD を作るよう env を渡す。
+  const mergeAttempt = spawnSync("git", ["merge", "--no-ff", "other"], {
+    cwd: localDir,
+    windowsHide: true,
+    env: gitEnv(),
+  });
   assert.notEqual(mergeAttempt.status, 0, "競合でマージが止まる前提");
+  assert.equal(
+    fs.existsSync(path.join(localDir, ".git", "MERGE_HEAD")),
+    true,
+    "競合停止で MERGE_HEAD が作られていること",
+  );
 
   const mergingState = await inspectRepoWorktree(localDir);
   assert.equal(mergingState.canCheckout, false);
