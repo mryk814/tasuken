@@ -16,9 +16,18 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { createGitLogExporter, type GitLogExportTarget } from "./gitWorklogExport.ts";
+import {
+  checkoutRepoBranch,
+  fetchRepo,
+  listRepoBranches,
+} from "./gitWorklogRepoOps.ts";
 import type {
+  GitWorklogCheckoutRequest,
+  GitWorklogCheckoutResult,
   GitWorklogCommit,
   GitWorklogExportRun,
+  GitWorklogFetchItemResult,
+  GitWorklogFetchResult,
   GitWorklogConfig,
   GitWorklogConfigState,
   GitWorklogFullRegeneration,
@@ -26,6 +35,7 @@ import type {
   GitWorklogManifestRepo,
   GitWorklogProjection,
   GitWorklogReference,
+  GitWorklogRepoBranches,
   GitWorklogRepoEntry,
   GitWorklogRun,
   GitWorklogStatus,
@@ -51,7 +61,13 @@ const MAX_WINDOW_DAYS = 3650;
 const DEFAULT_RUN_TIMEOUT_MS = 5 * 60 * 1000;
 /** 起動の直後の読み込みと競らせない。 */
 const DEFAULT_STARTUP_DELAY_MS = 15_000;
+const FETCH_CONCURRENCY = 4;
 const HOST_KINDS = new Set(["github", "gitlab", "unknown"]);
+
+function repoPathKey(repoPath: string): string {
+  const resolved = path.resolve(repoPath);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
 
 type LogLevel = "info" | "warn" | "error";
 
@@ -532,6 +548,88 @@ export class GitWorklogService {
     reason = "manual",
   }: { force?: boolean; reason?: string } = {}): Promise<GitWorklogStatus> {
     return this.enqueue({ force, reason }, force);
+  }
+
+  private resolveConfiguredRepoPath(repoPath: string): string | null {
+    if (typeof repoPath !== "string" || !repoPath.trim()) return null;
+    const targetKey = repoPathKey(repoPath.trim());
+    const config = this.readConfig();
+    if (config.error) return null;
+    const match = config.config.repos.find((entry) => repoPathKey(entry.path) === targetKey);
+    return match ? match.path : null;
+  }
+
+  /** リモートから fetch してから射影を更新する（#885）。repoPath を省くと登録済みの全リポが対象。 */
+  async fetch({ repoPath }: { repoPath?: string } = {}): Promise<GitWorklogFetchResult> {
+    if (this.stopped) return { results: [], status: this.status() };
+    let targets: string[];
+    if (repoPath !== undefined) {
+      const configured = this.resolveConfiguredRepoPath(repoPath);
+      if (!configured) {
+        throw new Error("設定に登録されていないリポには操作できません。");
+      }
+      targets = [configured];
+    } else {
+      const config = this.readConfig();
+      const seen = new Set<string>();
+      targets = [];
+      for (const entry of config.config.repos) {
+        const key = repoPathKey(entry.path);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        targets.push(entry.path);
+      }
+    }
+
+    const results: GitWorklogFetchItemResult[] = new Array(targets.length);
+    let cursor = 0;
+    const workerCount = Math.min(FETCH_CONCURRENCY, targets.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < targets.length) {
+          const index = cursor;
+          cursor += 1;
+          results[index] = await fetchRepo(targets[index], { env: this.env });
+        }
+      }),
+    );
+
+    // fetch 完了後に必ず 1 回読み取り器を走らせ、取得したリモート参照を射影へ反映する。
+    const status = await this.enqueue({ force: false, reason: "fetch" }, true);
+    return { results, status };
+  }
+
+  /** 登録済みリポ 1 件のローカル・リモートブランチ一覧と作業ツリー安全状態を返す（#885）。 */
+  listBranches(repoPath: string): Promise<GitWorklogRepoBranches> {
+    const configured = this.resolveConfiguredRepoPath(repoPath);
+    if (!configured) {
+      return Promise.reject(new Error("設定に登録されていないリポには操作できません。"));
+    }
+    return listRepoBranches(configured, { env: this.env });
+  }
+
+  /** 安全確認のうえで登録済みリポのブランチを切り替え、成功したら射影を更新する（#885）。 */
+  async checkout(request: GitWorklogCheckoutRequest): Promise<GitWorklogCheckoutResult> {
+    const configured = this.resolveConfiguredRepoPath(request.repoPath);
+    if (!configured) {
+      return {
+        ok: false,
+        repoPath: request.repoPath,
+        branch: null,
+        errorCode: "not_configured",
+        error: "設定に登録されていないリポには操作できません。",
+        status: null,
+      };
+    }
+    const outcome = await checkoutRepoBranch(
+      { ...request, repoPath: configured },
+      { env: this.env },
+    );
+    if (!outcome.ok) {
+      return { ...outcome, status: null };
+    }
+    const status = await this.enqueue({ force: false, reason: "checkout" }, true);
+    return { ...outcome, status };
   }
 
   private enqueue(request: UpdateRequest, mustStartAfter: boolean): Promise<GitWorklogStatus> {

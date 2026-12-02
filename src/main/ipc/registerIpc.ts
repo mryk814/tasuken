@@ -715,6 +715,28 @@ export function registerIpc(
       force: Boolean(options && typeof options === "object" && options.force === true),
     }),
   );
+  ipcMain.handle(IPC.gitWorklogFetch, (_event, options) => {
+    const repoPath =
+      options && typeof options === "object" && typeof options.repoPath === "string"
+        ? options.repoPath
+        : undefined;
+    return requireGitWorklog().fetch(repoPath !== undefined ? { repoPath } : {});
+  });
+  ipcMain.handle(IPC.gitWorklogListBranches, (_event, repoPath) =>
+    requireGitWorklog().listBranches(requireText(repoPath, "リポの場所")),
+  );
+  ipcMain.handle(IPC.gitWorklogCheckout, (_event, request) => {
+    if (!request || typeof request !== "object") {
+      throw new Error("ブランチ切り替えの指定が不正です。");
+    }
+    const repoPath = requireText((request as { repoPath?: unknown }).repoPath, "リポの場所");
+    const branch = requireText((request as { branch?: unknown }).branch, "ブランチ名");
+    const kind = (request as { kind?: unknown }).kind;
+    if (kind !== "local" && kind !== "remote") {
+      throw new Error("ブランチの種別が不正です。");
+    }
+    return requireGitWorklog().checkout({ repoPath, branch, kind });
+  });
   ipcMain.handle(IPC.gitWorklogReadConfig, () => requireGitWorklog().readConfig());
   ipcMain.handle(IPC.gitWorklogWriteConfig, (_event, config) =>
     requireGitWorklog().writeConfig(config),

@@ -1,6 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { createPortal } from "react-dom";
 import {
   IconAlertTriangle,
+  IconCheck,
   IconChevronDown,
   IconChevronRight,
   IconClipboardText,
@@ -15,9 +17,15 @@ import {
 } from "@tabler/icons-react";
 
 import type {
+  GitWorklogBranchEntry,
+  GitWorklogCheckoutRequest,
+  GitWorklogCheckoutResult,
   GitWorklogCommit,
   GitWorklogConfig,
+  GitWorklogFetchItemResult,
+  GitWorklogFetchResult,
   GitWorklogManifestRepo,
+  GitWorklogRepoBranches,
   GitWorklogRepoEntry,
   GitWorklogStatus,
 } from "../../../../../shared/ipc/contracts";
@@ -677,51 +685,442 @@ const DaySection = memo(function DaySection({
   );
 });
 
+interface OpenBranchPopover {
+  repoId: string;
+  repoName: string;
+  repoPath: string;
+  rect: { left: number; bottom: number; width: number };
+}
+
+function BranchListButton({
+  entry,
+  disabled,
+  switching,
+  onSelect,
+}: {
+  entry: GitWorklogBranchEntry;
+  disabled: boolean;
+  switching: boolean;
+  onSelect(entry: GitWorklogBranchEntry): void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`git-log-branch-item${entry.current ? " is-current" : ""}${
+        entry.kind === "remote" ? " is-remote" : ""
+      }`}
+      disabled={disabled}
+      onClick={() => onSelect(entry)}
+      title={entry.subject ? `${entry.name} — ${entry.subject}` : entry.name}
+    >
+      <span className="git-log-branch-item-icon" aria-hidden="true">
+        {entry.current ? <IconCheck size={14} /> : <IconGitBranch size={14} />}
+      </span>
+      <span className="git-log-branch-item-main">
+        <span className="git-log-branch-item-name">{entry.name}</span>
+        {entry.subject && <span className="git-log-branch-item-subject">{entry.subject}</span>}
+      </span>
+      <span className="git-log-branch-item-meta">
+        {switching ? (
+          "切替中…"
+        ) : entry.current ? (
+          <span className="git-log-branch-current-tag">現在</span>
+        ) : (
+          entry.headHash
+        )}
+      </span>
+    </button>
+  );
+}
+
+function BranchSwitcherPopover({
+  target,
+  onClose,
+  onBranchKnown,
+  listBranches,
+  fetchAndUpdate,
+  checkoutBranch,
+  setToast,
+}: {
+  target: OpenBranchPopover;
+  onClose(): void;
+  onBranchKnown(repoId: string, branch: string | null): void;
+  listBranches(repoPath: string): Promise<GitWorklogRepoBranches>;
+  fetchAndUpdate(repoPath?: string): Promise<GitWorklogFetchResult>;
+  checkoutBranch(request: GitWorklogCheckoutRequest): Promise<GitWorklogCheckoutResult>;
+  setToast: PageProps["setToast"];
+}) {
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [data, setData] = useState<GitWorklogRepoBranches | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [repoFetching, setRepoFetching] = useState(false);
+  const [switchingKey, setSwitchingKey] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setLoadError("");
+    try {
+      const next = await listBranches(target.repoPath);
+      setData(next);
+      onBranchKnown(target.repoId, next.currentBranch);
+    } catch (error) {
+      setLoadError(errorText(error));
+    } finally {
+      setLoading(false);
+    }
+  }, [listBranches, onBranchKnown, target.repoId, target.repoPath]);
+
+  useEffect(() => {
+    let active = true;
+    void listBranches(target.repoPath)
+      .then((next) => {
+        if (!active) return;
+        setData(next);
+        onBranchKnown(target.repoId, next.currentBranch);
+      })
+      .catch((error) => {
+        if (active) setLoadError(errorText(error));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [listBranches, onBranchKnown, target.repoId, target.repoPath]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    const onMouseDown = (event: MouseEvent) => {
+      const node = event.target as HTMLElement | null;
+      if (!node) return;
+      if (popoverRef.current?.contains(node)) return;
+      if (node.closest(`[data-branch-trigger="${CSS.escape(target.repoId)}"]`)) return;
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("resize", onClose);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("resize", onClose);
+    };
+  }, [onClose, target.repoId]);
+
+  async function handleFetchRepo() {
+    setRepoFetching(true);
+    setActionError("");
+    try {
+      const result = await fetchAndUpdate(target.repoPath);
+      const item = result.results[0];
+      if (item && !item.ok) {
+        setActionError(item.error ?? "リモートから取得できませんでした。");
+      } else if (item?.skipped) {
+        setToast(`${target.repoName} はリモート未設定のためローカルのみ更新しました。`, "info");
+      } else {
+        setToast(`${target.repoName} のリモート情報を取得しました。`, "success");
+      }
+      await load();
+    } catch (error) {
+      setActionError(errorText(error));
+    } finally {
+      setRepoFetching(false);
+    }
+  }
+
+  async function handleCheckout(entry: GitWorklogBranchEntry) {
+    if (!data?.worktree.canCheckout) return;
+    const key = `${entry.kind}:${entry.name}`;
+    setSwitchingKey(key);
+    setActionError("");
+    try {
+      const result = await checkoutBranch({
+        repoPath: target.repoPath,
+        branch: entry.name,
+        kind: entry.kind,
+      });
+      if (result.ok) {
+        const nextBranch = result.branch ?? entry.shortName;
+        onBranchKnown(target.repoId, nextBranch);
+        setToast(
+          `${target.repoName} のブランチを「${nextBranch}」に切り替えました。`,
+          "success",
+        );
+        onClose();
+        return;
+      }
+      setActionError(result.error ?? "ブランチを切り替えられませんでした。");
+      await load();
+    } catch (error) {
+      setActionError(errorText(error));
+      await load();
+    } finally {
+      setSwitchingKey(null);
+    }
+  }
+
+  const localNames = useMemo(
+    () => new Set((data?.local ?? []).map((entry) => entry.name)),
+    [data],
+  );
+  const remoteOnly = useMemo(
+    () => (data?.remote ?? []).filter((entry) => !localNames.has(entry.shortName)),
+    [data, localNames],
+  );
+  const normalizedQuery = query.trim().toLowerCase();
+  const matchesQuery = useCallback(
+    (entry: GitWorklogBranchEntry) =>
+      !normalizedQuery ||
+      entry.name.toLowerCase().includes(normalizedQuery) ||
+      entry.subject.toLowerCase().includes(normalizedQuery),
+    [normalizedQuery],
+  );
+  const visibleLocal = useMemo(
+    () => (data?.local ?? []).filter(matchesQuery),
+    [data, matchesQuery],
+  );
+  const visibleRemote = useMemo(
+    () => remoteOnly.filter(matchesQuery),
+    [remoteOnly, matchesQuery],
+  );
+  const totalBranchCount = (data?.local.length ?? 0) + remoteOnly.length;
+
+  const width = 340;
+  const margin = 12;
+  const maxLeft = Math.max(margin, window.innerWidth - width - margin);
+  const left = Math.min(Math.max(margin, target.rect.left), maxLeft);
+  const top = Math.min(target.rect.bottom + 6, Math.max(margin, window.innerHeight - 240));
+  const maxHeight = Math.max(200, Math.min(460, window.innerHeight - top - margin));
+
+  return createPortal(
+    <div
+      ref={popoverRef}
+      className="git-log-branch-popover"
+      role="dialog"
+      aria-label={`${target.repoName} のブランチ切り替え`}
+      style={{ left: `${left}px`, top: `${top}px`, width: `${width}px`, maxHeight: `${maxHeight}px` }}
+    >
+      <div className="git-log-branch-popover-head">
+        <div className="git-log-branch-popover-title">
+          <strong>{target.repoName}</strong>
+          {data?.detached && (
+            <span className="git-log-branch-detached">
+              detached ({data.headHash ?? "HEAD"})
+            </span>
+          )}
+        </div>
+        <div className="git-log-branch-popover-actions">
+          <Button
+            variant="ghost"
+            compact
+            disabled={repoFetching || switchingKey !== null}
+            onClick={() => void handleFetchRepo()}
+            title="このリポのリモート情報を取得（git fetch --all --prune）します"
+          >
+            <IconRefresh
+              size={14}
+              aria-hidden="true"
+              className={repoFetching ? "is-spinning" : undefined}
+            />
+            {repoFetching ? "取得中…" : "fetch"}
+          </Button>
+          <button
+            type="button"
+            className="git-log-icon-button"
+            aria-label="閉じる"
+            onClick={onClose}
+          >
+            <IconX size={14} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      {loading && !data ? (
+        <div className="git-log-branch-popover-state" role="status">
+          <span className="spinner" />
+          <span>ブランチを読み込んでいます…</span>
+        </div>
+      ) : loadError ? (
+        <div className="git-log-branch-popover-body">
+          <p className="git-log-branch-alert is-error" role="alert">
+            <IconAlertTriangle size={14} aria-hidden="true" />
+            <span>{loadError}</span>
+          </p>
+          <Button variant="secondary" compact onClick={() => void load()}>
+            読み直す
+          </Button>
+        </div>
+      ) : data ? (
+        <div className="git-log-branch-popover-body">
+          {!data.worktree.canCheckout && data.worktree.blockedReason && (
+            <p className="git-log-branch-alert is-warning" role="status">
+              <IconAlertTriangle size={14} aria-hidden="true" />
+              <span>{data.worktree.blockedReason}</span>
+            </p>
+          )}
+          {data.worktree.canCheckout && data.worktree.untrackedCount > 0 && (
+            <p className="git-log-branch-hint">
+              未追跡のファイルが {data.worktree.untrackedCount} 件あります（同名のファイルが無ければ切り替え後も残ります）
+            </p>
+          )}
+          {actionError && (
+            <p className="git-log-branch-alert is-error" role="alert">
+              <IconAlertTriangle size={14} aria-hidden="true" />
+              <span>{actionError}</span>
+            </p>
+          )}
+          {totalBranchCount >= 6 && (
+            <label className="git-log-branch-search">
+              <IconSearch size={14} aria-hidden="true" />
+              <input
+                type="search"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="ブランチ名で絞り込む"
+                aria-label="ブランチ名で絞り込む"
+              />
+            </label>
+          )}
+          <div className="git-log-branch-list">
+            {visibleLocal.length > 0 && (
+              <div className="git-log-branch-group">
+                <div className="git-log-branch-group-label">ローカル</div>
+                {visibleLocal.map((entry) => {
+                  const key = `${entry.kind}:${entry.name}`;
+                  return (
+                    <BranchListButton
+                      key={key}
+                      entry={entry}
+                      disabled={
+                        entry.current ||
+                        !data.worktree.canCheckout ||
+                        switchingKey !== null ||
+                        repoFetching
+                      }
+                      switching={switchingKey === key}
+                      onSelect={(picked) => void handleCheckout(picked)}
+                    />
+                  );
+                })}
+              </div>
+            )}
+            {visibleRemote.length > 0 && (
+              <div className="git-log-branch-group">
+                <div className="git-log-branch-group-label">リモート（未チェックアウト）</div>
+                {visibleRemote.map((entry) => {
+                  const key = `${entry.kind}:${entry.name}`;
+                  return (
+                    <BranchListButton
+                      key={key}
+                      entry={entry}
+                      disabled={
+                        !data.worktree.canCheckout ||
+                        switchingKey !== null ||
+                        repoFetching
+                      }
+                      switching={switchingKey === key}
+                      onSelect={(picked) => void handleCheckout(picked)}
+                    />
+                  );
+                })}
+              </div>
+            )}
+            {visibleLocal.length === 0 && visibleRemote.length === 0 && (
+              <p className="git-log-branch-empty">
+                {normalizedQuery ? "一致するブランチがありません" : "ブランチが見つかりません"}
+              </p>
+            )}
+          </div>
+        </div>
+      ) : null}
+    </div>,
+    document.body,
+  );
+}
+
 function LaneHeader({
   repoIds,
   focusedRepoId,
   repoById,
   headByRepo,
+  liveBranchByRepo,
   countByRepo,
+  openBranchRepoId,
   focus,
+  onToggleBranchPopover,
 }: {
   repoIds: readonly string[];
   focusedRepoId: string | null;
   repoById: Map<string, GitWorklogManifestRepo>;
   headByRepo: Map<string, WorklogHead>;
+  liveBranchByRepo: Record<string, string | null>;
   countByRepo: Map<string, number>;
+  openBranchRepoId: string | null;
   focus(repoId: string): void;
+  onToggleBranchPopover(repo: GitWorklogManifestRepo, anchor: HTMLElement): void;
 }) {
   return (
     <div className="git-log-lane-head" role="group" aria-label="リポの列">
       {repoIds.map((repoId) => {
         const repo = repoById.get(repoId);
         const head = headByRepo.get(repoId);
+        const currentBranch =
+          repoId in liveBranchByRepo ? liveBranchByRepo[repoId] : (head?.branch ?? null);
         const focused = focusedRepoId === repoId;
+        const canSwitch = Boolean(repo && repo.status === "ok" && repo.path);
+        const popoverOpen = openBranchRepoId === repoId;
         return (
-          <button
+          <div
             key={repoId}
-            type="button"
             data-repo-id={repoId}
             className={`git-log-lane-title${focused ? " is-focused" : ""}${
               focusedRepoId !== null && !focused ? " is-narrow" : ""
             }`}
-            aria-pressed={focused}
-            title={focused ? "全部の列を同じ幅に戻す" : "この列を広げて読む"}
-            onClick={() => focus(repoId)}
           >
-            <span className="git-log-lane-name">{repo?.name || repoId}</span>
-            {head?.branch && (
-              <span
-                className="git-log-lane-branch"
-                title={`今いるブランチ（HEAD）: ${head.branch}`}
+            <button
+              type="button"
+              className="git-log-lane-focus"
+              aria-pressed={focused}
+              title={focused ? "全部の列を同じ幅に戻す" : "この列を広げて読む"}
+              onClick={() => focus(repoId)}
+            >
+              <span className="git-log-lane-name">{repo?.name || repoId}</span>
+            </button>
+            {canSwitch && repo ? (
+              <button
+                type="button"
+                data-branch-trigger={repoId}
+                className={`git-log-lane-branch-btn${popoverOpen ? " is-open" : ""}`}
+                aria-haspopup="dialog"
+                aria-expanded={popoverOpen}
+                title={
+                  currentBranch
+                    ? `今いるブランチ（HEAD）: ${currentBranch} — クリックしてブランチ切り替え / fetch`
+                    : "ブランチの確認・切り替え / fetch"
+                }
+                onClick={(event) => onToggleBranchPopover(repo, event.currentTarget)}
               >
                 <IconGitBranch size={12} aria-hidden="true" />
-                {head.branch}
+                <span className="git-log-lane-branch-text">{currentBranch ?? "ブランチ"}</span>
+                <IconChevronDown size={11} aria-hidden="true" />
+              </button>
+            ) : currentBranch ? (
+              <span
+                className="git-log-lane-branch"
+                title={`今いるブランチ（HEAD）: ${currentBranch}`}
+              >
+                <IconGitBranch size={12} aria-hidden="true" />
+                {currentBranch}
               </span>
-            )}
+            ) : null}
             <span className="git-log-count">{countByRepo.get(repoId) ?? 0}</span>
-          </button>
+          </div>
         );
       })}
     </div>
@@ -1188,6 +1587,7 @@ export function GitWorklogPage({ setToast, themes, domain, openDrawer }: PagePro
   const configState = useGitWorklogStore((state) => state.configState);
   const loadState = useGitWorklogStore((state) => state.loadState);
   const loadError = useGitWorklogStore((state) => state.loadError);
+  const fetching = useGitWorklogStore((state) => state.fetching);
   const filter = useGitWorklogStore((state) => state.filter);
   const setFilter = useGitWorklogStore((state) => state.setFilter);
   const resetFilter = useGitWorklogStore((state) => state.resetFilter);
@@ -1195,8 +1595,19 @@ export function GitWorklogPage({ setToast, themes, domain, openDrawer }: PagePro
   const setFocusedRepo = useGitWorklogStore((state) => state.setFocusedRepo);
   const connect = useGitWorklogStore((state) => state.connect);
   const update = useGitWorklogStore((state) => state.update);
+  const fetchAndUpdate = useGitWorklogStore((state) => state.fetchAndUpdate);
+  const listBranches = useGitWorklogStore((state) => state.listBranches);
+  const checkoutBranch = useGitWorklogStore((state) => state.checkoutBranch);
   const writeConfig = useGitWorklogStore((state) => state.writeConfig);
   const today = useCurrentLocalDate();
+  const [openBranchPopover, setOpenBranchPopover] = useState<OpenBranchPopover | null>(null);
+  const [liveBranchByRepo, setLiveBranchByRepo] = useState<Record<string, string | null>>({});
+  const [fetchErrors, setFetchErrors] = useState<GitWorklogFetchItemResult[]>([]);
+  const handleBranchKnown = useCallback((repoId: string, branch: string | null) => {
+    setLiveBranchByRepo((current) =>
+      current[repoId] === branch ? current : { ...current, [repoId]: branch },
+    );
+  }, []);
 
   useEffect(() => connect(), [connect]);
 
@@ -1364,9 +1775,68 @@ export function GitWorklogPage({ setToast, themes, domain, openDrawer }: PagePro
   const errorRepos = manifestRepos.filter((repo) => repo.status === "error");
   const okRepos = manifestRepos.filter((repo) => repo.status === "ok");
   const running = status?.running ?? projection?.updating ?? false;
+  const busy = running || fetching;
   const runError = status?.lastRun?.targets.find(
     (target) => target.outcome === "failed" && target.error,
   )?.error;
+
+  const repoNameByPath = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const repo of manifestRepos) {
+      map.set(normalizeRepoPath(repo.path), repo.name || repo.id);
+    }
+    for (const entry of config.repos) {
+      const key = normalizeRepoPath(entry.path);
+      if (!map.has(key)) map.set(key, entry.name || repoFolderName(entry.path));
+    }
+    return map;
+  }, [manifestRepos, config.repos]);
+
+  const toggleBranchPopover = useCallback(
+    (repo: GitWorklogManifestRepo, anchor: HTMLElement) => {
+      setOpenBranchPopover((current) => {
+        if (current?.repoId === repo.id) return null;
+        const rect = anchor.getBoundingClientRect();
+        return {
+          repoId: repo.id,
+          repoName: repo.name || repo.id,
+          repoPath: repo.path,
+          rect: { left: rect.left, bottom: rect.bottom, width: rect.width },
+        };
+      });
+    },
+    [],
+  );
+
+  async function handleRefreshWithFetch() {
+    setFetchErrors([]);
+    try {
+      const { results } = await fetchAndUpdate();
+      const failed = results.filter((item) => !item.ok);
+      if (failed.length > 0) {
+        setFetchErrors(failed);
+        const firstName =
+          repoNameByPath.get(normalizeRepoPath(failed[0].repoPath)) ??
+          repoFolderName(failed[0].repoPath);
+        setToast(
+          failed.length === 1
+            ? `${firstName} のリモート取得に失敗しました。${failed[0].error ?? ""}`
+            : `${failed.length} 件のリポでリモート取得に失敗しました（ローカル分は更新済み）。`,
+          "warning",
+        );
+        return;
+      }
+      const fetchedCount = results.filter((item) => !item.skipped).length;
+      setToast(
+        fetchedCount > 0
+          ? "リモートから最新情報を取得して更新しました。"
+          : "作業ログを更新しました。",
+        "success",
+      );
+    } catch (error) {
+      setToast(`更新できませんでした。${errorText(error)}`, "danger");
+    }
+  }
 
   function toggleRepo(repoId: string) {
     const current = filter.repoIds;
@@ -1437,13 +1907,18 @@ export function GitWorklogPage({ setToast, themes, domain, openDrawer }: PagePro
           <IconClipboardText size={15} aria-hidden="true" />
           書き方をコピー
         </Button>
-        <Button variant="secondary" onClick={() => void update()} disabled={running || !hasRepos}>
+        <Button
+          variant="secondary"
+          onClick={() => void handleRefreshWithFetch()}
+          disabled={busy || !hasRepos}
+          title="リモートから最新情報を取得（git fetch）して作業ログを更新します"
+        >
           <IconRefresh
             size={15}
             aria-hidden="true"
-            className={running ? "is-spinning" : undefined}
+            className={busy ? "is-spinning" : undefined}
           />
-          {running ? "更新中…" : "更新"}
+          {fetching ? "取得中…" : running ? "更新中…" : "更新"}
         </Button>
         <Button
           variant="secondary"
@@ -1495,6 +1970,30 @@ export function GitWorklogPage({ setToast, themes, domain, openDrawer }: PagePro
           <IconAlertTriangle size={14} aria-hidden="true" />
           更新できませんでした。{runError}
         </p>
+      )}
+      {fetchErrors.length > 0 && (
+        <div className="git-log-notice is-warning" role="status">
+          <IconAlertTriangle size={14} aria-hidden="true" />
+          <span className="git-log-notice-body">
+            リモート取得に失敗:{" "}
+            {fetchErrors
+              .map((item) => {
+                const name =
+                  repoNameByPath.get(normalizeRepoPath(item.repoPath)) ??
+                  repoFolderName(item.repoPath);
+                return `${name}（${item.error ?? "失敗"}）`;
+              })
+              .join(" / ")}
+          </span>
+          <button
+            type="button"
+            className="git-log-notice-dismiss"
+            aria-label="リモート取得のエラーを閉じる"
+            onClick={() => setFetchErrors([])}
+          >
+            <IconX size={13} aria-hidden="true" />
+          </button>
+        </div>
       )}
       {!reposOpen &&
         errorRepos.map((repo) => (
@@ -1607,8 +2106,11 @@ export function GitWorklogPage({ setToast, themes, domain, openDrawer }: PagePro
               focusedRepoId={focusedRepoId}
               repoById={repoById}
               headByRepo={headByRepo}
+              liveBranchByRepo={liveBranchByRepo}
               countByRepo={countByRepo}
+              openBranchRepoId={openBranchPopover?.repoId ?? null}
               focus={focus}
+              onToggleBranchPopover={toggleBranchPopover}
             />
             {renderedDays.map((day) => (
               <DaySection
@@ -1625,6 +2127,18 @@ export function GitWorklogPage({ setToast, themes, domain, openDrawer }: PagePro
             {hasMoreDays && <div ref={sentinelRef} className="git-log-more" aria-hidden="true" />}
           </div>
         </div>
+      )}
+      {openBranchPopover && (
+        <BranchSwitcherPopover
+          key={openBranchPopover.repoId}
+          target={openBranchPopover}
+          onClose={() => setOpenBranchPopover(null)}
+          onBranchKnown={handleBranchKnown}
+          listBranches={listBranches}
+          fetchAndUpdate={fetchAndUpdate}
+          checkoutBranch={checkoutBranch}
+          setToast={setToast}
+        />
       )}
     </div>
   );

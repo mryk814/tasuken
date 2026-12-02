@@ -49,7 +49,14 @@ import type {
 } from "../slideTimelineExport";
 import type { WebArtifactExecutionPolicy } from "../webArtifact.mjs";
 import type { RootRelativePathRef } from "../rootRelativePath.mjs";
-import type { GitWorklogCommit, GitWorklogManifest } from "../gitWorklogTypes.ts";
+import type {
+  GitWorklogCheckoutErrorCode,
+  GitWorklogCheckoutRequest,
+  GitWorklogCommit,
+  GitWorklogFetchItemResult,
+  GitWorklogManifest,
+  GitWorklogRepoBranches,
+} from "../gitWorklogTypes.ts";
 import type { CommandEnvelope, CommandReceipt } from "../applicationCommand";
 import type {
   AudioCaptureCancelRequest,
@@ -180,6 +187,9 @@ export const IPC = {
   gitWorklogRead: "git-worklog:read",
   gitWorklogStatus: "git-worklog:status",
   gitWorklogUpdate: "git-worklog:update",
+  gitWorklogFetch: "git-worklog:fetch",
+  gitWorklogListBranches: "git-worklog:list-branches",
+  gitWorklogCheckout: "git-worklog:checkout",
   gitWorklogReadConfig: "git-worklog:read-config",
   gitWorklogWriteConfig: "git-worklog:write-config",
   gitWorklogChanged: "git-worklog:changed",
@@ -666,10 +676,16 @@ export interface GitWorklogConfigState {
 // 射影の形（manifest・コミット）は src/shared/gitWorklogTypes.ts が持つ（画面と書き出しの共通の読み方が
 // shared から使うため。shared は ipc に依存できない）。IPC の呼び手はここから使える。
 export type {
+  GitWorklogBranchEntry,
+  GitWorklogCheckoutErrorCode,
+  GitWorklogCheckoutRequest,
   GitWorklogCommit,
+  GitWorklogFetchItemResult,
   GitWorklogManifest,
   GitWorklogManifestRepo,
   GitWorklogReference,
+  GitWorklogRepoBranches,
+  GitWorklogWorktreeState,
 } from "../gitWorklogTypes.ts";
 
 /**
@@ -748,6 +764,24 @@ export interface GitWorklogStatus {
   lastRun: GitWorklogRun | null;
   /** 同期フォルダへの書き出しの行き先と、この端末が書くか（View の書き手か）。書き出しを持たなければ null。 */
   exportTarget: { directory: string | null; writer: boolean } | null;
+}
+
+/** fetch 実行＋射影更新の結果（#885）。 */
+export interface GitWorklogFetchResult {
+  results: GitWorklogFetchItemResult[];
+  status: GitWorklogStatus;
+}
+
+/** ブランチ切り替えの結果（#885）。危険な状態や失敗時は ok=false で理由を返す。 */
+export interface GitWorklogCheckoutResult {
+  ok: boolean;
+  repoPath: string;
+  /** 切り替え後にいるローカルブランチ名（失敗時は null）。 */
+  branch: string | null;
+  errorCode: GitWorklogCheckoutErrorCode | null;
+  error: string | null;
+  /** 成功後に射影を更新した状態（失敗時は null）。 */
+  status: GitWorklogStatus | null;
 }
 
 /** Settings の保存先の節に出す、ルート 1 つと、ルートの外にある場所の一覧（#809）。 */
@@ -1125,6 +1159,12 @@ export interface ResearchDeskApi {
     status(): Promise<GitWorklogStatus>;
     /** 更新する（変わったリポだけ）。force は全部を作り直す。走っている最中なら同じ更新に相乗りする。 */
     update(options?: { force?: boolean }): Promise<GitWorklogStatus>;
+    /** リモートを fetch してから射影を更新する（#885）。repoPath を省くと対象リポすべて。 */
+    fetch(options?: { repoPath?: string }): Promise<GitWorklogFetchResult>;
+    /** リポ 1 件のローカル・リモートブランチ一覧と作業ツリー安全状態を返す（#885）。 */
+    listBranches(repoPath: string): Promise<GitWorklogRepoBranches>;
+    /** 安全な状態のときだけブランチを切り替えて射影を更新する（#885）。 */
+    checkout(request: GitWorklogCheckoutRequest): Promise<GitWorklogCheckoutResult>;
     readConfig(): Promise<GitWorklogConfigState>;
     /** 対象リポの設定を書き、裏で更新を始める。 */
     writeConfig(config: GitWorklogConfig): Promise<GitWorklogConfigState>;
